@@ -282,7 +282,7 @@ static void log_line(int level, const char *line) {
 /* ====================================================================== */
 /* Setup: 安装整个 SkylineSystem（/mp/os.pkg; SKYOS1 容器 + LZ4 block）    */
 /* ====================================================================== */
-/* 包格式由 res/scripts/build_os_pkg.py 生成（脚本头注释是权威描述）：
+/* 包格式由 tools/build_os_pkg.c 生成（脚本头注释是权威描述）：
  *   header: char magic[8]="SKYOS1\0\0"; u32 version; u32 entry_count;
  *           u32 flags; u32 reserved                     (共 24 B)
  *   entry : u16 path_len; u16 reserved; u32 method(0=raw,1=lz4);
@@ -353,7 +353,7 @@ static bool setup_u16(FILE *f, uint16_t *out) {
 }
 
 /* 标准 LZ4 block 解码（独立块，无 frame 头/校验和）。
- * 返回 0 成功；-1 格式错误/越界。实现与 build_os_pkg.py 的编码器配对，
+ * 返回 0 成功；-1 格式错误/越界。实现与 build_os_pkg.c 的编码器配对，
  * 构建期由脚本的独立解码器做 roundtrip 自检。 */
 static int32_t setup_lz4_decode(const uint8_t *src, uint32_t src_len,
                                 uint8_t *dst, uint32_t dst_cap,

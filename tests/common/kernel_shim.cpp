@@ -47,6 +47,16 @@ namespace PIT {
     uint64_t TimeSinceBootMS() { return 0; }
 }
 
+/* 宿主桩: 物理页统计。fc-nn 的内存压力特征 = 1 - FreePages/pmm_bitmap_pages,
+ * 宿主没有真实物理内存, 给一个固定配比 (内存压力 0.5)。要构造压力直接改这两个
+ * 全局 —— 它们不是 const, 测试可以在跑之前赋值。 */
+namespace PMM {
+    uint64_t pmm_bitmap_pages = 1u << 16;   /* 256 MB @ 4K */
+    uint64_t pmm_bitmap_start = 0;
+    uint64_t pmm_bitmap_size  = 0;
+    uint64_t FreePages() { return pmm_bitmap_pages / 2; }
+}
+
 // ---------------- 日志 (kprintf.h 宏的底层实现) ----------------
 extern "C" int32_t printf_(const char *fmt, ...) {
     va_list ap;

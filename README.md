@@ -66,7 +66,7 @@
 - **40 个组件**：源码位于 `kernel/modules/`，用
   `-DKMOD_COMPONENT_AS_KO=1` 编译成 `kernel/bin-x86_64/components/**/*.ko`；
 - **18 个 demo/扩展**：源码位于 `kernel/modules/loadable/`；
-- 58 个 `.ko` 由 `res/scripts/make_modules_saf.py` 打进
+- 58 个 `.ko` 由 `tools/bin/make_modules_saf` 打进
   `kernel/bin-x86_64/modules.saf`；
 - **实现文件迁入 .ko**：AHCI/NVMe/xHCI+USB/PS2 键鼠/e1000+lwIP 胶水/ext4(lwext4)/
   syscall.{file,proc,time,mem,random,dev,info}、display.fb、dev.core、block.core、
@@ -371,7 +371,7 @@ sky.set_window_style{
 - 详见 [docs/desktop-features.md](docs/desktop-features.md)，QEMU 自动验证脚本：
   `res/scripts/test/desktop_features_smoke.ps1`、`res/scripts/test/setup_os_smoke.ps1`、
   `res/scripts/test/doom_compact_smoke.ps1`、
-  `res/scripts/test/start_explorer_smoke.py`。
+  `tools/bin/start_explorer_smoke`。
 
 ---
 
@@ -544,19 +544,19 @@ sh res/scripts/test/qemu_smoke.sh --wait 90 --disk disk.img
 鼠标/多核合成门禁（同样跨平台，HMP 注入相对移动并做帧差）：
 
 ```bash
-python res/scripts/test/mouse_cursor_probe.py     # 光标必须移动(两个 16x16 差异块)
-python res/scripts/test/comp_perf_probe.py --label par --toggles 12   # 打印合成中位耗时
-python res/scripts/test/start_explorer_smoke.py --root C:\ZSY\SkylineSystem  # M1/M2 真点击
+tools/bin/mouse_cursor_probe     # 光标必须移动(两个 16x16 差异块)
+tools/bin/comp_perf_probe --label par --toggles 12   # 打印合成中位耗时
+tools/bin/start_explorer_smoke --root C:\ZSY\SkylineSystem  # M1/M2 真点击
 ```
 
-`mouse_cursor_probe.py` 启动后等 `desktop ready`、截屏、`mouse_move 500 300`、再截屏，
-要求差异是两个 16×16 块（旧/新光标位置）；`comp_perf_probe.py` 连续开关开始菜单，
+`tools/bin/mouse_cursor_probe` 启动后等 `desktop ready`、截屏、`mouse_move 500 300`、再截屏，
+要求差异是两个 16×16 块（旧/新光标位置）；`tools/bin/comp_perf_probe` 连续开关开始菜单，
 从串口 `[perf] ... comp=N avg_us=U` 统计合成耗时（并行 3 条带约 10ms，单线程基线约 26ms）。
 
 SPDX / REUSE 覆盖率门禁（不需要 QEMU，CI 独立 job 也会跑）：
 
 ```bash
-python3 res/scripts/check_spdx.py          # 100% 覆盖才 PASS；--list 可看逐文件状态
+tools/bin/check_spdx          # 100% 覆盖才 PASS；--list 可看逐文件状态
 ```
 
 每个源码/构建/文档文件必须带 `SPDX-FileCopyrightText`（只写作者，不写文件名）与
@@ -689,7 +689,7 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 SPDX 头已 **100% 覆盖**（REUSE Specification 3.3）：每个源码/构建脚本/文档文件都带
 `SPDX-FileCopyrightText`（只写作者，不写文件名）+ `SPDX-License-Identifier`；
 无法内联注释的二进制/数据/第三方许可文本由根 [REUSE.toml](REUSE.toml) 标注，
-全部许可文本在 `LICENSES/`。本地/CI 门禁：`python3 res/scripts/check_spdx.py`。
+全部许可文本在 `LICENSES/`。本地/CI 门禁：`tools/bin/check_spdx`。
 
 > [!NOTE]
 > 内核内 vendored 的第三方代码包括 lwIP、FatFs、lwext4、flanterm、SAF、

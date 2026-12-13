@@ -19,9 +19,14 @@ all: nn_bench
 nn_bench: nn_bench.c nn_weights.h ../../../kernel/include/kmod/contracts/sched_nn.h
 	$(CC) $(CFLAGS) nn_bench.c -o $@
 
+GEN_NN ?= ../../../tools/bin/gen_nn
+
+# 重新生成权重（纯 C，只依赖 libc/libm，单线程约 1 分钟；
+# 合成数据，真机部署前必须用真机 trace 重训）。
+# 先在仓库根 `make tools`；生成器按仓库根的相对路径写产物，所以 cd 回去。
 gen: nn_weights.h
-nn_weights.h: gen_nn.py
-	python3 gen_nn.py
+nn_weights.h: $(GEN_NN)
+	cd ../../.. && tools/bin/gen_nn --out tests/sched/nn/nn_weights.h
 
 clean:
 	rm -f nn_bench

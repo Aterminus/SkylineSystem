@@ -333,7 +333,7 @@ ifeq ($(KARCH),x86_64)
 KO_KOUT_DIR := obj-$(KARCH)/generated
 KO_KOUT_SRC := $(KO_KOUT_DIR)/component_exports.S
 KO_KOUT_OBJ := $(KO_KOUT_SRC).o
-KO_KOUT_SCRIPT := $(if $(SS_BUILD_DIR),$(SS_BUILD_DIR),$(abspath $(CURDIR)/..))/res/scripts/gen_component_exports.py
+KO_KOUT_SCRIPT := $(if $(SS_BUILD_DIR),$(SS_BUILD_DIR),$(abspath $(CURDIR)/..))/tools/bin/gen_component_exports
 override OBJ += $(KO_KOUT_OBJ)
 endif
 
@@ -425,7 +425,9 @@ ifeq ($(KARCH),x86_64)
 kout-force:
 $(KO_KOUT_SRC): kout-force
 	@mkdir -p "$$(dirname $@)"
-	python3 "$(KO_KOUT_SCRIPT)" --ko-root bin-$(KARCH)/components --out $@
+	@test -x "$(KO_KOUT_SCRIPT)" || { \
+	    echo "[KOUT] 缺少 $(KO_KOUT_SCRIPT) —— 先在仓库根跑 \`make tools\`"; exit 1; }
+	"$(KO_KOUT_SCRIPT)" --ko-root bin-$(KARCH)/components --out $@
 
 $(KO_KOUT_OBJ): $(KO_KOUT_SRC) Makefile
 	@echo [KOUT] $<
@@ -550,7 +552,9 @@ modules-saf: modules
 	@mkdir -p obj-$(KARCH)/saf-stage/components
 	@cp -r bin-$(KARCH)/modules/*.ko obj-$(KARCH)/saf-stage/
 	@cp -r bin-$(KARCH)/components/. obj-$(KARCH)/saf-stage/components/
-	@python3 $(KMOD_ROOT)/res/scripts/make_modules_saf.py obj-$(KARCH)/saf-stage bin-$(KARCH)/modules.saf
+	@test -x "$(KMOD_ROOT)/tools/bin/make_modules_saf" || { \
+	    echo "[SAF-PACK] 缺少 $(KMOD_ROOT)/tools/bin/make_modules_saf —— 先在仓库根跑 \`make tools\`"; exit 1; }
+	@$(KMOD_ROOT)/tools/bin/make_modules_saf obj-$(KARCH)/saf-stage bin-$(KARCH)/modules.saf
 
 # 构建后校验：.ko 的 alloc 段重定位必须只落在加载器白名单里。
 .PHONY: modules-check

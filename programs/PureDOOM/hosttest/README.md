@@ -39,8 +39,8 @@ gcc -O2 -std=gnu17 -Ihosttest -I.. -I../../../lib/include \
 gcc -O2 -o doomtest.exe harness.o doom_shim.o
 ./doomtest.exe            # auto-plays: menu -> new game -> skill -> E1M1
 # 3. convert the dumps (raw 640x400 BGRA-order ARGB rows):
-python raw2png.py frame_menu.raw frame_menu.png 640 400
-python raw2png.py frame_game.raw frame_game.png 640 400
+../../../tools/bin/raw2png frame_menu.raw frame_menu.png 640 400
+../../../tools/bin/raw2png frame_game.raw frame_game.png 640 400
 ```
 
 Expected console output ends with `tics/s=35` repeatedly (DOOM's fixed game

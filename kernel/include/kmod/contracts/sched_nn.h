@@ -20,7 +20,7 @@
  *   标量拿不到的信息（周期性、抖动、突发长度），"更强"来自这里，不是来自
  *   多加几层。
  *
- * 数值契约（必须与 tests/sched/nn/gen_nn.py 的模拟器逐位一致）：
+ * 数值契约（必须与 tools/gen_nn.c 的模拟器逐位一致）：
  *   x, w ∈ int8; acc ∈ int32 精确累加（|acc| <= 64*127*127 < 2^21）
  *   y = clamp( (acc * mul + (1 << (shift-1))) >> shift )   shift = 15
  *   mul = round(s_x * s_w / s_a * 2^15)                    每层一个（per-tensor）

@@ -28,3 +28,10 @@ extern bool fc_bad_ptr(const void *p);
 extern void fc_lru_remove(file_cache_cpu_t *s, file_cache_entry_t *e);
 extern void fc_entry_free(file_cache_entry_t *e);
 extern void fc_update_oscillate(file_cache_cpu_t *s, file_cache_entry_t *v);
+
+/* FC-NN v1 (kernel/include/kmod/contracts/fc_nn.h) */
+extern void    fc_nn_build_feat(file_cache_cpu_t *s, const file_cache_entry_t *e,
+                                fcn_feat_t *f);
+/* 对一个条目跑频率头; 返回 1 = 真的推理了, 0 = 跳过 (未启用 / 不够旧)。
+   调用方持 s->lock。 */
+extern int32_t fc_nn_infer_entry(file_cache_cpu_t *s, file_cache_entry_t *e);

@@ -180,8 +180,18 @@ kernel-deps: kernel/src/limine.h
 	./kernel/get-deps
 	touch kernel-deps
 
+# ---------------------------------------------------------------------------
+# 宿主构建工具（纯 C，只依赖 libc / POSIX / libm）。
+# kernel 的组件导出表生成（gen_component_exports）、modules.saf 打包
+# （make_modules_saf）、os.pkg 打包（build_os_pkg）都跑这里的 tools/bin/*，
+# 所以必须先于 kernel / os-pkg 构建。
+# ---------------------------------------------------------------------------
+.PHONY: tools
+tools:
+	$(MAKE) -C tools
+
 .PHONY: kernel
-kernel: kernel-deps
+kernel: kernel-deps tools
 	@echo "Start Building Kernel!"
 ifeq ($(KARCH),x86_64)
 ifeq ($(NOT_COMPILE_X86MEM),0)
@@ -205,14 +215,14 @@ endif
 
 # ---------------------------------------------------------------------------
 # OS 安装包（Setup 用）：programs/bin/os.pkg = SKYOS1 容器 + 64 KiB 块 LZ4。
-# 内容见 res/scripts/build_os_pkg.py（存在才收、缺失跳过；默认不含 doom.wad，
-# 需要时 python3 res/scripts/build_os_pkg.py --with-doom-wad）。
+# 内容见 tools/build_os_pkg.c（存在才收、缺失跳过；默认不含 doom.wad，
+# 需要时 tools/bin/build_os_pkg --with-doom-wad）。
 # 本目标只打包/拷盘, 不触发任何重构建, 也不会被 all 递归调用；cm/ma 在产出
 # kernel 与 programs 之后显式调用它。disk.img 存在则覆盖写入 /os.pkg。
 # ---------------------------------------------------------------------------
 .PHONY: os-pkg
-os-pkg:
-	@python3 res/scripts/build_os_pkg.py
+os-pkg: tools
+	@tools/bin/build_os_pkg
 ifeq ($(KARCH),x86_64)
 	@if [ -f "$(PROGRAM_IMAGE_NAME).img" ]; then \
 		e2rm "$(PROGRAM_IMAGE_NAME).img:/os.pkg" >/dev/null 2>&1 || true; \

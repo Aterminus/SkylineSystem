@@ -52,7 +52,7 @@
  *   - save/load disabled (G_SaveGame parks the savegame buffer in screens[1])
  *   - view forced fullscreen (no border/back-screen buffer = no screens[1])
  *   - the software crosshair overlay is unavailable (it needs a screen copy)
- *   - audio is stripped too: tools/wadtrim.py deletes the IWAD's music (D_*),
+ *   - audio is stripped too: tools/bin/wadtrim deletes the IWAD's music (D_*),
  *     DMX sound (DS*) and PC-speaker (DP*) lumps and the sound/music entry
  *     points return immediately (I_InitSound skips the sfx pre-cache,
  *     S_StartSoundAtVolume/S_ChangeMusic/S_UpdateSounds are no-ops), so no
@@ -16074,7 +16074,7 @@ void I_InitSound()
     int i;
 
 #if DOOM_TINY
-    /* compact build: the IWAD's audio lumps are stripped by tools/wadtrim.py
+    /* compact build: the IWAD's audio lumps are stripped by tools/bin/wadtrim
        and the whole sound system is inert (S_StartSoundAtVolume /
        S_ChangeMusic / S_UpdateSounds return immediately), so there is nothing
        to pre-cache. Keep the mixbuffer zeroed to preserve the API contract. */

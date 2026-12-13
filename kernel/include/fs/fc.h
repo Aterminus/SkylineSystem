@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <klib/algorithm/art.h>
 #include <klib/klib.h>
+#include <kmod/contracts/fc_nn.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,6 +24,16 @@ extern "C" {
 #define FC_INLINE_DATA_SIZE      64
 #define FC_TINY_FILE_THRESHOLD   4096
 #define FC_FSYNC_BATCH_SIZE      256
+
+/* FC-NN v1: 到达间隔低于这个 tick 数才算"密集" —— 用来累计 burst_ewma。
+   PIT tick 是毫秒级, 4 tick = 4ms; 量化交易的行情突发远低于此, 普通交互
+   文件读写远高于此。 */
+#define FC_NN_BURST_IAT_TICK     4u
+/* 条目的 nn_cls 超过这个 tick 数就算过期, 需要重算 (限流: 扫描里遇到新鲜
+   条目直接跳过推理)。 */
+#define FC_NN_STALE_TICK         500u
+/* 预算头滞回: 连续 N 个周期给出同一方向的档位变化才真的改 soft_limit。 */
+#define FC_NN_SIZE_HYST          2u
 
 #pragma endregion
 
@@ -61,15 +72,26 @@ typedef struct file_cache_entry {
 
     fc_state_t          state;
     uint32_t            pin_count;
-    uint32_t            cpu_id;       
-    bool                is_dirty;     
+    uint32_t            cpu_id;
+    bool                is_dirty;
     bool                pending_reclaim;
     uint8_t             writeback_retries;
 
+    /* ---- FC-NN v1 (kernel/include/kmod/contracts/fc_nn.h) ----
+       频率头的输入统计 + 上次输出。全部是"顺手维护"的计数器: get/record_io
+       每次访问只多几条整数运算, 推理本身被 FC_NN_STALE_TICK 限流在扫描路径
+       上, 不进 get 的热路径。 */
+    uint32_t            nn_cls;        /* 频率头输出 0..7 (FCN_CLS_*) */
+    uint32_t            nn_tick;       /* 上次推理时的 s->clock */
+    uint32_t            iat_ewma;      /* 到达间隔 EWMA (tick) */
+    uint32_t            burst_ewma;    /* 连续密集访问计数 (非密集时折半) */
+    uint32_t            last_iat;      /* 上次访问的 s->clock */
+    int8_t              nn_hist[FCN_HIST_SLOT][FCN_HIST_DIM];
+
     struct file_cache_entry *lru_prev;
     struct file_cache_entry *lru_next;
-    
-    uint8_t             inline_data[0]; 
+
+    uint8_t             inline_data[0];
 } file_cache_entry_t;
 
 typedef struct file_cache_cpu {
@@ -119,6 +141,24 @@ typedef struct file_cache_cpu {
     uint32_t io_congestion;
     uint64_t total_writeback_failures;
 
+    /* ---- FC-NN v1 ---- */
+    uint64_t nn_cls_bytes[FCN_CLASS_N];  /* 每档当前占用字节 (配额分配的账本) */
+    uint64_t nn_prev_hits;               /* 上一周期 hits (窗口增量用) */
+    uint64_t nn_prev_misses;
+    uint64_t nn_prev_evictions;
+    uint32_t nn_prev_hit_q10;            /* 上一周期命中率, Q10 */
+    uint32_t nn_prev_free_q10;           /* 上一周期空闲内存占比, Q10 */
+    uint32_t nn_size_cls;                /* 当前预算档 0..7 */
+    uint32_t nn_size_streak;             /* 滞回计数 */
+    int32_t  nn_size_dir;                /* 滞回方向 (+1 涨 / -1 缩 / 0 无) */
+    uint64_t nn_base_soft;               /* set_limits 给的基准预算 (乘数 x1.0) */
+    uint64_t nn_min_soft;                /* 预算下限 (硬钳, NN 永远压不到这下面) */
+    uint64_t nn_max_soft;                /* 预算上限 (硬钳, NN 永远涨不到这上面) */
+    uint32_t nn_enabled;                 /* 0 = 自检失败/未启用, 走旧启发式 */
+    uint32_t nn_epoch;                   /* 已跑的预算头周期数 */
+    uint32_t nn_infer_cnt;               /* 频率头推理次数 (诊断) */
+    uint32_t nn_esc_cnt;                 /* 其中升级到 Full 的次数 (诊断) */
+
     /* 回调签名补 file_id —— 写回必须经原始 filedesc
        直写 (消除路径重开 + O_TRUNC 截断同名新文件的风险) */
     int32_t (*writeback_cb)(uint64_t file_id, const uint8_t *key, uint32_t key_len, void *data, size_t data_len);
@@ -135,6 +175,13 @@ void    file_cache_cpu_init(file_cache_cpu_t *s, uint32_t cpu_id,
 void    file_cache_cpu_destroy(file_cache_cpu_t *s); 
 
 void    file_cache_set_limits(file_cache_cpu_t *s, uint64_t soft_limit, uint64_t hard_limit);
+
+/* FC-NN v1 自检：用 fc_nn_weights.h 里的 golden 向量逐位核对推理核。
+   返回 0 = 一致 (NN 路径启用); 非 0 = 不一致 (调用方必须把 nn_enabled 清 0,
+   整条 NN 路径关掉退回旧启发式, 绝不带病上线)。 */
+int32_t fc_nn_selftest(void);
+/* 诊断打印: 预算档位 / 各频率档占用 / 升级率。 */
+void    file_cache_nn_report(file_cache_cpu_t *s);
 
 void*   file_cache_get(file_cache_cpu_t *s, const uint8_t *key, uint32_t key_len,
                        size_t io_len, size_t *out_len, file_cache_entry_t **out_entry);

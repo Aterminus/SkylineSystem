@@ -36,7 +36,7 @@
 
 /* A/B 量化开关 (P0-2): 1 = 优化前的行为 (每次变更整页重绘), 0 = 按行带局部
    重绘。同一份源码编出两个版本、跑同一个探针 (res/scripts/test/
-   input_latency_probe.py), 才能给出可信的 before/after 数据。 */
+   tools/bin/input_latency_probe), 才能给出可信的 before/after 数据。 */
 #ifndef SKY_FULL_REDRAW
 #define SKY_FULL_REDRAW 0
 #endif

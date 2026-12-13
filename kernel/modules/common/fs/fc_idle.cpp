@@ -4,6 +4,7 @@
 //   idle_handler / tick / 写回冲刷 / fsync / 淘汰扫描
 #include <fs/fc.h>
 #include <mem/heap.h>
+#include <mem/pmm.h>
 #include <klib/algorithm/art.h>
 #include <pdef.h>
 #ifdef __x86_64__
@@ -17,6 +18,7 @@ static inline uint64_t fc_wall_ms(void) { return 0; }
 #endif
 
 #include <fs/fc_internal.h>
+#include <fs/fc_nn_weights.h>
 
 extern "C" void *__memcpy(void *d, const void *s, uint64_t n);
 extern void  spinlock_lock(spinlock_t* lock);
@@ -95,24 +97,138 @@ int32_t file_cache_fsync(file_cache_cpu_t *s, uint64_t file_id) {
     return final_rc;
 }
 
-typedef struct {
-    uint64_t total_cached;
-    uint64_t quota;
-} fc_file_stat_t;
+#pragma region FC-NN v1 预算头与档位维护
 
-static int fc_free_file_stat_cb(void *data, const uint8_t *key, uint32_t key_len, void *value) {
-    (void)data; (void)key; (void)key_len;
-    /* 只释放"确实由本函数所在配额路径 kmalloc 出来的" stat 对象。
-       QEMU 实测抓到 value=0x3 被丢进 kfree —— 那是树里读出了非指针值
-       (叶子的 value 字段被踩或树本身已损坏)。无条件 kfree 会把它推进
-       页头 magic 校验, 进而 Panic 在**持有文件缓存锁**的临界区里, 其余
-       核在 spinlock_lock 永久自旋 => 整机假死。
-       这里做规范地址闸门, 异常值只报不释放。 */
-    /* 注意: 此处持有文件缓存锁 s->lock, **不能打印** —— kerrorln 抢
-       ptf_lock/dbgout_lock 会与其它持锁路径构成 AB-BA 死锁 (已实测踩到)。 */
-    if (value && (((uint64_t)value) >> 48) == 0xFFFFull) kfree(value);
-    return 0;
+/* ---- 维护遍: 刷新过期档位 + 从零重算档位账本 --------------------------
+ * 一次 LRU 走完两件事:
+ *   1) 对过期条目重跑频率头 (有预算上限, 防止 idle 被吃满);
+ *   2) 从零重算 nn_cls_bytes[]。
+ * 账本刻意**不做增量维护** —— 条目的插入/释放散在 promote / readahead /
+ * 迁移 / 淘汰 / 失效等 6 处, 任何一处漏更都会静默漂移, 而漂移的账本只会让
+ * 预算头的 hft_ratio 变脏、不会报错, 这种错最难查。整条 LRU 走一遍的代价
+ * 是每条目一次指针追逐 (1 万条目 ≈ 10us), 换来的是账本永远自洽。 */
+#define FC_NN_INFER_BUDGET  96u
+
+static void fc_nn_maintain(file_cache_cpu_t *s)
+{
+    uint64_t cls_bytes[FCN_CLASS_N];
+    for (uint32_t c = 0; c < FCN_CLASS_N; c++) cls_bytes[c] = 0;
+    uint32_t inferred = 0;
+
+    file_cache_entry_t *cur = s->lru_head;
+    while (cur) {
+        file_cache_entry_t *next = cur->lru_next;
+        if (unlikely(next && fc_bad_ptr(next))) break; /* 修复(#GP): 链上垃圾指针 */
+        if (likely(next)) PREFETCH_R(next);
+        if (inferred < FC_NN_INFER_BUDGET)
+            inferred += (uint32_t)fc_nn_infer_entry(s, cur);
+        uint32_t c = (cur->nn_cls < FCN_CLASS_N) ? cur->nn_cls : 0u;
+        cls_bytes[c] += cur->data_len;
+        cur = next;
+    }
+
+    for (uint32_t c = 0; c < FCN_CLASS_N; c++) s->nn_cls_bytes[c] = cls_bytes[c];
 }
+
+/* ---- 预算头特征 ------------------------------------------------------
+ * 归一化走 fc_nn.h 的整数公式, 与 tools/gen_fc_nn.c 一一对应。 */
+static void fc_nn_build_sfeat(file_cache_cpu_t *s, int8_t x[FCN_SFEAT_N])
+{
+    uint64_t free_pages  = PMM::FreePages();
+    uint64_t total_pages = PMM::pmm_bitmap_pages;
+    uint64_t d_hits  = (s->hits      >= s->nn_prev_hits)      ? (s->hits      - s->nn_prev_hits)      : s->hits;
+    uint64_t d_miss  = (s->misses    >= s->nn_prev_misses)    ? (s->misses    - s->nn_prev_misses)    : s->misses;
+    uint64_t d_evict = (s->evictions >= s->nn_prev_evictions) ? (s->evictions - s->nn_prev_evictions) : s->evictions;
+
+    uint32_t free_q10 = 0u, hit_q10 = 0u;
+    if (total_pages > 0) {
+        uint64_t fp = (free_pages < total_pages) ? free_pages : total_pages;
+        free_q10 = (uint32_t)((fp * 1024u) / total_pages);
+    }
+    if (d_hits + d_miss > 0) hit_q10 = (uint32_t)((d_hits * 1024u) / (d_hits + d_miss));
+
+    x[0]  = (int8_t)((free_q10 * 127u) / 1024u);
+    x[1]  = fcn_sratio_q7((int64_t)free_q10 - (int64_t)s->nn_prev_free_q10, 1024);
+    x[2]  = fcn_ratio_q7(s->total_cache_bytes, s->soft_limit);
+    x[3]  = (int8_t)((hit_q10 * 127u) / 1024u);
+    x[4]  = fcn_sratio_q7((int64_t)hit_q10 - (int64_t)s->nn_prev_hit_q10, 1024);
+    x[5]  = fcn_ratio_q7(d_evict, __atomic_load_n(&s->total_entries, __ATOMIC_RELAXED));
+    x[6]  = fcn_ratio_q7(s->readahead_evictions, s->evictions);
+    x[7]  = fcn_ratio_q7(s->dirty_cache_bytes, s->total_cache_bytes);
+    x[8]  = fcn_ratio_q7(s->io_congestion, 100u);
+    x[9]  = fcn_log2_q7(__atomic_load_n(&s->total_entries, __ATOMIC_RELAXED), 14u);
+    x[10] = fcn_log2_q7(s->avg_io_cache, 16u);
+    x[11] = fcn_log2_q7(s->avg_freq_cache, 8u);
+    /* 填充突发度: 当前占用 / 平滑占用。平滑值是 1/8 EWMA, 比值 >1 说明工作集
+       刚刚跳上来 —— 这是"要不要立刻扩预算"最直接的信号。 */
+    x[12] = fcn_ratio_q7(s->total_cache_bytes, s->smoothed_cache_bytes);
+    /* 高频成分占比: ULTRA + HFT 两档占了多少缓存。量化交易类负载下这一项
+       会顶到接近 1, 预算头据此把预算往上推。 */
+    x[13] = fcn_ratio_q7(s->nn_cls_bytes[FCN_CLS_ULTRA] + s->nn_cls_bytes[FCN_CLS_HFT],
+                         s->total_cache_bytes);
+    x[14] = fcn_ratio_q7(s->total_oscillations, __atomic_load_n(&s->total_entries, __ATOMIC_RELAXED));
+    x[15] = fcn_log2_q7(s->total_writeback_failures, 6u);
+
+    s->nn_prev_hits      = s->hits;
+    s->nn_prev_misses    = s->misses;
+    s->nn_prev_evictions = s->evictions;
+    s->nn_prev_hit_q10   = hit_q10;
+    s->nn_prev_free_q10  = free_q10;
+}
+
+/* ---- 预算头应用 ------------------------------------------------------
+ * argmax 在相邻档之间来回跳会让 soft_limit 每周期抖动, 所以加滞回: 连续
+ * FC_NN_SIZE_HYST 个周期给出同方向变化才真的改档。 */
+static void fc_nn_apply_sizing(file_cache_cpu_t *s)
+{
+    if (unlikely(!s->nn_enabled) || s->nn_base_soft == 0) return;
+
+    int8_t x[FCN_SFEAT_N];
+    fc_nn_build_sfeat(s, x);
+
+    fcn_result_t r;
+    fcn_size_infer(&fcn_size_model_v1, x, &r);
+
+    if ((uint32_t)r.cls != s->nn_size_cls) {
+        int32_t dir = ((int32_t)r.cls > (int32_t)s->nn_size_cls) ? 1 : -1;
+        if (s->nn_size_dir != 0 && dir != s->nn_size_dir) s->nn_size_streak = 0;
+        s->nn_size_dir = dir;
+        s->nn_size_streak++;
+        if (s->nn_size_streak >= FC_NN_SIZE_HYST) {
+            s->nn_size_cls    = (uint32_t)r.cls;
+            s->nn_size_streak = 0;
+            s->nn_size_dir    = 0;
+        }
+    } else {
+        s->nn_size_streak = 0;
+        s->nn_size_dir    = 0;
+    }
+
+    uint64_t want = (s->nn_base_soft * (uint64_t)fcn_size_mul_q8(s->nn_size_cls))
+                    / (uint64_t)FCN_SIZE_BASE_Q8;
+    if (want < s->nn_min_soft) want = s->nn_min_soft;
+    if (want > s->nn_max_soft) want = s->nn_max_soft;
+
+    s->soft_limit = want;
+    s->hard_limit = want * 2u;
+    s->nn_epoch++;
+}
+
+#pragma endregion
+
+/* ---- FC-NN 观测口 ----------------------------------------------------
+ * file_cache_nn_report() 此前全内核没有任何调用点, 真机上等于没有遥测 —— 预算头
+ * 在跑, 但没人看得见。这里补一个**硬上限**的观测口。
+ * 注意 file_cache_idle_handler 是 sched_idle() 每次空闲循环调的, 频率极高;
+ * 按 nn_epoch 打印会直接把串口刷爆, 就是本轮修掉的那个刷屏 bug。所以用两张
+ * per-CPU 静态表限流: 两次打印之间至少隔 FC_NN_REPORT_GAP 次调用, 且每核一生
+ * 最多 FC_NN_REPORT_MAX 条。要看长期趋势就调大这两个常量, 别改成无条件打印。 */
+#define FC_NN_REPORT_GAP   128u
+#define FC_NN_REPORT_MAX   24u
+
+static uint32_t g_fc_nn_report_gap[FC_MAX_CPUS];
+static uint32_t g_fc_nn_report_cnt[FC_MAX_CPUS];
+static uint8_t  g_fc_nn_probe_done[FC_MAX_CPUS];
 
 void file_cache_idle_handler(file_cache_cpu_t *s) {
     if (unlikely(!s)) return;
@@ -137,7 +253,39 @@ void file_cache_idle_handler(file_cache_cpu_t *s) {
     if (s->io_congestion > 0) s->io_congestion = (s->io_congestion > 5) ? (s->io_congestion - 5) : 0;
 
     fc_update_averages_internal(s);
+
+    /* FC-NN: 刷新过期档位 + 重算档位账本 + 应用预算头。
+       放在 phase 0 的同一临界区里 —— 三者都要读写 s 的统计字段, 分开加锁
+       只会拿到互相矛盾的快照。 */
+    if (s->nn_enabled) {
+        fc_nn_maintain(s);
+        fc_nn_apply_sizing(s);
+    }
     spinlock_unlock(&s->lock);
+
+    /* FC-NN 遥测。放在解锁之后: report 要读 s 的一堆统计字段, 持自旋锁打串口
+       既拖长临界区又可能和 PIT 中断里的 file_cache_tick 撞上。限流见上面的
+       FC_NN_REPORT_GAP / FC_NN_REPORT_MAX。 */
+    if (s->cpu_id < FC_MAX_CPUS) {
+        /* 一次性上线探针 (每核一条): 自检结果和预算基准都不打日志, 而 nn_enabled
+           是 0 还是 1 决定了整条 NN 路径开没开 —— 没这条线, 真机上出问题只能猜。 */
+        if (!g_fc_nn_probe_done[s->cpu_id]) {
+            g_fc_nn_probe_done[s->cpu_id] = 1;
+            printf_("[fc-nn] online cpu=%u en=%u selftest_rc=%d base_soft=%lluK "
+                    "min=%lluK max=%lluK\n",
+                    s->cpu_id, s->nn_enabled, fc_nn_selftest(),
+                    (unsigned long long)(s->nn_base_soft >> 10),
+                    (unsigned long long)(s->nn_min_soft >> 10),
+                    (unsigned long long)(s->nn_max_soft >> 10));
+        }
+        if (s->nn_enabled && ++g_fc_nn_report_gap[s->cpu_id] >= FC_NN_REPORT_GAP) {
+            g_fc_nn_report_gap[s->cpu_id] = 0;
+            if (g_fc_nn_report_cnt[s->cpu_id] < FC_NN_REPORT_MAX) {
+                g_fc_nn_report_cnt[s->cpu_id]++;
+                file_cache_nn_report(s);
+            }
+        }
+    }
 
     uint32_t dyn_flush_batch = __atomic_load_n(&s->total_entries, __ATOMIC_RELAXED) / 4;
     if (dyn_flush_batch < 16) dyn_flush_batch = 16;
@@ -239,11 +387,24 @@ void file_cache_idle_handler(file_cache_cpu_t *s) {
         spinlock_unlock(&s->lock);
     }
 
-    // phase 3.5: 配额裁剪
+    /* phase 3.5: FC-NN 档位配额裁剪 —— 这就是"按频率分配文件缓存"的执行点。
+       每个频率档拿走预算的固定份额 (fcn_share_q10, 八档和 = 1024, 单调递增),
+       从最冷端往热端扫: 某档已保住 kept[c] 再放不下就淘汰, 放得下就记账。
+       因为是从冷端扫起, 被削掉的永远是该档里最冷的条目。
+
+       替代掉原来的"每文件配额 = smoothed * file_size / max_file_size" ——
+       那个按文件大小分, 等于"最大的文件拿最多的缓存", 与访问热度无关;
+       而且它要临时建一棵 ART 存每文件统计, QEMU 实测抓到过树里读出
+       value=0x3 被丢进 kfree, 在**持文件缓存锁**的临界区里 panic, 其余核
+       永久自旋 = 整机假死。档位账本只是一个栈上的 8 元素数组, 没有这个问题。 */
     spinlock_lock(&s->lock);
-    if (s->max_file_size > 0 && s->smoothed_cache_bytes > 0) {
-        art_tree file_stats_tree;
-        art_tree_init(&file_stats_tree);
+    if (s->nn_enabled) {
+        uint64_t budget = (s->soft_limit > 0) ? s->soft_limit : s->smoothed_cache_bytes;
+        uint64_t quota[FCN_CLASS_N], kept[FCN_CLASS_N];
+        for (uint32_t c = 0; c < FCN_CLASS_N; c++) {
+            quota[c] = (budget / 1024u) * (uint64_t)fcn_share_q10(c);
+            kept[c]  = 0;
+        }
 
         file_cache_entry_t *e_quota = s->lru_tail;
         uint32_t quota_scan_cnt = 0;
@@ -255,43 +416,29 @@ void file_cache_idle_handler(file_cache_cpu_t *s) {
             if (unlikely(fc_bad_ptr(e_quota))) break; /* 修复(#GP): lru_tail/链上垃圾指针 */
             file_cache_entry_t *prev = e_quota->lru_prev;
             if (likely(prev)) PREFETCH_R(prev);   // 优化: 从尾向头扫描预取前驱
-            if (e_quota->file_id != 0 && e_quota->pin_count == 0 && e_quota->state == FC_STATE_CACHED && !e_quota->is_dirty) {
-                uint64_t fid = e_quota->file_id;
-                fc_file_stat_t *stat = (fc_file_stat_t *)art_search(&file_stats_tree, (const uint8_t*)&fid, sizeof(fid));
-                if (!stat) {
-                    stat = (fc_file_stat_t *)kmalloc(sizeof(fc_file_stat_t));
-                    if (unlikely(!stat)) { e_quota = prev; quota_scan_cnt++; continue; }
-                    stat->total_cached = 0;
-                    stat->quota = (s->smoothed_cache_bytes * e_quota->file_size) / s->max_file_size;
-                    art_insert(&file_stats_tree, (const uint8_t*)&fid, sizeof(fid), (void*)stat);
+            if (e_quota->pin_count == 0 && e_quota->state == FC_STATE_CACHED && !e_quota->is_dirty) {
+                uint32_t c = (e_quota->nn_cls < FCN_CLASS_N) ? e_quota->nn_cls : 0u;
+                if (kept[c] + e_quota->data_len > quota[c]) {
+                    void *art_val = art_delete(&s->index, e_quota->key, e_quota->key_len);
+                    if (likely(art_val)) {
+                        fc_lru_remove(s, e_quota);
+                        s->total_cache_bytes -= e_quota->data_len;
+                        if (e_quota->data_len < FC_TINY_FILE_THRESHOLD) s->tiny_cache_bytes -= e_quota->data_len;
+                        s->total_cache_io -= e_quota->total_io_len;
+                        s->total_cache_freq -= e_quota->access_freq;
+                        __atomic_fetch_sub(&s->total_entries, 1, __ATOMIC_RELAXED);
+                        s->evictions++;
+                        if (e_quota->access_freq == 0) s->readahead_evictions++;
+                        fc_update_oscillate(s, e_quota);
+                        victims[vic_cnt++] = e_quota;
+                    } else e_quota->pending_reclaim = true;
+                } else {
+                    kept[c] += e_quota->data_len;
                 }
-
-                if (stat->total_cached + e_quota->data_len > stat->quota) {
-                    bool is_oscillating = (e_quota->osc_count > 0 && s->avg_osc_cache > 0 && e_quota->osc_count > s->avg_osc_cache);
-                    if (is_oscillating) {
-                        stat->total_cached += e_quota->data_len;
-                    } else {
-                        void *art_val = art_delete(&s->index, e_quota->key, e_quota->key_len);
-                        if (likely(art_val)) {
-                            fc_lru_remove(s, e_quota);
-                            s->total_cache_bytes -= e_quota->data_len;
-                            if (e_quota->data_len < FC_TINY_FILE_THRESHOLD) s->tiny_cache_bytes -= e_quota->data_len;
-                            s->total_cache_io -= e_quota->total_io_len;
-                            s->total_cache_freq -= e_quota->access_freq;
-                            __atomic_fetch_sub(&s->total_entries, 1, __ATOMIC_RELAXED);
-                            s->evictions++;
-                            if (e_quota->access_freq == 0) s->readahead_evictions++;
-                            fc_update_oscillate(s, e_quota);
-                            victims[vic_cnt++] = e_quota;
-                        } else e_quota->pending_reclaim = true;
-                    }
-                } else stat->total_cached += e_quota->data_len;
             }
             e_quota = prev;
             quota_scan_cnt++;
         }
-        art_iter(&file_stats_tree, fc_free_file_stat_cb, NULL);
-        art_tree_destroy(&file_stats_tree);
     }
     spinlock_unlock(&s->lock);
     for (int i = 0; i < vic_cnt; i++) fc_entry_free(victims[i]);
@@ -417,6 +564,7 @@ void file_cache_maybe_decay(file_cache_cpu_t *s) {
 
     {
         uint32_t batch = 0;
+        uint32_t nn_done = 0;
         uint32_t dyn_cache_decay_batch = __atomic_load_n(&s->total_entries, __ATOMIC_RELAXED) / 8;
         if (dyn_cache_decay_batch < 32) dyn_cache_decay_batch = 32;
         if (dyn_cache_decay_batch > 256) dyn_cache_decay_batch = 256;
@@ -437,6 +585,12 @@ void file_cache_maybe_decay(file_cache_cpu_t *s) {
             s->total_cache_io    += e->total_io_len;
             s->total_cache_freq  += e->access_freq;
             batch++;
+
+            /* FC-NN: 衰减之后立刻重算档位 —— 光衰减不重算, 条目会带着过期的
+               高档位被永久保护 (过期档位 = 乐观偏差, 冷条目永远淘汰不掉)。
+               游标覆盖整条 LRU, 每次衰减周期扫一段, 几轮下来全覆盖。 */
+            if (nn_done < FC_NN_INFER_BUDGET)
+                nn_done += (uint32_t)fc_nn_infer_entry(s, e);
         }
 
         fc_osc_decay_ctx ctx = {s, {0}, {0}, 0};   // 字段顺序随结构体调整更新

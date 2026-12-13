@@ -86,13 +86,14 @@ clean:
 	rm -rf $(OBJDIR)/$(PROJ_NAME) $(BINDIR)/doom.elf
 
 # ---- host-side WAD trimmer (host tool; never part of the default build) ----
-# The Skyline port runs without audio, so tools/wadtrim.py strips music (D_*),
+# The Skyline port runs without audio, so tools/bin/wadtrim strips music (D_*),
 # DMX sound FX (DS*) and PC-speaker FX (DP*) lumps and rewrites a legal WAD.
 #   make -C programs/PureDOOM wadtrim                     -> doom_trim.wad
 #   make -C programs/PureDOOM wadtrim WADTRIM_FLAGS=--adpcm   (IMA-ADPCM stats)
 # Then install the trimmed file as /mp/doom.wad (the name the engine probes
 # under $DOOMWADDIR) on disk.img - e2cp is done by the integration owner.
-WADTRIM       := tools/wadtrim.py
+# 先在仓库根 `make tools`；WADTRIM 可覆盖成别的路径。
+WADTRIM       ?= ../../tools/bin/wadtrim
 WADTRIM_IN    ?= $(firstword $(wildcard doom.wad doom1.wad))
 WADTRIM_OUT   ?= doom_trim.wad
 WADTRIM_FLAGS ?=
@@ -101,11 +102,11 @@ WADTRIM_FLAGS ?=
 wadtrim:
 	@if [ -z "$(WADTRIM_IN)" ]; then \
 	    echo "ERROR: no doom.wad/doom1.wad under programs/PureDOOM"; exit 1; fi
-	python3 $(WADTRIM) "$(WADTRIM_IN)" "$(WADTRIM_OUT)" --verify $(WADTRIM_FLAGS)
+	$(WADTRIM) "$(WADTRIM_IN)" "$(WADTRIM_OUT)" --verify $(WADTRIM_FLAGS)
 
 wadtrim-verify: wadtrim
 	@echo "[wadtrim] output: $(WADTRIM_OUT)"
 	@ls -l "$(WADTRIM_OUT)"
 
 wadtrim-self-test:
-	python3 $(WADTRIM) --self-test
+	$(WADTRIM) --self-test

@@ -52,7 +52,7 @@ include ../dynprog.mk
 # 同目录的 .asm 用 nasm -f bin 汇成 flat binary，直通 DOSVM 的 16 位装载区。
 # .com 是构建产物（见仓库根 .gitignore），仓库里只留 .asm 源。
 # trampoline.nasm 不走这条规则：它是 long->compat->protected16->real 的切换
-# blob，由 res/scripts/gen_dosvm_trampoline.py 生成 dosvm_trampoline.h。
+# blob，由 tools/bin/gen_dosvm_trampoline 生成 dosvm_trampoline.h。
 COM_ASMS := hello.asm filedemo.asm
 COM_OUT  := $(addprefix $(BINDIR)/,$(COM_ASMS:.asm=.com))
 NASM     ?= nasm

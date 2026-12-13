@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <fs/fc.h>
 #include <mem/heap.h>
+#include <mem/pmm.h>
 #include <klib/algorithm/art.h>
 #include <pdef.h>
 #include <fs/fc_internal.h>
+#include <fs/fc_nn_weights.h>
 
 extern "C" void *__memcpy(void *d, const void *s, uint64_t n);
 extern void  spinlock_lock(spinlock_t* lock);
@@ -146,6 +148,12 @@ bool file_cache_should_evict(file_cache_cpu_t *s, file_cache_entry_t *cur) {
     // 预读冷数据直接淘汰
     if (cur->access_freq == 0) return true;
 
+    /* FC-NN: 预测下一周期仍会热 (>= FCN_CLS_HIGH) 的条目不淘汰。
+       这是"按频率分配缓存"的执行点 —— 预算超了也只从冷档里挑,
+       热档的份额由 nn_cls 说了算, 不再被 avg_freq_cache 这种全局均值
+       一刀切。 */
+    if (s->nn_enabled && cur->nn_cls >= FCN_PROTECT_CLS) return false;
+
     if (cur->osc_count > 0 && s->avg_osc_cache > 0 && cur->osc_count > s->avg_osc_cache) return false;
 
     uint64_t dyn_residence = (s->clock - s->last_decay_tick) > 100 ? 100 : 10;
@@ -154,6 +162,165 @@ bool file_cache_should_evict(file_cache_cpu_t *s, file_cache_entry_t *cur) {
     if (cur->access_freq >= s->avg_freq_cache || cur->total_io_len >= s->avg_io_cache) return false;
 
     return true;
+}
+
+#pragma endregion
+
+#pragma region FC-NN v1 (自适应神经网络文件缓存)
+
+/* ---- 自检 -------------------------------------------------------------
+ * golden 向量由 tools/gen_fc_nn.c 生成: 输入 int8 特征 → 期望 logits /
+ * cls / escalated。推理核是纯整数, 同一组权重在任何机器上必须逐位一致, 所以
+ * 这里可以在启动时硬核对。不一致就把 nn_enabled 清 0, 整条 NN 路径关掉退回
+ * 旧启发式 —— 带病上线的代价是缓存行为不可预测, 比退回旧策略糟得多。 */
+static int32_t g_fc_nn_selftest_rc = -1;   /* -1 = 还没跑 */
+
+int32_t fc_nn_selftest(void) {
+    if (g_fc_nn_selftest_rc != -1) return g_fc_nn_selftest_rc;
+
+    int32_t rc = 0;
+    for (uint32_t i = 0; i < FCN_GOLDEN_N; i++) {
+        fcn_feat_t f;
+        for (uint32_t k = 0; k < FCN_FEAT_N; k++) f.cur[k] = fcn_golden_x[i][k];
+        for (uint32_t s = 0; s < FCN_HIST_SLOT; s++)
+            for (uint32_t d = 0; d < FCN_HIST_DIM; d++)
+                f.hist[s][d] = fcn_golden_x[i][FCN_FEAT_N + s * FCN_HIST_DIM + d];
+
+        fcn_result_t r;
+        fcn_freq_infer(&fcn_freq_model_v1, &f, &r);
+        if (r.cls != (uint8_t)fcn_golden_cls[i] ||
+            r.escalated != (uint8_t)fcn_golden_esc[i]) {
+            rc = -1;
+            break;
+        }
+        for (uint32_t k = 0; k < FCN_CLASS_N; k++) {
+            if (r.logits[k] != fcn_golden_lg[i][k]) { rc = -2; break; }
+        }
+        if (rc != 0) break;
+    }
+
+    if (rc == 0) {
+        for (uint32_t i = 0; i < FCN_SGOLDEN_N; i++) {
+            fcn_result_t r;
+            fcn_size_infer(&fcn_size_model_v1, fcn_sgolden_x[i], &r);
+            if (r.cls != (uint8_t)fcn_sgolden_cls[i]) { rc = -3; break; }
+            for (uint32_t k = 0; k < FCN_CLASS_N; k++) {
+                if (r.logits[k] != fcn_sgolden_lg[i][k]) { rc = -4; break; }
+            }
+            if (rc != 0) break;
+        }
+    }
+
+    g_fc_nn_selftest_rc = rc;
+    return rc;
+}
+
+void file_cache_nn_report(file_cache_cpu_t *s) {
+    if (unlikely(!s)) return;
+    /* 内核没链软浮点库 (__divdf3 / __muldf3 / __floatunsidf 都没有), 百分比必须
+     * 走整数。放大到千分比再拆成整数位和小数位, 保留一位小数。 */
+    uint32_t pm = s->nn_infer_cnt
+        ? (uint32_t)((uint64_t)s->nn_esc_cnt * 1000u / (uint64_t)s->nn_infer_cnt)
+        : 0u;
+    printf_("[fc-nn] cpu=%u en=%u epoch=%u size_cls=%u soft=%lluK hard=%lluK "
+            "infer=%u esc=%u (%u.%u%%)\n",
+            s->cpu_id, s->nn_enabled, s->nn_epoch, s->nn_size_cls,
+            (unsigned long long)(s->soft_limit >> 10),
+            (unsigned long long)(s->hard_limit >> 10),
+            s->nn_infer_cnt, s->nn_esc_cnt, pm / 10u, pm % 10u);
+    printf_("[fc-nn] cpu=%u cls_bytes(K):", s->cpu_id);
+    for (uint32_t c = 0; c < FCN_CLASS_N; c++)
+        printf_(" %u:%llu", c, (unsigned long long)(s->nn_cls_bytes[c] >> 10));
+    printf_("\n");
+}
+
+/* ---- 访问统计 (get / record_io 的顺手维护) ---------------------------
+ * 纯整数, 调用方持 s->lock。刻意不做任何推理 —— get 的热路径只多这几条
+ * 运算, 推理被 FC_NN_STALE_TICK 限流在扫描/衰减路径上。 */
+
+static inline uint32_t fc_nn_iat(file_cache_cpu_t *s, file_cache_entry_t *e) {
+    uint64_t d = (s->clock > e->last_iat) ? (s->clock - e->last_iat) : 0u;
+    return (d > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)d;
+}
+
+static inline void fc_nn_touch_hit(file_cache_cpu_t *s, file_cache_entry_t *e) {
+    uint32_t iat = fc_nn_iat(s, e);
+    e->last_iat = (uint32_t)s->clock;
+    e->iat_ewma = (e->iat_ewma * 7u + iat) / 8u;
+    if (iat <= FC_NN_BURST_IAT_TICK) {
+        if (e->burst_ewma < 0xFFFFu) e->burst_ewma++;
+    } else {
+        e->burst_ewma >>= 1;      /* 稀疏访问: 突发计数折半 */
+    }
+}
+
+/* ---- 特征构造 --------------------------------------------------------
+ * 归一化全部走 fc_nn.h 里的整数公式 (fcn_log2_q7 / fcn_ratio_q7), 与
+ * tools/gen_fc_nn.c 的实现一一对应 —— 换成浮点 log2 就会在边界值上
+ * 差 1, 级联升级率与 golden 全部对不上。 */
+void fc_nn_build_feat(file_cache_cpu_t *s, const file_cache_entry_t *e, fcn_feat_t *f) {
+    uint64_t hits = s->hits, misses = s->misses;
+    uint64_t free_pages = PMM::FreePages();
+    uint64_t total_pages = PMM::pmm_bitmap_pages;
+
+    f->cur[0]  = fcn_log2_q7(e->access_freq, 8u);
+    f->cur[1]  = fcn_log2_q7(e->total_io_len, 16u);
+    f->cur[2]  = fcn_log2_q7((s->clock > e->last_access_tick) ? (s->clock - e->last_access_tick) : 0u, 8u);
+    f->cur[3]  = fcn_log2_q7((s->clock > e->create_tick) ? (s->clock - e->create_tick) : 0u, 10u);
+    f->cur[4]  = fcn_log2_q7(e->iat_ewma, 8u);
+    f->cur[5]  = fcn_log2_q7(e->burst_ewma, 6u);
+    {
+        uint64_t den = (uint64_t)e->access_freq * (uint64_t)e->data_len;
+        f->cur[6] = fcn_ratio_q7(e->total_io_len, den);
+    }
+    f->cur[7]  = fcn_log2_q7(e->file_size, 20u);
+    f->cur[8]  = fcn_ratio_q7(e->data_len, e->file_size);
+    f->cur[9]  = fcn_log2_q7(e->osc_count, 6u);
+    f->cur[10] = fcn_bool_q7(e->is_dirty);
+    f->cur[11] = fcn_bool_q7(e->access_freq == 0);
+    f->cur[12] = fcn_bool_q7(e->pin_count > 0);
+    /* 相对热度: 这个条目占本核总访问频次的比例。绝对 freq 在"整核都很热"
+       和"整核都很冷"两种状态下不可比, 归一化之后才可比。 */
+    f->cur[13] = fcn_ratio_q7(e->access_freq, s->total_cache_freq);
+    f->cur[14] = fcn_ratio_q7(hits, hits + misses);
+    f->cur[15] = fcn_ratio_q7(total_pages - (free_pages < total_pages ? free_pages : total_pages),
+                              total_pages);
+
+    for (uint32_t sl = 0; sl < FCN_HIST_SLOT; sl++)
+        for (uint32_t d = 0; d < FCN_HIST_DIM; d++)
+            f->hist[sl][d] = e->nn_hist[sl][d];
+}
+
+/* 历史窗口右移一格, 槽 0 写本次的 {iat, burst, io_len, io_density} */
+static inline void fc_nn_push_hist(file_cache_entry_t *e, const fcn_feat_t *f) {
+    for (uint32_t sl = FCN_HIST_SLOT - 1u; sl > 0u; sl--)
+        for (uint32_t d = 0; d < FCN_HIST_DIM; d++)
+            e->nn_hist[sl][d] = e->nn_hist[sl - 1u][d];
+    e->nn_hist[0][0] = f->cur[4];
+    e->nn_hist[0][1] = f->cur[5];
+    e->nn_hist[0][2] = f->cur[1];
+    e->nn_hist[0][3] = f->cur[6];
+}
+
+/* 对一个条目跑频率头。返回 1 = 真的推理了, 0 = 跳过 (未启用 / 不够旧)。
+ * 调用方持 s->lock。 */
+int32_t fc_nn_infer_entry(file_cache_cpu_t *s, file_cache_entry_t *e) {
+    if (unlikely(!s->nn_enabled)) return 0;
+    if (s->clock - e->nn_tick < FC_NN_STALE_TICK) return 0;
+
+    fcn_feat_t f;
+    fc_nn_build_feat(s, e, &f);
+
+    fcn_result_t r;
+    fcn_freq_infer(&fcn_freq_model_v1, &f, &r);
+
+    e->nn_cls  = (uint32_t)r.cls;
+    e->nn_tick = (uint32_t)s->clock;
+    fc_nn_push_hist(e, &f);
+
+    s->nn_infer_cnt++;
+    if (r.escalated) s->nn_esc_cnt++;
+    return 1;
 }
 
 #pragma endregion
@@ -507,6 +674,18 @@ void file_cache_cpu_init(file_cache_cpu_t *s, uint32_t cpu_id,
     s->io_congestion = 0;
     s->total_writeback_failures = 0;
 
+    /* FC-NN v1: 预算基准由 file_cache_set_limits 填; nn_enabled 由自检决定 ——
+       自检不过就整条 NN 路径关掉, 行为与改动前完全一致。 */
+    for (uint32_t c = 0; c < FCN_CLASS_N; c++) s->nn_cls_bytes[c] = 0;
+    s->nn_prev_hits = 0; s->nn_prev_misses = 0; s->nn_prev_evictions = 0;
+    s->nn_prev_hit_q10 = 0; s->nn_prev_free_q10 = 0;
+    s->nn_size_cls = FCN_CLS_MID;   /* 乘数 x1.0 = FCN_SIZE_MUL_Q8_3 */
+    s->nn_size_streak = 0;
+    s->nn_size_dir = 0;
+    s->nn_base_soft = 0; s->nn_min_soft = 0; s->nn_max_soft = 0;
+    s->nn_enabled = (fc_nn_selftest() == 0) ? 1u : 0u;
+    s->nn_epoch = 0; s->nn_infer_cnt = 0; s->nn_esc_cnt = 0;
+
     spinlock_lock(&g_fc_init_lock);
     if (likely(cpu_id < FC_MAX_CPUS)) {
         g_fc_cpus[cpu_id] = s;
@@ -544,6 +723,19 @@ void file_cache_set_limits(file_cache_cpu_t *s, uint64_t soft_limit, uint64_t ha
     spinlock_lock(&s->lock);
     s->soft_limit = soft_limit;
     s->hard_limit = hard_limit;
+    /* FC-NN: 记住基准预算, 预算头只在这个基准上乘乘数。
+       上下限是硬钳 —— NN 只能在 [1/4, 3] 倍之间动, 永远压不到 0、
+       也永远吃不满整机内存。 */
+    if (s->nn_base_soft == 0) {
+        s->nn_base_soft = soft_limit;
+        s->nn_min_soft  = soft_limit / 4u;
+        s->nn_max_soft  = soft_limit * 3u;
+        /* hard 恒等于 soft*2, 所以 soft 的上限必须压到 hard/2, 否则放大之后
+           hard_limit 会超过调用方给的硬上限。 */
+        if (hard_limit > 0 && s->nn_max_soft > hard_limit / 2u)
+            s->nn_max_soft = hard_limit / 2u;
+        if (s->nn_min_soft < (256u << 10)) s->nn_min_soft = (256u << 10);
+    }
     spinlock_unlock(&s->lock);
 }
 
@@ -806,6 +998,7 @@ void *file_cache_get(file_cache_cpu_t *s, const uint8_t *key, uint32_t key_len,
         e->access_freq = (e->access_freq == 0) ? 1 : e->access_freq + 1;
         e->total_io_len += io_len;
         e->last_access_tick = s->clock;
+        fc_nn_touch_hit(s, e);          /* FC-NN: 顺手维护 iat/burst 统计 */
         s->total_cache_io += io_len;
         s->total_cache_freq++;
         fc_lru_move_to_back(s, e);
@@ -870,6 +1063,7 @@ void *file_cache_get(file_cache_cpu_t *s, const uint8_t *key, uint32_t key_len,
                 s->migrations_in++;
 
                 re->pin_count++;
+                fc_nn_touch_hit(s, re);     /* FC-NN: 迁移命中同样算一次到达 */
                 if (out_len) *out_len = re->data_len;
                 if (out_entry) *out_entry = re;
                 void *data = re->data;
@@ -954,6 +1148,7 @@ int32_t file_cache_record_io(file_cache_cpu_t *s, const uint8_t *key, uint32_t k
         e->total_io_len += io_len;
         if (file_size > 0) e->file_size = file_size;
         if (file_id != 0) e->file_id = file_id;
+        fc_nn_touch_hit(s, e);          /* FC-NN */
         s->total_cache_io += io_len;
         s->total_cache_freq++;
         fc_lru_move_to_back(s, e);
@@ -1071,6 +1266,13 @@ int32_t file_cache_promote(file_cache_cpu_t *s, const uint8_t *key, uint32_t key
     e->last_access_tick = s->clock;
     e->total_io_len = data_len;
     e->access_freq = 1;
+    /* FC-NN: 新条目先给一个保守档位 (刚被访问一次), nn_tick=0 让下一次扫描
+       立刻重算 —— 不给"永远不被推理"的条目留口子。 */
+    e->nn_cls = FCN_CLS_LOW;
+    e->nn_tick = 0;
+    e->last_iat = (uint32_t)s->clock;
+    e->iat_ewma = FC_NN_BURST_IAT_TICK * 4u;
+    e->burst_ewma = 0;
 
     bool need_broadcast = false;
     file_cache_entry_t *victims[8] = {0};
@@ -1290,6 +1492,10 @@ int32_t file_cache_readahead(file_cache_cpu_t *s, const uint8_t *key, uint32_t k
     e->create_tick = s->clock;
     e->total_io_len = 0;
     e->access_freq = 0; // 标记为预读冷数据
+    /* FC-NN: 预读条目从 DEAD 档起步 (还没人真访问过), 下次扫描重算。 */
+    e->nn_cls = FCN_CLS_DEAD;
+    e->nn_tick = 0;
+    e->last_iat = (uint32_t)s->clock;
 
     if (use_inline) {
         __memcpy(e->inline_data, data, data_len);
@@ -1393,8 +1599,9 @@ void file_cache_invalidate_file(file_cache_cpu_t *s, uint64_t file_id,
                 s->total_cache_freq -= e->access_freq;
                 __atomic_fetch_sub(&s->total_entries, 1, __ATOMIC_RELAXED);
                 spinlock_unlock(&s->lock);
-                kfree(e->data);
-                kfree(e);
+                /* 原实现直接 kfree(e->data); kfree(e) —— 漏掉 e->key,
+                   每次按文件失效都泄漏一个 key 缓冲。走统一释放路径。 */
+                fc_entry_free(e);
                 continue;
             }
         } else if (e) {

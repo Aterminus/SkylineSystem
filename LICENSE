@@ -29,4 +29,4 @@ This repository aims for REUSE Specification 3.3 compliance. SPDX headers
 cover 100% of tracked files: every source, build and documentation file carries
 SPDX-FileCopyrightText (author only, no filename) and SPDX-License-Identifier
 tags; binary/data/license-text files are covered by REUSE.toml annotations.
-All license texts live in LICENSES/. The gate is res/scripts/check_spdx.py.
+All license texts live in LICENSES/. The gate is tools/bin/check_spdx.

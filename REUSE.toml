@@ -78,7 +78,17 @@ SPDX-License-Identifier = "BSD-2-Clause"
 # 桌面曾内嵌 Lua 5.4 (programs/desktop/lua/, 上游零 patch)；现已改为经
 # lib/bin/luajit.so 调用 LuaJIT 2.1，那份 vendored 源码已从仓库删除。
 [[annotations]]
-path = ["lib/luajit/COPYRIGHT", "lib/luajit/README"]
+path = [
+    "lib/luajit/COPYRIGHT", 
+    "lib/luajit/README",
+    "lib/luajit/src/.gitignore",
+    "lib/luajit/src/Makefile",
+    "lib/luajit/src/Makefile.dep",
+    "lib/luajit/src/host/.gitignore",
+    "lib/luajit/src/host/README",
+    "lib/luajit/.relver",
+    "lib/luajit/dynasm"
+]
 SPDX-FileCopyrightText = "Mike Pall"
 SPDX-License-Identifier = "MIT"
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // GENERATED FILE -- DO NOT EDIT.
 // Source: programs/dos/trampoline.nasm
-// Regenerate: python3 res/scripts/gen_dosvm_trampoline.py
+// Regenerate: tools/bin/gen_dosvm_trampoline
 // NASM -f bin, org 0x70000; copied verbatim to physical 0x70000.
 #pragma once
 
