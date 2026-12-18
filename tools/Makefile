@@ -61,6 +61,12 @@ $(BIN)/%: %.c $(HDRS) | $(BIN)
 $(BIN)/gen_nn: gen_nn.c $(HDRS) | $(BIN)
 	$(CC) $(CFLAGS) -idirafter ../kernel/include $< -o $@ $(LDFLAGS) $(LDLIBS)
 
+# gen_fc_nn 直接 include 内核契约头 fc_nn.h（归一化/推理共用同一份实现）。
+# 这条依赖以前漏了：改了 fc_nn.h 之后 make tools 不重编，跑的还是旧二进制，
+# 训练出来的权重/自检向量和内核当前实现根本不是同一套。
+$(BIN)/gen_fc_nn: gen_fc_nn.c $(HDRS) ../kernel/include/kmod/contracts/fc_nn.h | $(BIN)
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDLIBS)
+
 # selftest：核对自带实现的正确性（哈希已知向量、正则语义、PNG/PPM 往返）。
 $(BIN)/selftest: selftest.c $(HDRS) | $(BIN)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDLIBS)

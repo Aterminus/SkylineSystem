@@ -20,8 +20,10 @@
  * 产出同一份权重。
  *
  * 数据来源：合成的**量化交易风格**访问流（Zipf 热点 + Gamma 簇状突发 +
- * 微秒级到达间隔），不是真机 trace。真机部署前必须用真机 trace 重训 ——
- * QEMU/TCG 的时间是假的。
+ * 微秒级到达间隔），不是真机 trace —— 权重只是**冷启动先验**，不是终点。
+ * 部署到真机后由内核的在线自适应层接着学（每核 8 维 logits 偏置，按真实
+ * 观测 delta-rule 微调，见 fc_nn.h 的 FCN_BIAS_* 与 fc.cpp/fc_idle.cpp 的
+ * 对账逻辑），不需要拿真机 trace 回来重训。
  *
  * 用法（从仓库根）：
  *     tools/bin/gen_fc_nn [--out kernel/include/fs/fc_nn_weights.h]
@@ -792,7 +794,9 @@ int main(int argc, char **argv)
         "// SPDX-FileCopyrightText: 2026 Yo-yo-ooo\n"
         "// SPDX-License-Identifier: GPL-2.0-only\n"
         "// 由 tools/gen_fc_nn.c 生成, 勿手改。\n"
-        "// 合成数据训练 (量化交易风格访问流); 真机部署前必须用真机 trace 重训。\n"
+        "// 合成数据训练 (量化交易风格访问流), 只作冷启动先验。\n"
+        "// 运行时由内核在线自适应: 每核 8 维 logits 偏置按真实观测 delta-rule 微调,\n"
+        "// 不需要拿真机 trace 重训 (见 fc_nn.h 的 FCN_BIAS_* 与 fc.cpp/fc_idle.cpp)。\n"
         "#ifndef _SKY_FC_NN_WEIGHTS_H_\n"
         "#define _SKY_FC_NN_WEIGHTS_H_\n"
         "\n"

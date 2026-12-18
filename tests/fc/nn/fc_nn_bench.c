@@ -94,21 +94,25 @@ static void check_golden_size(void)
 }
 
 /* ---- 2) 归一化查表 ----------------------------------------------------
- * 期望值由 Python 侧用同一套整数公式算出后手抄, 覆盖: 0 / 1 / 2 的幂 / 2 的
- * 幂减一 / 极大值 / 负数截断 / 分母为 0。 */
+ * 期望值由 fcn_log2_q7 的实现公式逐步推演得出 (e = floor(log2 v),
+ * frac = (v << (63-e)) >> 59 & 15, q4 = e*16 + frac, r = (q4*127 + den/2)/den,
+ * den = div*16, 最后钳到 [-127,127])。覆盖: 0 / 1 / 2 的幂 / 2 的幂减一 /
+ * 极大值 / 钳位。
+ * 注意 v=3 那条: 真值 log2(3)*16 = 25.4, 实现给 24 —— 小数位取的是尾数的线性
+ * 4 bit 而不是 log2(尾数), 这是刻意的纯整数近似 (见 fc_nn.h 的注释)。 */
 static void check_norm(void)
 {
     struct { uint64_t v; uint32_t div; int want; } lt[] = {
-        {0ull,          8,  -127},
-        {1ull,          8,     0},
-        {2ull,          8,    16},
-        {3ull,          8,    25},
-        {4ull,          8,    32},
-        {255ull,        8,   127},   /* 2^8-1: 钳到顶 */
-        {256ull,        8,   127},
-        {1024ull,      16,    64},
-        {0x100000ull,  20,    64},
-        {0xFFFFFFFFull, 20,  127},   /* 钳 */
+        {0ull,          8,  -127},   /* 早退 */
+        {1ull,          8,     0},   /* e=0  frac=0  q4=0   */
+        {2ull,          8,    16},   /* e=1  frac=0  q4=16  */
+        {3ull,          8,    24},   /* e=1  frac=8  q4=24  (真值 25, 线性尾数近似) */
+        {4ull,          8,    32},   /* e=2  frac=0  q4=32  */
+        {255ull,        8,   126},   /* e=7  frac=15 q4=127 → 126, 尚未钳 */
+        {256ull,        8,   127},   /* e=8  frac=0  q4=128 → 127, 恰好到顶 */
+        {1024ull,      16,    79},   /* e=10 frac=0  q4=160 → 79 */
+        {0x100000ull,  20,   127},   /* e=20 frac=0  q4=320 → 127 */
+        {0xFFFFFFFFull, 20,  127},   /* q4=511 → 203, 钳到 127 */
     };
     for (unsigned i = 0; i < sizeof(lt) / sizeof(lt[0]); i++) {
         int got = fcn_log2_q7(lt[i].v, lt[i].div);
@@ -150,6 +154,56 @@ static void check_norm(void)
         CHECK(fcn_size_mul_q8(c) > fcn_size_mul_q8(c - 1u), "size mul not monotone at %u", c);
 
     printf("[norm] 查表 + 常量自洽完成\n");
+}
+
+/* ---- 2.5) 在线自适应层 -------------------------------------------------
+ * 偏置层必须是"零偏置 = 原推理核"的恒等扩展, 且 delta-rule 有界。 */
+static void check_adaptive(void)
+{
+    struct { uint64_t cnt; uint8_t want; } ct[] = {
+        {0, 0}, {1, 1}, {2, 2}, {3, 2}, {4, 3}, {7, 3}, {8, 4}, {15, 4},
+        {16, 5}, {31, 5}, {32, 6}, {63, 6}, {64, 7}, {1ull << 40, 7},
+    };
+    for (unsigned i = 0; i < sizeof(ct) / sizeof(ct[0]); i++) {
+        uint8_t got = fcn_cls_of_count(ct[i].cnt);
+        CHECK(got == ct[i].want, "cls_of_count(%llu)=%u want=%u",
+              (unsigned long long)ct[i].cnt, (unsigned)got, (unsigned)ct[i].want);
+    }
+
+    /* 零偏置: 与原推理核逐位一致 */
+    fcn_feat_t f;
+    for (uint32_t k = 0; k < FCN_FEAT_N; k++) f.cur[k] = (int8_t)fcn_golden_x[0][k];
+    for (uint32_t s = 0; s < FCN_HIST_SLOT; s++)
+        for (uint32_t d = 0; d < FCN_HIST_DIM; d++)
+            f.hist[s][d] = (int8_t)fcn_golden_x[0][FCN_FEAT_N + s * FCN_HIST_DIM + d];
+    fcn_result_t r0, r1;
+    fcn_freq_infer(&fcn_freq_model_v1, &f, &r0);
+    r1 = r0;
+    int16_t zero_bias[FCN_CLASS_N] = {0};
+    fcn_bias_apply(&r1, zero_bias);
+    CHECK(r1.cls == r0.cls && r1.margin == r0.margin, "zero-bias changed result");
+
+    /* delta-rule: pred!=truth 推一步, 方向对, 并且有界 */
+    int16_t b[FCN_CLASS_N] = {0};
+    fcn_bias_update(b, 2, 5);
+    CHECK(b[5] == (int16_t)FCN_BIAS_STEP && b[2] == -(int16_t)FCN_BIAS_STEP,
+          "bias_update step wrong: b[5]=%d b[2]=%d", (int)b[5], (int)b[2]);
+    fcn_bias_update(b, 2, 2);   /* pred==truth 不动 */
+    CHECK(b[5] == (int16_t)FCN_BIAS_STEP, "bias_update changed on correct pred");
+    for (int i = 0; i < 128; i++) fcn_bias_update(b, 2, 5);
+    CHECK(b[5] == (int16_t)FCN_BIAS_MAX && b[2] == -(int16_t)FCN_BIAS_MAX,
+          "bias_update not clamped: b[5]=%d b[2]=%d", (int)b[5], (int)b[2]);
+
+    /* 偏置真能把 argmax 掰到另一档 (golden[0] 原始 argmax=2, 掰到 0) */
+    fcn_result_t r = r0;
+    int16_t flip[FCN_CLASS_N] = {0};
+    flip[0] = (int16_t)FCN_BIAS_MAX;
+    flip[2] = -(int16_t)FCN_BIAS_MAX;
+    fcn_bias_apply(&r, flip);
+    CHECK(r0.cls == 2u && r.cls == 0u, "bias_apply flip failed: r0.cls=%u r.cls=%u",
+          (unsigned)r0.cls, (unsigned)r.cls);
+
+    printf("[adaptive] 分桶 / 零偏置恒等 / delta-rule 有界 / 翻转 检查完成\n");
 }
 
 /* ---- 3) 周期基准 ------------------------------------------------------ */
@@ -239,6 +293,7 @@ int main(void)
     check_norm();
     check_golden_freq();
     check_golden_size();
+    check_adaptive();
     bench();
     printf("\n%s  failures=%d\n", failures ? "*** FAILED ***" : "OK", failures);
     return failures ? 1 : 0;

@@ -149,7 +149,11 @@ static void fc_nn_build_sfeat(file_cache_cpu_t *s, int8_t x[FCN_SFEAT_N])
 
     x[0]  = (int8_t)((free_q10 * 127u) / 1024u);
     x[1]  = fcn_sratio_q7((int64_t)free_q10 - (int64_t)s->nn_prev_free_q10, 1024);
-    x[2]  = fcn_ratio_q7(s->total_cache_bytes, s->soft_limit);
+    /* 分母是基准预算 nn_base_soft, 不是当前 soft_limit。训练侧模拟器里
+       缓存大小恒等于 base_budget, cache_fill 就是 total_cache / base ——
+       拿跟着 NN 变的 soft_limit 当分母, 一旦缩到 base/4 比值就恒饱和、
+       涨到 3x 又永远偏小, 训练/推理特征对不上。 */
+    x[2]  = fcn_ratio_q7(s->total_cache_bytes, s->nn_base_soft);
     x[3]  = (int8_t)((hit_q10 * 127u) / 1024u);
     x[4]  = fcn_sratio_q7((int64_t)hit_q10 - (int64_t)s->nn_prev_hit_q10, 1024);
     x[5]  = fcn_ratio_q7(d_evict, __atomic_load_n(&s->total_entries, __ATOMIC_RELAXED));
@@ -179,15 +183,82 @@ static void fc_nn_build_sfeat(file_cache_cpu_t *s, int8_t x[FCN_SFEAT_N])
 /* ---- 预算头应用 ------------------------------------------------------
  * argmax 在相邻档之间来回跳会让 soft_limit 每周期抖动, 所以加滞回: 连续
  * FC_NN_SIZE_HYST 个周期给出同方向变化才真的改档。 */
+
+/* ---- 空闲页护栏 --------------------------------------------------------
+ * soft 上限放开到 base*3 之后, 4 个核全顶格的账面数字是 soft 3x、hard 6x
+ * 基准预算 —— 2GB 档无所谓, 64MB 档光缓存就能把 55MiB 可用内存吃空。
+ * 所以乘数算出来的 want 还要按**实时空闲页**过一道闸:
+ *   - 保留水位 reserve = 总物理页的 1/8, 缓存不许吃到这里以下;
+ *   - 本核天花板 = 当前占用 + (空闲页 - reserve)/(2*ncpu), 可正可负:
+ *     空闲在线上 = 本核允许涨这么多; 在线下 = 按同一比例往回缩;
+ *   - soft 和 hard 都不许超过天花板。hard 也得钳 —— 机器满载时 idle 跑不到,
+ *     限位是冻结的, 只有把"冻结时全核一起顶到 hard"的最坏情况也计入,
+ *     "空闲不跌破保留水位"才成立 (各核还能涨的量合计 <= 剩余空闲的一半)。
+ * 空闲充裕时天花板远大于 base*3, 3 倍预算原样生效; 紧的时候自动收。 */
+static uint64_t fc_nn_mem_ceiling(file_cache_cpu_t *s)
+{
+    int64_t total_pg = (int64_t)PMM::pmm_bitmap_pages;
+    if (unlikely(total_pg <= 0)) return UINT64_MAX;   /* 宿主桩无物理内存模型 */
+
+    int64_t free_pg   = (int64_t)PMM::FreePages();
+    int64_t ncpu      = (int64_t)(g_num_active_cpus ? g_num_active_cpus : 1u);
+    int64_t reserve_pg = total_pg >> 3;
+    int64_t share      = ((free_pg - reserve_pg) * 4096) / (2 * ncpu);
+    int64_t ceil       = (int64_t)s->total_cache_bytes + share;
+    if (ceil < (int64_t)s->nn_min_soft) ceil = (int64_t)s->nn_min_soft;
+    return (uint64_t)ceil;
+}
+
+/* ---- 预算头在线对账 (部署即学习) --------------------------------------
+ * 真机负载和合成模拟器不可能同分布, 所以不要求"拿真机 trace 回去重训" ——
+ * 权重 static const 不动, 每核在 nn_size_bias 上在线学: 看上一周期给出的
+ * 预算到位没有。
+ *   - 预算顶满 (used >= hard*15/16) 还在淘汰 → 给少了, 把偏置往上一档推;
+ *   - 预算用了不到 1/4 且一次淘汰都没有    → 给多了, 往下一档推。
+ * 护栏/硬上限把 want 压得比档位本身还小时不算"预测偏小"(那是内存不够,
+ * 不是头学错了), 不产生反馈。每周期最多一步, 有界 (FCN_BIAS_MAX)。 */
+static void fc_nn_size_feedback(file_cache_cpu_t *s)
+{
+    if (s->nn_epoch == 0u) return;
+
+    uint64_t d_ev = (s->evictions >= s->nn_prev_epoch_evictions)
+                    ? (s->evictions - s->nn_prev_epoch_evictions) : s->evictions;
+    s->nn_prev_epoch_evictions = s->evictions;
+    if (s->total_entries == 0u) return;
+
+    const uint64_t used = s->total_cache_bytes;
+    const uint64_t soft = s->soft_limit;
+    const uint64_t hard = s->hard_limit;
+    const uint32_t cur  = s->nn_size_cls;
+
+    uint64_t raw = (s->nn_base_soft * (uint64_t)fcn_size_mul_q8(cur)) / (uint64_t)FCN_SIZE_BASE_Q8;
+    if (raw < s->nn_min_soft) raw = s->nn_min_soft;
+    if (raw > s->nn_max_soft) raw = s->nn_max_soft;
+
+    int32_t dir = 0;
+    if (hard > 0 && hard >= raw && used >= hard - (hard >> 4) && d_ev > 0u)
+        dir = 1;                              /* 顶格了还被淘汰, 且不是护栏掐的 */
+    else if (soft > 0 && used < (soft >> 2) && d_ev == 0u)
+        dir = -1;                             /* 长期只用四分之一, 给多了 */
+
+    uint32_t tgt = cur;
+    if (dir > 0 && cur + 1u < FCN_CLASS_N) tgt = cur + 1u;
+    if (dir < 0 && cur > 0u)               tgt = cur - 1u;
+    if (tgt != cur) fcn_bias_update(s->nn_size_bias, (uint8_t)cur, (uint8_t)tgt);
+}
+
 static void fc_nn_apply_sizing(file_cache_cpu_t *s)
 {
     if (unlikely(!s->nn_enabled) || s->nn_base_soft == 0) return;
+
+    fc_nn_size_feedback(s);
 
     int8_t x[FCN_SFEAT_N];
     fc_nn_build_sfeat(s, x);
 
     fcn_result_t r;
     fcn_size_infer(&fcn_size_model_v1, x, &r);
+    fcn_bias_apply(&r, s->nn_size_bias);     /* 权重不变, 只叠在线偏置 */
 
     if ((uint32_t)r.cls != s->nn_size_cls) {
         int32_t dir = ((int32_t)r.cls > (int32_t)s->nn_size_cls) ? 1 : -1;
@@ -209,8 +280,14 @@ static void fc_nn_apply_sizing(file_cache_cpu_t *s)
     if (want < s->nn_min_soft) want = s->nn_min_soft;
     if (want > s->nn_max_soft) want = s->nn_max_soft;
 
+    /* 空闲页护栏 (见上): ceil >= nn_min_soft, 所以钳完不会掉到下限之下 */
+    uint64_t ceil = fc_nn_mem_ceiling(s);
+    if (want > ceil) want = ceil;
+
     s->soft_limit = want;
-    s->hard_limit = want * 2u;
+    uint64_t hard = want * 2u;
+    if (hard > ceil) hard = ceil;
+    s->hard_limit = hard;
     s->nn_epoch++;
 }
 

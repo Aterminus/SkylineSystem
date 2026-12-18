@@ -223,11 +223,13 @@ void file_cache_nn_report(file_cache_cpu_t *s) {
         ? (uint32_t)((uint64_t)s->nn_esc_cnt * 1000u / (uint64_t)s->nn_infer_cnt)
         : 0u;
     printf_("[fc-nn] cpu=%u en=%u epoch=%u size_cls=%u soft=%lluK hard=%lluK "
-            "infer=%u esc=%u (%u.%u%%)\n",
+            "free=%lluK infer=%u esc=%u (%u.%u%%) fb=%u/%u\n",
             s->cpu_id, s->nn_enabled, s->nn_epoch, s->nn_size_cls,
             (unsigned long long)(s->soft_limit >> 10),
             (unsigned long long)(s->hard_limit >> 10),
-            s->nn_infer_cnt, s->nn_esc_cnt, pm / 10u, pm % 10u);
+            (unsigned long long)((PMM::FreePages() << 12) >> 10),
+            s->nn_infer_cnt, s->nn_esc_cnt, pm / 10u, pm % 10u,
+            s->nn_fb_hit, s->nn_fb_seen);
     printf_("[fc-nn] cpu=%u cls_bytes(K):", s->cpu_id);
     for (uint32_t c = 0; c < FCN_CLASS_N; c++)
         printf_(" %u:%llu", c, (unsigned long long)(s->nn_cls_bytes[c] >> 10));
@@ -303,19 +305,36 @@ static inline void fc_nn_push_hist(file_cache_entry_t *e, const fcn_feat_t *f) {
 }
 
 /* 对一个条目跑频率头。返回 1 = 真的推理了, 0 = 跳过 (未启用 / 不够旧)。
- * 调用方持 s->lock。 */
+ * 调用方持 s->lock。
+ *
+ * 在线自适应: 推理前先给上一次预测对账 —— 距上次推理这段时间里真实发生的
+ * 访问次数 (access_freq 增量) 归桶就是 truth, 跟当时预测的 nn_cls 对不上
+ * 就按 delta-rule 推一下本核的频率头偏置 (fcn_bias_update)。对账用的是
+ * 真实观测, 不是合成标签, 所以部署到真机后分布再偏也会自己跟着纠回来。 */
 int32_t fc_nn_infer_entry(file_cache_cpu_t *s, file_cache_entry_t *e) {
     if (unlikely(!s->nn_enabled)) return 0;
     if (s->clock - e->nn_tick < FC_NN_STALE_TICK) return 0;
+
+    if (e->nn_tick != 0u) {
+        uint64_t got = (e->access_freq >= e->nn_pred_freq)
+                       ? (e->access_freq - e->nn_pred_freq) : e->access_freq;
+        uint8_t truth = fcn_cls_of_count(got);
+        uint8_t pred  = (uint8_t)e->nn_cls;
+        fcn_bias_update(s->nn_freq_bias, pred, truth);
+        s->nn_fb_seen++;
+        if (pred == truth) s->nn_fb_hit++;
+    }
 
     fcn_feat_t f;
     fc_nn_build_feat(s, e, &f);
 
     fcn_result_t r;
     fcn_freq_infer(&fcn_freq_model_v1, &f, &r);
+    fcn_bias_apply(&r, s->nn_freq_bias);     /* 权重不变, 只叠在线偏置 */
 
     e->nn_cls  = (uint32_t)r.cls;
     e->nn_tick = (uint32_t)s->clock;
+    e->nn_pred_freq = e->access_freq;
     fc_nn_push_hist(e, &f);
 
     s->nn_infer_cnt++;
@@ -676,7 +695,11 @@ void file_cache_cpu_init(file_cache_cpu_t *s, uint32_t cpu_id,
 
     /* FC-NN v1: 预算基准由 file_cache_set_limits 填; nn_enabled 由自检决定 ——
        自检不过就整条 NN 路径关掉, 行为与改动前完全一致。 */
-    for (uint32_t c = 0; c < FCN_CLASS_N; c++) s->nn_cls_bytes[c] = 0;
+    for (uint32_t c = 0; c < FCN_CLASS_N; c++) {
+        s->nn_cls_bytes[c] = 0;
+        s->nn_freq_bias[c] = 0;      /* 在线自适应: 冷启动先验 = 原权重, 偏置从 0 学起 */
+        s->nn_size_bias[c] = 0;
+    }
     s->nn_prev_hits = 0; s->nn_prev_misses = 0; s->nn_prev_evictions = 0;
     s->nn_prev_hit_q10 = 0; s->nn_prev_free_q10 = 0;
     s->nn_size_cls = FCN_CLS_MID;   /* 乘数 x1.0 = FCN_SIZE_MUL_Q8_3 */
@@ -685,6 +708,8 @@ void file_cache_cpu_init(file_cache_cpu_t *s, uint32_t cpu_id,
     s->nn_base_soft = 0; s->nn_min_soft = 0; s->nn_max_soft = 0;
     s->nn_enabled = (fc_nn_selftest() == 0) ? 1u : 0u;
     s->nn_epoch = 0; s->nn_infer_cnt = 0; s->nn_esc_cnt = 0;
+    s->nn_fb_seen = 0; s->nn_fb_hit = 0;
+    s->nn_prev_epoch_evictions = 0;
 
     spinlock_lock(&g_fc_init_lock);
     if (likely(cpu_id < FC_MAX_CPUS)) {
@@ -725,15 +750,15 @@ void file_cache_set_limits(file_cache_cpu_t *s, uint64_t soft_limit, uint64_t ha
     s->hard_limit = hard_limit;
     /* FC-NN: 记住基准预算, 预算头只在这个基准上乘乘数。
        上下限是硬钳 —— NN 只能在 [1/4, 3] 倍之间动, 永远压不到 0、
-       也永远吃不满整机内存。 */
+       也永远吃不满整机内存。
+       上限就是 3 倍, 不再按 hard/2 收回来: 两个调用方传的 hard 恒等于
+       soft*2, 按 hard/2 钳等于把上限钉死在 base, 预算头只能缩不能扩,
+       3 倍档位形同虚设。真机内存吃不吃得下由 fc_nn_apply_sizing() 的
+       空闲页护栏按实时剩余内存动态决定, 不在这里按静态数字一刀切。 */
     if (s->nn_base_soft == 0) {
         s->nn_base_soft = soft_limit;
         s->nn_min_soft  = soft_limit / 4u;
         s->nn_max_soft  = soft_limit * 3u;
-        /* hard 恒等于 soft*2, 所以 soft 的上限必须压到 hard/2, 否则放大之后
-           hard_limit 会超过调用方给的硬上限。 */
-        if (hard_limit > 0 && s->nn_max_soft > hard_limit / 2u)
-            s->nn_max_soft = hard_limit / 2u;
         if (s->nn_min_soft < (256u << 10)) s->nn_min_soft = (256u << 10);
     }
     spinlock_unlock(&s->lock);
@@ -1270,6 +1295,7 @@ int32_t file_cache_promote(file_cache_cpu_t *s, const uint8_t *key, uint32_t key
        立刻重算 —— 不给"永远不被推理"的条目留口子。 */
     e->nn_cls = FCN_CLS_LOW;
     e->nn_tick = 0;
+    e->nn_pred_freq = 0;           /* 还没有预测, 第一次推理不对账 */
     e->last_iat = (uint32_t)s->clock;
     e->iat_ewma = FC_NN_BURST_IAT_TICK * 4u;
     e->burst_ewma = 0;
@@ -1495,6 +1521,7 @@ int32_t file_cache_readahead(file_cache_cpu_t *s, const uint8_t *key, uint32_t k
     /* FC-NN: 预读条目从 DEAD 档起步 (还没人真访问过), 下次扫描重算。 */
     e->nn_cls = FCN_CLS_DEAD;
     e->nn_tick = 0;
+    e->nn_pred_freq = 0;
     e->last_iat = (uint32_t)s->clock;
 
     if (use_inline) {

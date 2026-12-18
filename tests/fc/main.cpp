@@ -237,6 +237,24 @@ int main() {
            (unsigned long long)(caches[0].misses + caches[1].misses + caches[2].misses + caches[3].misses),
            (unsigned long long)(caches[0].evictions + caches[1].evictions + caches[2].evictions + caches[3].evictions),
            (unsigned long long)(caches[0].migrations_in + caches[1].migrations_in + caches[2].migrations_in + caches[3].migrations_in));
+    {
+        /* FC-NN 在线自适应: 频率头推理了多少次, 对账样本里 pred==truth 占多少。
+           有样本就说明对账/delta-rule 这条路在真负载下真的跑起来了。 */
+        uint64_t inf = 0, seen = 0, hit = 0;
+        int32_t fb0 = 0;
+        for (int i = 0; i < NCACHE; i++) {
+            inf  += caches[i].nn_infer_cnt;
+            seen += caches[i].nn_fb_seen;
+            hit  += caches[i].nn_fb_hit;
+            fb0  += caches[i].nn_freq_bias[0];
+        }
+        printf("fc adaptive(freq): infer=%llu fb=%llu/%llu (%.1f%%) bias0=%d\n",
+               (unsigned long long)inf, (unsigned long long)hit, (unsigned long long)seen,
+               seen ? 100.0 * (double)hit / (double)seen : 0.0, (int)fb0);
+        uint64_t ep = 0;
+        for (int i = 0; i < NCACHE; i++) ep += caches[i].nn_epoch;
+        printf("fc adaptive(size): epochs=%llu\n", (unsigned long long)ep);
+    }
 
     // 终态清理检查: 每个缓存 destroy, 不应崩溃
     for (int i = 0; i < NCACHE; i++) file_cache_cpu_destroy(&caches[i]);

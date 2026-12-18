@@ -83,6 +83,7 @@ typedef struct file_cache_entry {
        上, 不进 get 的热路径。 */
     uint32_t            nn_cls;        /* 频率头输出 0..7 (FCN_CLS_*) */
     uint32_t            nn_tick;       /* 上次推理时的 s->clock */
+    uint64_t            nn_pred_freq;  /* 上次推理时的 access_freq (在线对账基线) */
     uint32_t            iat_ewma;      /* 到达间隔 EWMA (tick) */
     uint32_t            burst_ewma;    /* 连续密集访问计数 (非密集时折半) */
     uint32_t            last_iat;      /* 上次访问的 s->clock */
@@ -158,6 +159,11 @@ typedef struct file_cache_cpu {
     uint32_t nn_epoch;                   /* 已跑的预算头周期数 */
     uint32_t nn_infer_cnt;               /* 频率头推理次数 (诊断) */
     uint32_t nn_esc_cnt;                 /* 其中升级到 Full 的次数 (诊断) */
+    int16_t  nn_freq_bias[FCN_CLASS_N];  /* 频率头 logits 在线偏置 (每核独立学) */
+    int16_t  nn_size_bias[FCN_CLASS_N];  /* 预算头 logits 在线偏置 */
+    uint32_t nn_fb_seen;                 /* 频率头在线对账样本数 */
+    uint32_t nn_fb_hit;                  /* 其中 pred == truth 的样本数 */
+    uint64_t nn_prev_epoch_evictions;    /* 上周期末的 evictions (预算头对账用) */
 
     /* 回调签名补 file_id —— 写回必须经原始 filedesc
        直写 (消除路径重开 + O_TRUNC 截断同名新文件的风险) */

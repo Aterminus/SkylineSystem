@@ -40,6 +40,12 @@
  * 确定性：全整数、无浮点、无表驱动分支 —— 同一组权重在任何机器上给出逐位相同
  * 的 logits。这是能挂进 selftest 的前提：file_cache_cpu_init() 用 golden 向量
  * 自检，不一致就整条 NN 路径关掉、退回旧启发式，绝不带病上线。
+ *
+ * 自适应（部署即学习）：离线训练出来的权重只是冷启动先验，不是要拿真机
+ * trace 回去重训的终点。每个 CPU 各自维护一个 8 维 int16 的 logits 偏置向量
+ * （FCN_BIAS_MAX / FCN_BIAS_STEP），推理后拿真实观测对账、delta-rule 微调
+ * （fcn_bias_update / fcn_bias_apply）。权重 static const 保持逐位不变，
+ * selftest 仍盯原始推理核；偏置有界，只在分布漂移时纠偏。
  * ==========================================================================*/
 #ifndef _KMOD_CONTRACTS_FC_NN_H_
 #define _KMOD_CONTRACTS_FC_NN_H_
@@ -65,6 +71,20 @@
 
 #define FCN_LF_RELU   0x01u
 #define FCN_LF_FINAL  0x02u
+
+/* ---- 在线自适应层 (部署即学习, 不需要真机 trace 重训) ------------------
+ * 离线训练出的 static const 权重只是**冷启动先验**, 不是终点 —— 真机负载
+ * 和合成模拟器不可能同分布, 但把权重改掉代价大、风险高, 所以推理侧只留
+ * 一个 8 维 int16 的 logits 偏置向量, 每核各自维护、按真实观测在线学:
+ *   - 频率头: 推理时记下当期 access_freq, 下次推理时这段窗口内真实发生的
+ *     访问次数归桶即 truth; pred != truth 时 bias[truth] += STEP,
+ *     bias[pred] -= STEP (多类感知机的偏置版 delta-rule);
+ *   - 预算头: 周期末看利用率/淘汰压力 —— 顶格还在淘汰说明偏小, 长期只用
+ *     一点说明偏大, 往对应方向推偏置。
+ * 权重不动, 只动偏置; 偏置有界 (|bias| <= FCN_BIAS_MAX), 权重始终是主
+ * 信号, 偏置只在分布漂移时把 argmax 掰回来几档。全整数、无分配、无浮点。 */
+#define FCN_BIAS_MAX   4096    /* 偏置上下限 (raw acc 单位, 与末层 logits 同域) */
+#define FCN_BIAS_STEP   256    /* 每次预测落空推一步的大小 */
 
 /* ---- 频率档位（预测的下一周期访问次数） ------------------------------ */
 #define FCN_CLS_DEAD    0   /* 0 次：预读冷数据 / 已死 */
@@ -132,7 +152,7 @@
  *   #  名称            来源                                          归一化
  *   0  free_ratio      PMM::FreePages() / pmm_bitmap_pages            钳 1.0
  *   1  free_delta      (free_ratio - 上一周期 free_ratio)             钳 ±1
- *   2  cache_fill      total_cache_bytes / soft_limit                 钳 1.0
+ *   2  cache_fill      total_cache_bytes / nn_base_soft (x1.0 基准预算) 钳 1.0
  *   3  hit_rate        Δhits / (Δhits + Δmisses) 本周期               钳 1.0
  *   4  hit_delta       (hit_rate - 上一周期 hit_rate)                 钳 ±1
  *   5  evict_rate      Δevictions / total_entries                     钳 1.0
@@ -197,15 +217,23 @@ FCN_ABI_ASSERT(sizeof(fcn_result_t) == 40u, "fcn_result_t ABI freeze");
  * 训练侧必须用同一套公式，不允许换成浮点 log2 —— 一旦换，两边的 int8 特征
  * 就会在边界值上差 1，级联升级率与 golden 向量全部对不上。 */
 
-/* floor(log2(v)) 的 Q4 定点，再 /div 映射到 [-127,127]。
- * v == 0 → -127（最冷）；v == 1 → 0；v == 2^div → 127。 */
+/* floor(log2(v)) 的 Q4 定点近似，再 /div 映射到 [-127,127]。
+ * v == 0 → -127（最冷）；v == 1 → 0；v == 2^div → 127。
+ *
+ * 小数位取的是**尾数的线性** 4 bit，不是 log2(尾数)：v = 2^e * 1.f 时
+ * q4 = e*16 + f*16，而真值是 e*16 + log2(1.f)*16。1.f∈[1,2) 上两者最多差 1
+ * 个 Q4 单位 —— 这是刻意换来的纯整数实现，训练侧与推理侧共用同一个函数，
+ * 所以误差不构成训练/推理错配，只是特征本身带一个已知的小量化偏差。 */
 static inline int8_t fcn_log2_q7(uint64_t v, uint32_t div)
 {
     if (v == 0) return (int8_t)-127;
     uint32_t e = 63u - (uint32_t)__builtin_clzll(v);   /* floor(log2 v) */
-    uint64_t m = v << (63u - e);                       /* 尾数 [1,2) Q63 */
-    uint32_t frac = (uint32_t)(m >> 59);               /* 4 bit 小数 0..15 */
-    int32_t  q4 = (int32_t)(e * 16u + frac);           /* log2(v) in Q4 */
+    uint64_t m = v << (63u - e);                       /* 尾数 [1,2) Q63, 前导 1 在 bit 63 */
+    /* m >> 59 取到的是最高 5 bit = 前导 1 + 4 bit 尾数, 值域 16..31;
+       必须把前导 1 掩掉, 否则 q4 恒多 16 (= log2 单位 +1), 所有 log 特征
+       系统性偏高, 且 v == 1 映射到 16 而不是 0、饱和点提前一档。 */
+    uint32_t frac = (uint32_t)(m >> 59) & 15u;         /* 4 bit 小数 0..15 */
+    int32_t  q4 = (int32_t)(e * 16u + frac);           /* log2(v) in Q4 (线性尾数近似) */
     int32_t  den = (int32_t)(div * 16u);
     int32_t  r = (q4 * 127 + (den >> 1)) / den;        /* 四舍五入 */
     if (r > 127) r = 127;
@@ -312,6 +340,47 @@ static inline int32_t fcn_margin_of(const int32_t *v)
         else if (v[i] > b2) { b2 = v[i]; }
     }
     return (b2 == INT32_MIN) ? b1 : (b1 - b2);
+}
+
+/* ---- 在线自适应层的纯函数 --------------------------------------------- */
+
+/* 窗口内真实访问次数 -> 档位。分桶与训练侧 BK_LO/BK_HI 完全一致:
+   0 / 1 / 2-3 / 4-7 / 8-15 / 16-31 / 32-63 / 64+ */
+static inline uint8_t fcn_cls_of_count(uint64_t cnt)
+{
+    if (cnt == 0u) return (uint8_t)0u;
+    if (cnt == 1u) return (uint8_t)1u;
+    if (cnt <= 3u) return (uint8_t)2u;
+    if (cnt <= 7u) return (uint8_t)3u;
+    if (cnt <= 15u) return (uint8_t)4u;
+    if (cnt <= 31u) return (uint8_t)5u;
+    if (cnt <= 63u) return (uint8_t)6u;
+    return (uint8_t)7u;
+}
+
+/* 把在线偏置加到 logits 上并重算 margin / cls。bias 为 nullptr 或全 0
+   时结果与原始 argmax 一致 (selftest 走的还是未加偏置的 fcn_*_infer)。 */
+static inline void fcn_bias_apply(fcn_result_t *r, const int16_t *bias)
+{
+    if (!bias) return;
+    int32_t v[FCN_CLASS_N];
+    for (uint32_t k = 0; k < FCN_CLASS_N; k++) v[k] = r->logits[k] + (int32_t)bias[k];
+    r->margin = fcn_margin_of(v);
+    r->cls = (uint8_t)fcn_argmax_idx(v);
+}
+
+/* 单步 delta-rule: 预测档位 pred 与真实档位 truth 不符时, 把 truth 的
+   偏置抬一步、pred 的压一步。有界, 学不飞。 */
+static inline void fcn_bias_update(int16_t *bias, uint8_t pred, uint8_t truth)
+{
+    if (!bias || pred == truth) return;
+    if (pred >= FCN_CLASS_N || truth >= FCN_CLASS_N) return;
+    int32_t up = (int32_t)bias[truth] + (int32_t)FCN_BIAS_STEP;
+    int32_t dn = (int32_t)bias[pred]  - (int32_t)FCN_BIAS_STEP;
+    if (up > (int32_t)FCN_BIAS_MAX) up = (int32_t)FCN_BIAS_MAX;
+    if (dn < -(int32_t)FCN_BIAS_MAX) dn = -(int32_t)FCN_BIAS_MAX;
+    bias[truth] = (int16_t)up;
+    bias[pred]  = (int16_t)dn;
 }
 
 /* ---- 频率头 ---------------------------------------------------------- */
