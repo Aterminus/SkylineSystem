@@ -10,6 +10,8 @@
 /lib/obj
 /lib/obj-so
 /tests/bin
+# tests 下各自编译出的可执行产物, 一律构建生成, 不进版本库
+/tests/fc/nn/fc_nn_bench
 /tools/bin
 /iso_root
 client
