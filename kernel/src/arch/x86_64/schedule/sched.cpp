@@ -1369,7 +1369,25 @@ namespace Schedule {
     proc_t *this_proc() { thread_t* t = this_thread(); return likely(t) ? t->parent : nullptr; }
     void Yield() {
         cpu_t *yc = this_cpu();
-        if (yc) __atomic_store_n(&yield_request_flags[yc->id], true, __ATOMIC_RELEASE);
+        if (yc) {
+            /* 取证: "持自旋锁时让出 CPU"是硬违规 —— 锁留在被挂起的线程栈上,
+               等这把锁的核会一直自旋, 那个核的 LAPIC 定时器已停, 整机骤停。
+               这里**只告警不改行为**。不要在这拦切换: 违规者的线程状态往往已经
+               被调用方改成 THREAD_BLOCKED 并入队 (MutexAcquire), 拦下来会出现
+               "在跑但状态是 BLOCKED"的撕裂; 而抬 preempt_count 会让内核态的
+               漏解锁把整个核永久踢出调度 (sched.cpp 的泄漏自愈只认用户态)。 */
+            if (unlikely(yc->held_lock_depth != 0) && yc->held_lock_warned < 8u) {
+                yc->held_lock_warned++;
+                kerrorln("[sched] Yield under spinlock: cpu=%d depth=%u outer=%p inner=%p call_site=%p",
+                         (int)yc->id, (unsigned)yc->held_lock_depth,
+                         (void*)(uintptr_t)yc->held_lock_sites[0],
+                         (void*)(uintptr_t)((yc->held_lock_depth > 1u)
+                                            ? yc->held_lock_sites[yc->held_lock_depth - 1u]
+                                            : 0u),
+                         (void*)__builtin_return_address(0));
+            }
+            __atomic_store_n(&yield_request_flags[yc->id], true, __ATOMIC_RELEASE);
+        }
         LAPIC::StopTimer();
         stall_note_timer_stop(2);
         asm volatile("int %0" :: "i"(SCHED_VEC));

@@ -78,6 +78,33 @@ void hcf(void) {
    自旋期间收不到 PIT 的 IRQ0, 全局墙钟 (TicksSinceBoot) 会冻结, 把所有
    以 TimeSinceBootMS() 为 deadline 的等待变成永旋 (已实测整机挂死)。
    需要 deadline 的地方一律用 PIT::MonotonicMS()。 */
+#ifdef __x86_64__
+typedef struct context_t context_t;      /* smp.h 里 interrupt_handler_t 需要 */
+#include <arch/x86_64/smp/smp.h>         /* cpu_t 完整定义 (取 held_lock_depth) */
+extern "C" cpu_t *this_cpu();
+/* 持自旋锁深度的维护。**纯诊断**: 只让 Yield() 能发现"持锁让出 CPU"这种
+   硬违规, 不改变调度行为 (上一版在这里抬 preempt_count, 内核态漏解锁后
+   整核不再调度, desktop 起不来, 已回退)。早期启动 this_cpu() 退回 bsp_cpu,
+   同样安全。 */
+static inline void klib_note_lock_acquired(uint64_t site) {
+    cpu_t *c = this_cpu();
+    if (__builtin_expect(c != nullptr, 1)) {
+        uint32_t d = c->held_lock_depth;
+        if (d < 4u) c->held_lock_sites[d] = site;
+        c->held_lock_depth = d + 1u;
+    }
+}
+static inline void klib_note_lock_released(void) {
+    cpu_t *c = this_cpu();
+    if (__builtin_expect(c != nullptr, 1) && c->held_lock_depth != 0)
+        c->held_lock_depth--;
+}
+#else
+/* 其他架构暂不接; 换成对应实现即可。 */
+static inline void klib_note_lock_acquired(uint64_t) {}
+static inline void klib_note_lock_released(void) {}
+#endif
+
 extern "C" void spinlock_lock(spinlock_t* l) {
     /* 停滞诊断: 记录待锁现场 (锁地址 + 加锁点)。只有两条 store, 热路径可接受;
        CPU 停在这把锁上时, 看门狗 (stallwatch.cpp) 会把它打出来。 */
@@ -97,9 +124,13 @@ extern "C" void spinlock_lock(spinlock_t* l) {
 #endif
     }
     stall_note_lock_acquired((uint64_t)l, (uint64_t)__builtin_return_address(0));
+    klib_note_lock_acquired((uint64_t)__builtin_return_address(0));
 }
 
 extern "C" void spinlock_unlock(spinlock_t* l) {
+    /* 先退深度再放锁: 反过来会出现"锁已释放但本核仍记着持锁"的窗口,
+       Yield() 会误报。 */
+    klib_note_lock_released();
     stall_note_lock_released((uint64_t)l);
     atomic_store_4(l,0,ATOMIC_RELEASE);
 }

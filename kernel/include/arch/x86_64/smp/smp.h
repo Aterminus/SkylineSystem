@@ -84,6 +84,19 @@ typedef struct cpu_t {
     /* 抢占计数泄漏自愈: 用户态被中断时计数仍 >1 的连续次数。
        见 sched.cpp Switch() 的说明 —— 超过阈值判定为泄漏并就地修复。 */
     uint32_t preempt_leak_streak = 0;
+    /* 持自旋锁深度 (scope: 整个 kernel, 由 klib.cpp 的 spinlock_lock/unlock 维护)。
+       **只用于诊断**, 不参与任何调度判定: Yield() 在 depth != 0 时打一条告警,
+       因为"持锁让出 CPU"会把锁留在被挂起的线程栈上, 等这把锁的核就自旋到死
+       (整机骤停)。上一版曾在此处抬 preempt_count 来阻止切换, 结果内核态一旦
+       有漏解锁, sched.cpp 的泄漏自愈只认用户态上下文, 该核永久不再调度,
+       desktop 起不来 —— 已回退, 不要再用 preempt_count 做这件事。 */
+    uint32_t held_lock_depth = 0;
+    /* 持锁点栈: 只记单个"最后一次取锁"的地址会**掩盖真正的持锁者** ——
+       实测 Sleep 里先取 cpu->sched_lock 再放掉, 站点被覆盖成 sched_lock,
+       而深度仍为 1 (外层还持着别的锁), 告警就指错了地方。所以按层记录,
+       告警报**最外层** held_lock_sites[0]。 */
+    uint64_t held_lock_sites[4] = {0, 0, 0, 0};
+    uint32_t held_lock_warned = 0;  /* 告警限流, 避免刷屏                     */
     bool InIntr = false;
     
     bool has_runnable_thread;
