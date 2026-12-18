@@ -6,7 +6,7 @@
  * 提供者：内建组件 kernel.fs.vfs（kernel/src/arch/x86_64/components/fs_vfs.cpp）
  * 消费者：fs.ext4 / fs.fatfs 内建组件；未来 .ko 形式的 FS 实现/诊断模块。
  *
- * 设计约束（见 docs/kernel-modules.md §4）：
+ * 设计约束（见 https://aterminus.github.io/docs/skylinesystem/kernel-modules §4）：
  *   - 本头**只依赖 freestanding <stdint.h>/<stddef.h>**，内建组件与 .ko 共用；
  *   - 所有 ops/描述结构体布局**冻结**：首部固定 { uint32_t version; uint32_t size; }，
  *     后续只用定宽整数与函数指针，并以 static_assert 钉死字节数；

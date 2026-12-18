@@ -3,7 +3,7 @@
 
 // tests/pmu/main.cpp — CPUID.0AH (architectural PMU) 位域解码
 // 目的: 没有真机/原版 TCG 不暴露 PMU 时, 验证"探测结果如何被解释"；
-//       定制 TCG 的端到端计数验证见 docs/pmu.md。
+//       定制 TCG 的端到端计数验证见 https://aterminus.github.io/docs/skylinesystem/pmu。
 // 覆盖: 无 PMU、只有通用计数器、有固定计数器但缺 instructions-retired、
 //       完整支持、以及全部位域取最大值时的截断。
 #include <cstdio>

@@ -87,7 +87,7 @@ namespace AHCI
     }
 
     /* 命令超时/端口报错后的恢复。
-       背景 (docs/debug-hang-2026-10-11.md 第 5 节): 一个未完成的命令会让
+       背景 (https://aterminus.github.io/docs/skylinesystem/debug-hang-2026-10-11 第 5 节): 一个未完成的命令会让
        PxCI 的对应位一直置着, FindCommandSlot() 之后永远返回 -1 ⇒ 该端口
        的读写全部永久失败; 反复失败还会让调用方陷入"每 5 秒超时一次"的
        慢速死循环, 配合 TLB shootdown 把整机拖停。

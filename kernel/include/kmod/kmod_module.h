@@ -3,7 +3,7 @@
 /* ============================================================================
  * kmod_module.h —— .ko 模块作者使用的声明宏（模块侧）
  * ============================================================================
- * 用法骨架（完整示例见 kernel/modules/demo_*.cpp 与 docs/kernel-modules.md）：
+ * 用法骨架（完整示例见 kernel/modules/demo_*.cpp 与 https://aterminus.github.io/docs/skylinesystem/kernel-modules）：
  *
  *   #include <kmod/kmod_module.h>
  *

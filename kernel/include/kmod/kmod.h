@@ -6,7 +6,7 @@
  * 该头由内核内部代码、系统调用实现与宿主测试使用；.ko 模块作者用
  * kmod_module.h（只依赖 kmod_abi.h）。两者唯一的共享契约是 kmod_abi.h。
  *
- * 分层（对应 docs/kernel-modules.md 与 docs/kernel-dynlink.md）：
+ * 分层（对应 https://aterminus.github.io/docs/skylinesystem/kernel-modules 与 https://aterminus.github.io/docs/skylinesystem/kernel-dynlink）：
  *   Tier0 机制:     本头 + elf_loader + governance + capability + topology
  *   DynModule:      resident（原内建）与 relocatable（.ko）统一提供的
  *                   policy/impl/seat/syscall；由 KdllInject 按名/按路径注入

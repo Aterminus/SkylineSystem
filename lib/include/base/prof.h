@@ -3,7 +3,7 @@
 //
 // base/prof.h — 用户态轻量性能探针 (TSC 时基 + 延迟分位数)
 // ------------------------------------------------------------------------
-// 只为"输入延迟可量化"而存在 (docs/desktop-features.md 第 9 节):
+// 只为"输入延迟可量化"而存在 (https://aterminus.github.io/docs/skylinesystem/desktop-features 第 9 节):
 //   * sky_rdtsc()        读 TSC (用户态可执行, 与桌面主循环用的是同一条指令);
 //   * sky_tsc_per_ms()   每个毫秒的 TSC 周期数。优先取内核用 HPET 校准过的
 //                        值 (SysInfo.reserved[0], 与 desktop 的 probe 一致),

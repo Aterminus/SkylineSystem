@@ -15,7 +15,7 @@
 //
 // 旧资源仍以 C 字符串内嵌（无额外镜像依赖，重复运行可覆盖重装）；OS 包缺失时
 // 自动降级为 legacy 资源安装（打印 "[setup] no /mp/os.pkg (legacy ...)"）。
-// 主题脚本格式见 docs/lua-desktop.md：预置 `wallpaper` FrameBuffer 变量自绘
+// 主题脚本格式见 https://aterminus.github.io/docs/skylinesystem/lua-desktop：预置 `wallpaper` FrameBuffer 变量自绘
 // 壁纸 + sky.set_window_style 设置窗口 chrome；只使用纯计算 Lua 库。
 #include <stdio.h>
 #include <string.h>

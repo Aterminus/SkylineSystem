@@ -120,7 +120,7 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
     /* 返回值只写进**帧槽** —— user.asm 的收尾是从帧槽读回 %rax 交给用户态
        (不再依赖"函数返回时 %rax 还是返回值"; %rax 是 caller-saved, 本函数
        返回前的任何一步都会踩掉它, 那正是"内核返回 0x320、用户态收到 0/1"
-       这个 bug 的根源, 详见 docs/debug-hang-2026-10-11.md 第 11 节)。 */
+       这个 bug 的根源, 详见 https://aterminus.github.io/docs/skylinesystem/debug-hang-2026-10-11 第 11 节)。 */
     frame->rax = func(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9, frame);
     stall_set_kernel_busy(0);
     syscall_report_slow(sys_nr, sys_t0);

@@ -40,7 +40,7 @@ OBJ := $(addprefix $(OBJDIR)/$(PROJ_NAME)/, \
 
 .PHONY: all clean
 # 动态链接版 (PIE + libsky.so)。内核在加载期兜底映射 0x400000 的 WM 协议页,
-# 所以不再需要 ./link/console_x86_64.ld。详见 docs/dynamic-clients-plan.md。
+# 所以不再需要 ./link/console_x86_64.ld。详见 https://aterminus.github.io/docs/skylinesystem/dynamic-clients-plan。
 include ../dynprog.mk
 
 all: $(DYN_ELF)

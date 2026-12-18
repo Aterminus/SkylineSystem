@@ -37,7 +37,7 @@ uint64_t sys_getrandom(uint64_t buf, uint64_t size, uint64_t flags,
     /* 机制固定（syscall 入口/语义/错误码不变），策略可插拔：
        随机数来源是一个 Tier1 座位 (KMOD_SEAT_RANDOM)。默认提供者是 Tier0
        内建实现；持有 CAP_SEAT_PROVIDER 的模块可在治理事务里热替换它，
-       切换瞬间由 epoch/看门狗保护，失败自动回退（见 docs/kernel-modules.md）。
+       切换瞬间由 epoch/看门狗保护，失败自动回退（见 https://aterminus.github.io/docs/skylinesystem/kernel-modules）。
        注：座位提供者若返回固定常量属于"演示/诊断"用途，治理层用能力
        与审计记录约束，而不是假装硬件隔离。 */
     /* 用户缓冲必须经 ua 校验/翻译：SmapGuard 只允许内核访问用户页，

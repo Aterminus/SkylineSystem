@@ -62,7 +62,7 @@ OBJ := $(addprefix $(OBJDIR)/$(PROJ_NAME)/, \
 .PHONY: all clean# 动态链接版 (PIE + libsky.so)。原先 -T ./link/console_x86_64.ld 是必须的
 # (静态 ET_EXEC 的只读头部会落在 0x400000 = WM 协议页, 第一次 OUT_SEQ 就写
 # 只读页崩在 addr=0x400048); 现在内核在加载期保证该 VA 有可写页, 且 PIE
-# 程序被搬到高地址, 头部不再占用它。详见 docs/dynamic-clients-plan.md。
+# 程序被搬到高地址, 头部不再占用它。详见 https://aterminus.github.io/docs/skylinesystem/dynamic-clients-plan。
 include ../dynprog.mk
 
 all: $(DYN_ELF)

@@ -5,7 +5,7 @@
  * ============================================================================
  * 职责：把内核**固定不可模块化**的少量服务做成模块可导入的符号表，供
  *   elf_loader 在解析 .ko 的 .in/直接外部引用时按 (name) 回填绝对地址。
- * 设计约束（对应 docs/kernel-modules.md 原则）：
+ * 设计约束（对应 https://aterminus.github.io/docs/skylinesystem/kernel-modules 原则）：
  *   - 只导出 Tier0 契约：内存(kernel.mem.v1)、日志(kernel.log.v1)、
  *     epoch(kernel.epoch.v1)、编译器 mem* 兜底(kernel.libc.v1)、
  *     单调毫秒(kernel.time.v1)。不导出任何业务语义接口。

@@ -5,7 +5,7 @@
  * 它是内核在桌面之后启动的第一个用户态进程, 所以这里顺带做一次
  * "系统调用返回值链路"体检: 逐个 syscall 单独接返回值, 打印出来。
  * (曾经发生过 syscall 返回值被 %rax 覆盖而全部变成 0 的事故 —— 桌面因此
- *  拿到全 0 的帧缓冲几何信息并自杀; 见 docs/debug-hang-2026-10-11.md 第 11 节。
+ *  拿到全 0 的帧缓冲几何信息并自杀; 见 https://aterminus.github.io/docs/skylinesystem/debug-hang-2026-10-11 第 11 节。
  *  在这里留一行体检输出, 以后再出同类问题一眼可见。)
  */
 #include <stdio.h>

@@ -131,7 +131,7 @@ static int sky_wait_count(const char *serial, const sky_rx_t *rx, size_t want,
 
 /* 串口里出现致命标记时留一份不可变副本。
  * 规范路径每轮开头都会被截断，一次干净的 PASS 运行会把上一次 STALL / #PF
- * 的唯一证据悄悄毁掉（docs 里记过一次）。所以要在任何后续运行之前归档。 */
+ * 的唯一证据悄悄毁掉（https://aterminus.github.io/docs/ 里记过一次）。所以要在任何后续运行之前归档。 */
 static char *sky_archive_fatal(const char *serial, const sky_rx_t *fatal,
                                const char *tag)
 {

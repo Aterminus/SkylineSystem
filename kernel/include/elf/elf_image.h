@@ -3,7 +3,7 @@
 /* ============================================================================
  * elf_image.h —— 内核态"可靠读取 + 校验"一份 ELF 镜像 (可执行文件 / .so)
  * ----------------------------------------------------------------------------
- * 背景 (2026-11 偶发启动卡死, 见 docs/kernel-components.md "ELF 镜像读取"):
+ * 背景 (2026-11 偶发启动卡死, 见 https://aterminus.github.io/docs/skylinesystem/kernel-components "ELF 镜像读取"):
  *   原来的 exec/task/elf_dyn 三个加载器都是
  *       MP->FSOPS->read(FileDesc, buffer, FSize, 0);
  *   **不检查返回值**, 也不检查实际读到的字节数。ext4_fread 在块设备层返回

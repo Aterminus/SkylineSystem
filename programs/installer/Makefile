@@ -38,7 +38,7 @@ OBJ := $(addprefix $(OBJDIR)/$(PROJ_NAME)/, \
 .PHONY: all clean
 
 # 动态链接版 (PIE + libsky.so)：WM 客户端统一入口，内核在加载期映射 0x400000
-# 的窗口协议页（content VA/几何/CLIENT_READY 握手）；见 docs/dynamic-clients-plan.md。
+# 的窗口协议页（content VA/几何/CLIENT_READY 握手）；见 https://aterminus.github.io/docs/skylinesystem/dynamic-clients-plan。
 include ../dynprog.mk
 
 all: $(DYN_ELF)

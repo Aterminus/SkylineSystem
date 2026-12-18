@@ -47,7 +47,7 @@ OBJ := $(addprefix $(OBJDIR)/$(PROJ_NAME)/, \
 )
 
 # ==============================================================
-# 动态链接 (默认) —— 见 programs/dynprog.mk 与 docs/dynamic-linking-plan.md
+# 动态链接 (默认) —— 见 programs/dynprog.mk 与 https://aterminus.github.io/docs/skylinesystem/dynamic-linking-plan
 # --------------------------------------------------------------
 # `make` / `make -C programs/desktop` 产出 $(BINDIR)/desktop.elf, 它是**动态
 # 链接**的 (NEEDED libsky.so, 无 PT_INTERP), 由内核在加载期把 libsky.so

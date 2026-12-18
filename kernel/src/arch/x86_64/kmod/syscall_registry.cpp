@@ -3,7 +3,7 @@
 /* ============================================================================
  * syscall_registry.cpp —— 固定 syscall 契约表 + 动态命名空间 + 治理哨兵
  * ============================================================================
- * 边界（docs/kernel-modules.md "syscall 治理"）：
+ * 边界（https://aterminus.github.io/docs/skylinesystem/kernel-modules "syscall 治理"）：
  *   - 固定契约槽 0..63：编号/参数/返回/错误码/语义固定，Tier0 不变。
  *     其中 0..28 与 31 的实现由 Tier1 内建组件 (kernel.syscall.<family>)
  *     注册；29(SYSCALL_KMOD_INFO)、30(SYSCALL_KMOD_PROBE) 由 Tier0 治理层

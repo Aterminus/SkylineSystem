@@ -14,7 +14,7 @@
  *   .kmod_manifest    ELF 段：模块清单 (kmod_manifest_t)
  *                       名称、版本、Tier、能力声明、生命周期回调、时间预算
  *
- * 设计红线（与 docs/kernel-modules.md 一一对应）：
+ * 设计红线（与 https://aterminus.github.io/docs/skylinesystem/kernel-modules 一一对应）：
  *   1. 模块之间如何约定私有函数、槽位、结构体布局、版本 = 模块自己的事；
  *      内核**只**做依赖加载、导出表暴露、地址回填、能力治理、失败回滚。
  *   2. 内核不生成适配器、不做胶水转换、不强制全局统一业务接口。

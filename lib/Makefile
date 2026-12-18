@@ -98,7 +98,7 @@ DEPS    = $(OBJS:.o=.d)
 #   * 链接成 -shared, 带 SONAME;
 #   * **不包含 _start**: 入口点必须留在程序里 (init.S 定义 _start, 且它会
 #     调用 _init_runtime_and_global_variables —— 程序自有副本, .so 只提供
-#     可被重定位的函数). 内核侧的加载器见 docs/dynamic-linking-plan.md。
+#     可被重定位的函数). 内核侧的加载器见 https://aterminus.github.io/docs/skylinesystem/dynamic-linking-plan。
 # ==============================================
 SOBJDIR = obj-so
 SOBJDIR_NAME = $(SOBJDIR)

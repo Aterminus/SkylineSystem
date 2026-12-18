@@ -37,7 +37,7 @@ extern "C" {
  *   u64()         返回 64 位随机值（每次调用独立、无状态副作用）
  *   fill(buf,len) 用随机字节填满 [buf, buf+len)，可为 NULL（内核退化为循环 u64）
  * 模块实现必须保证：不得睡眠/阻塞、不得重入（由调用方 epoch 治理）、
- * 不得返回固定常量（demo 诊断模块除外，见 docs/kernel-modules.md 回退说明）。 */
+ * 不得返回固定常量（demo 诊断模块除外，见 https://aterminus.github.io/docs/skylinesystem/kernel-modules 回退说明）。 */
 typedef struct kmod_seat_random_ops {
     uint32_t abi_version;      /* 必须 == KMOD_SEAT_RANDOM_ABI */
     uint32_t ops_size;         /* 必须 == sizeof(kmod_seat_random_ops_t) */

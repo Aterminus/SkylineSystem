@@ -790,7 +790,7 @@ static volatile ps2_mouse_state_t* g_mouse_page;
 /* 主线程发布的"最新光标坐标"（x 高 32 位、y 低 32 位，单条 64 位原子存）。
    光标线程**不直接读内核共享页**：实测同进程内、同一个 VA，主线程能读到
    鼠标更新而 worker 线程长期读到全 0（跨核 TLB/PCID 的陈旧翻译，见
-   docs/gui.md）。改由主线程把采样值写到普通 .bss 全局，两个线程共享
+   https://aterminus.github.io/docs/skylinesystem/gui）。改由主线程把采样值写到普通 .bss 全局，两个线程共享
    这份内存是稳定的。 */
 static volatile int64_t g_mouse_pos;
 /* 光标线程的节拍基准: 由 main() 在 probe_tsc_per_ms() 之后发布, 光标线程
@@ -933,7 +933,7 @@ int main(){
        GetFBInfo() 的 sys_dev_ioctl。
        这两条路径曾因为系统调用返回值根本回不到用户态而返回全 0, 桌面于是
        在 "framebuffer info failed" 上自杀 —— 根因是 user.asm 收尾写的是
-       %rax 而不是帧槽 (见 docs/debug-hang-2026-10-11.md 第 11 节), 已修。
+       %rax 而不是帧槽 (见 https://aterminus.github.io/docs/skylinesystem/debug-hang-2026-10-11 第 11 节), 已修。
        这里保留逐个字段的兜底: 万一某个字段为 0, 用 ioctl 再取一次。 */
     FrameBuffer fb = GetFBInfo();
     fb.BaseAddress = (void*)MapFB();
@@ -1026,7 +1026,7 @@ int main(){
        的 %fs 值) 没有被破坏。
        背景: 动态链接调试期间, 桌面曾在 StartWorkers 之后崩在 malloc 的
        `%fs` 访问上; 真正原因是内核侧 TPOFF64 公式算错 (见
-       docs/dynamic-linking-plan.md), 但这条日志在定位过程中很有用,
+       https://aterminus.github.io/docs/skylinesystem/dynamic-linking-plan), 但这条日志在定位过程中很有用,
        留下来作为回归检查 —— 它每进程只打一行。 */
     {
         uint64_t fsv = 0;

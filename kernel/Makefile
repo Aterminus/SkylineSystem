@@ -279,7 +279,7 @@ override KLDFLAGS += \
 #   modules/<arch>/         架构实现 + components/（组件壳 -> 独立 .ko）
 #   modules/loadable/       demo/扩展 .ko（独立 modules 目标编译）
 # 组件壳不再编进 kernel；38 组件 .ko + 17 demo .ko 由 modules-saf 打进
-# bin-$(KARCH)/modules.saf，Limine 只加载这一个文件（见 docs/kernel-dynlink.md）。
+# bin-$(KARCH)/modules.saf，Limine 只加载这一个文件（见 https://aterminus.github.io/docs/skylinesystem/kernel-dynlink）。
 define find_sources
  $(patsubst src/%,%,$(shell find src -type f -name "*.$(1)" -not -path "*/arch/*" | LC_ALL=C sort)) \
  $(patsubst src/%,%,$(shell find src/arch/$(KARCH) -type f -name "*.$(1)" | LC_ALL=C sort))

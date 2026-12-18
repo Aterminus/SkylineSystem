@@ -178,7 +178,7 @@ GENERATE_IGN3()) {
          * 缓存/淘汰长期高 churn，并在 SMP 下暴露 file_cache 条目生命周期竞态
          * （实测 DOOM 启动阶段偶发 file_cache_promote invalid free）。小文件
          * （程序/配置/主题）仍然正常缓存；大文件交给块设备/页缓存前的读取。
-         * 这是稳定性优先的有意取舍，见 docs/desktop-features.md §8。 */
+         * 这是稳定性优先的有意取舍，见 https://aterminus.github.io/docs/skylinesystem/desktop-features §8。 */
         const bool cache_promote_ok =
             (FD->file_size == 0 || FD->file_size <= (1ull << 20));
 
