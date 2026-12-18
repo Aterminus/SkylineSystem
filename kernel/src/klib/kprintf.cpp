@@ -44,7 +44,7 @@
 #include <arch/x86_64/smp/smp.h>   /* this_cpu() / MAX_CPU */
 #endif
 
-static spinlock_t ptf_lock = 0;
+/* 串口所有权见下方 ptf_writer: 这里刻意**不再有**自旋锁。 */
 extern uint32_t PrintFSERIAL;
 
 void _putchar(char character){
@@ -74,13 +74,52 @@ void _putchar(char character){
      2) 持锁期间**恢复中断** —— 串口一行 ~5ms, 关着中断写会把本核定时器/NIC
         中断一起拖住;
      3) 每核一个 ptf_busy: 本核已经在打印临界区里时 (NMI/异常, 或任何持锁
-        期间进来的打印) **直接写、不抢锁** —— 宁可交错几个字符, 绝不自旋。 */
+        期间进来的打印) **不抢锁**。
+
+   旧的第 3 层是"直接写", 它和另外两条路径都会产生烂行 (实测):
+     - 本核: "Initialized CPU (Logic[fcal-nn]:3, APIC:3)" —— 外层持锁时开着
+       中断 (第 2 层), IRQ 里的打印直写, 插进外层消息中间;
+     - 跨核: "[fc-nn] cpu=3 cls_bytes(K):[fc-nn] cpu=1 ..." —— 一个核在无锁
+       直写, 另一个核正持锁写, 两边交错。
+   现在第 3 层改为**按核暂存**: 重入的消息进本核的延迟缓冲, 由外层在写完自己
+   那条消息之后、**仍持锁**时补发。这样每条消息都是完整的一段, 既不交错,
+   也不会自己等自己。缓冲满时计数丢弃并打一条固定提示, 绝不再直写。 */
 #ifdef __x86_64__
 #define PTF_CPUS MAX_CPU
 #else
 #define PTF_CPUS 1
 #endif
 static uint32_t ptf_busy[PTF_CPUS];
+/* 每核延迟缓冲: 只由本核访问, 不需要锁。512B ≈ 6 条 fc-nn 遥测行;
+   256B 时早期 XSAVE 初始化那段一次性丢了 16 条, 所以放大一档。 */
+#define PTF_DEFER_SZ 512
+static char     ptf_defer_buf[PTF_CPUS][PTF_DEFER_SZ];
+static uint32_t ptf_defer_len[PTF_CPUS];
+static uint32_t ptf_defer_drop[PTF_CPUS];
+
+/* 串口所有权令牌: 0 = 空闲, 否则 cpu_id + 1。
+ *
+ * 这里**不能**用自旋锁。写一行要 ~5ms, 而持锁期间中断是开着的 (上面第 2 层),
+ * 于是中断里的代码一旦调 Schedule::Yield(), 这把锁就被交给被换下去的线程,
+ * 之后所有核 (包括看门狗自己) 都在这把锁上自旋 —— 日志"停在某一行中间然后
+ * 彻底静默", 连告警都出不来。
+ * 实测取证 (Yield under spinlock 报文): outer=ptf_flush+0x94, 也就是这里
+ * 原来的 spinlock_lock(&ptf_lock); 同一轮启动里命中 2~8 次。
+ *
+ * 令牌没有这个问题: 等待者不持任何锁, 中断/抢占在任何时刻都能把它换下去,
+ * 也不会把"锁"带走; 持令牌的核被换下去时, 其它核只是自旋等它回来, 而它
+ * 回来就能继续写并释放令牌。 */
+static volatile int32_t ptf_writer = 0;
+
+static inline bool ptf_try_claim(uint32_t cpu) {
+    int32_t expected = 0;
+    return __atomic_compare_exchange_n(&ptf_writer, &expected, (int32_t)cpu + 1,
+                                       false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static inline void ptf_release(void) {
+    __atomic_store_n(&ptf_writer, 0, __ATOMIC_RELEASE);
+}
 
 static inline uint32_t ptf_cpu(void) {
 #ifdef __x86_64__
@@ -94,17 +133,52 @@ static inline uint32_t ptf_cpu(void) {
 static void ptf_flush(const char *buf, int32_t len) {
     const uint32_t cpu = ptf_cpu();
     if (__atomic_load_n(&ptf_busy[cpu], __ATOMIC_ACQUIRE)) {
-        /* 本核重入: 直接写, 不抢锁 (否则就是自己等自己) */
-        for (int32_t i = 0; i < len; i++) _putchar(buf[i]);
+        /* 本核重入: 暂存, 绝不直写 (直写会插进外层消息中间, 也会和别的核
+           持锁写的那段交错)。由本核的 ptf_flush 外层在铁定持锁时补发。 */
+        uint32_t have = ptf_defer_len[cpu];
+        if (likely(len > 0) && have + (uint32_t)len <= PTF_DEFER_SZ) {
+            for (int32_t i = 0; i < len; i++) ptf_defer_buf[cpu][have + i] = buf[i];
+            ptf_defer_len[cpu] = have + (uint32_t)len;
+        } else if (len > 0) {
+            ptf_defer_drop[cpu]++;      /* 满: 计数丢弃, 保持已排队的顺序不变 */
+        }
         return;
     }
     const bool prev = Interrupt::SaveMask();
     __atomic_store_n(&ptf_busy[cpu], 1u, __ATOMIC_RELEASE);
-    spinlock_lock(&ptf_lock);
-    Interrupt::Restore(prev);              /* 持锁期间开中断 */
+    /* 等令牌。本核此刻没持任何自旋锁, 定时器抢占可以随时把本核换下去,
+       所以持令牌的核一定能被轮到。 */
+    while (!ptf_try_claim(cpu)) {
+#ifdef __x86_64__
+        asm volatile("pause");
+#endif
+    }
+    Interrupt::Restore(prev);              /* 持令牌期间开中断 */
     for (int32_t i = 0; i < len; i++) _putchar(buf[i]);
+
+    /* 补发本核在持令牌期间攒下的消息。仍持有令牌, 所以对别的核来说
+       这一段依旧是连续输出。取快照时短暂关中断, 避免搬的过程中被追加。 */
+    for (;;) {
+        const bool p = Interrupt::SaveMask();
+        uint32_t n = ptf_defer_len[cpu];
+        if (n == 0) { Interrupt::Restore(p); break; }
+        char snap[PTF_DEFER_SZ];
+        for (uint32_t i = 0; i < n; i++) snap[i] = ptf_defer_buf[cpu][i];
+        ptf_defer_len[cpu] = 0;
+        Interrupt::Restore(p);
+        for (uint32_t i = 0; i < n; i++) _putchar(snap[i]);
+    }
+    if (ptf_defer_drop[cpu] != 0) {
+        const uint32_t d = ptf_defer_drop[cpu];
+        ptf_defer_drop[cpu] = 0;
+        const char *m = "[log] reentrant buffer full, dropped\r\n";
+        for (const char *q = m; *q; q++) _putchar(*q);
+        for (uint32_t i = 0; i < d; i++) _putchar('.');   /* 丢了几个就是几个点 */
+        _putchar('\r'); _putchar('\n');
+    }
+
     const bool prev2 = Interrupt::SaveMask();
-    spinlock_unlock(&ptf_lock);
+    ptf_release();
     __atomic_store_n(&ptf_busy[cpu], 0u, __ATOMIC_RELEASE);
     Interrupt::Restore(prev2);
 }
