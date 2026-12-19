@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 // sched_rip.cpp - Rate-aware 反馈层 + 量子层 (拆分自 sched.cpp)
 //   RIP 四层闭环 (信号/基线/控制/统计) + get_dynamic_quantum +
 //   eligibility_capped_quantum (EEVDF eligible 预算截断)

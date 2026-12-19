@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * kmod_abi.h —— 私有契约型可加载内核模块 (kmod) 的模块侧 ABI (唯一契约头)
  * ============================================================================

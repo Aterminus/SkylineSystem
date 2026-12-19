@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* e1000.cpp — Intel 82540EM/82574L 网卡驱动 (legacy 收发环)
  * 结构: PCI 探测 → MMIO 映射 → 复位 → EEPROM 读 MAC → 收发环 → 中断。
  * 中断走传统 INTx (BSP), 多队列/MSI-X 后续扩展。

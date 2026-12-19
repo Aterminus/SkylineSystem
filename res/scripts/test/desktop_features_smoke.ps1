@@ -60,7 +60,11 @@
 #   desktop_features_settings_base.ppm
 #   desktop_features_installer.ppm
 #   desktop_features_settings.ppm
+#   desktop_features_settings_search.ppm
+#   desktop_features_explorer.ppm
+#   desktop_features_explorer_search.ppm
 #   desktop_features_notepad_open.ppm
+#   desktop_features_notepad_open_search.ppm
 #   desktop_features_notepad_opened.ppm
 #   desktop_features_notepad_close.ppm
 #   desktop_features_final.ppm
@@ -825,7 +829,7 @@ $serialDir = Split-Path -Parent $serialPath
 if ($serialDir -and -not (Test-Path -LiteralPath $serialDir)) { New-Item -ItemType Directory -Force -Path $serialDir | Out-Null }
 
 Remove-Item -LiteralPath $serialPath -Force -ErrorAction SilentlyContinue
-foreach ($suffix in @('settings_base', 'installer', 'settings', 'macos', 'windows', 'notepad_open', 'notepad_opened', 'notepad_close', 'final')) {
+foreach ($suffix in @('settings_base', 'installer', 'settings', 'settings_search', 'explorer', 'explorer_search', 'macos', 'windows', 'notepad_open', 'notepad_open_search', 'notepad_opened', 'notepad_close', 'final')) {
     Remove-Item -LiteralPath ("{0}_{1}.ppm" -f $shotPrefix, $suffix) -Force -ErrorAction SilentlyContinue
 }
 
@@ -995,6 +999,14 @@ function Send-KeySequence {
     }
 }
 
+function Send-TextKeys {
+    param($Session, [string]$Text, [int]$GapMs = 140)
+    foreach ($ch in $Text.ToCharArray()) {
+        [void](Send-KeyChecked -Session $Session -Keys ([string]$ch))
+        Start-Sleep -Milliseconds $GapMs
+    }
+}
+
 # Apply the Mint theme through Settings.  The fixed Settings auto-refreshes its
 # theme list once /mp/themes.index appears; before that fix we fall back to the
 # explicit "L" reload key, and finally to a Settings restart (Esc quit +
@@ -1147,7 +1159,44 @@ try {
             $shots['settings'] = $shot2
             if ($shot2.Ok) { Write-Step ("screenshot settings: {0}" -f $shot2.Path) }
             else { Write-Host ("ERROR: settings screenshot failed: " + $shot2.Error) }
+
+            # Win11 Settings 搜索框：实时过滤主题列表（aurora -> 1/5）
+            [void](Send-KeyChecked -Session $phase1 -Keys 'ctrl-alt-s')
+            Start-Sleep -Milliseconds 300
+            Send-TextKeys -Session $phase1 -Text 'aurora'
+            $setSearch = Wait-SerialAtLeast -Path $serialPath -Pattern '\[settings\] search query=aurora matches=1/5' -MinCount 1 -TimeoutSeconds 8 -Proc $phase1.Proc
+            $stageResults['settings_search'] = $setSearch
+            Start-Sleep -Milliseconds 500
+            $shot2b = Save-Screenshot -Session $phase1.Monitor -Path ("{0}_settings_search.ppm" -f $shotPrefix)
+            $shots['settings_search'] = $shot2b
+            # Esc 先清查询，不退出 Settings；后面 Home/Down 仍在完整 5 项列表上导航
+            [void](Send-KeyChecked -Session $phase1 -Keys 'esc')
+            Start-Sleep -Milliseconds 400
         }
+
+        # ---------- Explorer: Win11 search box + scrollbar ----------
+        [void](Send-KeyChecked -Session $phase1 -Keys 'ctrl-alt-e')
+        $expStart = Wait-SerialAtLeast -Path $serialPath -Pattern '\[explorer\] start content=' -MinCount 1 -TimeoutSeconds 10 -Proc $phase1.Proc
+        $expReady = Wait-SerialAtLeast -Path $serialPath -Pattern '\[explorer\] readdir path=/mp' -MinCount 1 -TimeoutSeconds 10 -Proc $phase1.Proc
+        $stageResults['explorer_start'] = $expReady
+        Start-Sleep -Milliseconds 900
+        $shotExp = Save-Screenshot -Session $phase1.Monitor -Path ("{0}_explorer.ppm" -f $shotPrefix)
+        $shots['explorer'] = $shotExp
+        $expEmptyBefore = Get-PatternCount -Text (Get-SerialSnapshot -Path $serialPath -Attempts 1) -Pattern '\[explorer\] search query=\(empty\)'
+        Send-TextKeys -Session $phase1 -Text 'theme'
+        $expSearch = Wait-SerialAtLeast -Path $serialPath -Pattern '\[explorer\] search query=theme matches=' -MinCount 1 -TimeoutSeconds 8 -Proc $phase1.Proc
+        $stageResults['explorer_search'] = $expSearch
+        Start-Sleep -Milliseconds 500
+        $shotExpSearch = Save-Screenshot -Session $phase1.Monitor -Path ("{0}_explorer_search.ppm" -f $shotPrefix)
+        $shots['explorer_search'] = $shotExpSearch
+        [void](Send-KeyChecked -Session $phase1 -Keys 'esc')
+        $expClear = Wait-SerialAtLeast -Path $serialPath -Pattern '\[explorer\] search query=\(empty\)' -MinCount ($expEmptyBefore + 1) -TimeoutSeconds 3 -Proc $phase1.Proc
+        if (-not $expClear.Ok) {
+            [void](Send-KeyChecked -Session $phase1 -Keys 'esc')
+            $expClear = Wait-SerialAtLeast -Path $serialPath -Pattern '\[explorer\] search query=\(empty\)' -MinCount ($expEmptyBefore + 1) -TimeoutSeconds 4 -Proc $phase1.Proc
+        }
+        $stageResults['explorer_clear'] = $expClear
+        Start-Sleep -Milliseconds 300
 
         # ---------- Desktop policy switch through Lua theme scripts ----------
         # Select macOS (themes.index #4, Home + 3x Down) then Windows (#5, Home + 4x Down).
@@ -1225,6 +1274,22 @@ try {
         Start-Sleep -Milliseconds 800
         $shot3 = Save-Screenshot -Session $phase1.Monitor -Path ("{0}_notepad_open.ppm" -f $shotPrefix)
         $shots['notepad_open'] = $shot3
+        # Win11 对话框目录搜索：输入 theme 实时过滤 /mp/files.index (5/8)
+        Send-TextKeys -Session $phase1 -Text 'theme'
+        $dlgSearch = Wait-SerialAtLeast -Path $serialPath -Pattern '\[wm\] dialog: search owner=Notepad query=theme matches=5/8' -MinCount 1 -TimeoutSeconds 8 -Proc $phase1.Proc
+        $stageResults['notepad_dialog_search'] = $dlgSearch
+        Start-Sleep -Milliseconds 500
+        $shot3b = Save-Screenshot -Session $phase1.Monitor -Path ("{0}_notepad_open_search.ppm" -f $shotPrefix)
+        $shots['notepad_open_search'] = $shot3b
+        # Esc 有查询时只清搜索框，不关闭对话框；清空后 down 选中第 2 项
+        [void](Send-KeyChecked -Session $phase1 -Keys 'esc')
+        $dlgClear = Wait-SerialAtLeast -Path $serialPath -Pattern '\[wm\] dialog: search owner=Notepad query=\(empty\) matches=8/8' -MinCount 1 -TimeoutSeconds 3 -Proc $phase1.Proc
+        if (-not $dlgClear.Ok) {
+            [void](Send-KeyChecked -Session $phase1 -Keys 'esc')
+            $dlgClear = Wait-SerialAtLeast -Path $serialPath -Pattern '\[wm\] dialog: search owner=Notepad query=\(empty\) matches=8/8' -MinCount 1 -TimeoutSeconds 4 -Proc $phase1.Proc
+        }
+        $stageResults['notepad_dialog_clear'] = $dlgClear
+        Start-Sleep -Milliseconds 200
         # open the second list entry (files.index: desktop.lua, Aurora theme, ...)
         [void](Send-KeyChecked -Session $phase1 -Keys 'down')
         Start-Sleep -Milliseconds 300
@@ -1402,7 +1467,7 @@ $baseWall = Get-WallpaperValues -Text $bootSnap
 $shotBase = $shots['settings_base']
 if ($null -ne $shotBase -and $shotBase.Ok -and $baseStyle -and $baseWall) {
     $geom = Get-ClientWindowGeom -ScrW $shotBase.Ppm.Width -ScrH $shotBase.Ppm.Height `
-        -BodyW 620 -BodyH 430 -Dx 40 -Dy 40   # Settings
+        -BodyW 620 -BodyH 360 -Dx 40 -Dy 40   # Settings
     $wallTopPx = Get-PpmRegionAverage -Ppm $shotBase.Ppm -X 2 -Y 20 -Radius 2
     $titlePx = Get-PpmRegionAverage -Ppm $shotBase.Ppm -X $geom.TitleX -Y $geom.TitleY -Radius 2
     $paperX = $geom.BodyX + [int][math]::Floor($geom.BodyW / 2)
@@ -1437,9 +1502,9 @@ $instStyle = Get-StyleValues -Text $instSnap
 $instWall = Get-WallpaperValues -Text $instSnap
 if ($null -ne $shotInst -and $shotInst.Ok -and $instStyle -and $instWall) {
     $geomInst = Get-ClientWindowGeom -ScrW $shotInst.Ppm.Width -ScrH $shotInst.Ppm.Height `
-        -BodyW 620 -BodyH 430 -Dx 40 -Dy 40   # Settings title row is still visible above the Installer
+        -BodyW 620 -BodyH 360 -Dx 40 -Dy 40   # Settings title row is still visible above the Installer
     $wallTopInst = Get-PpmRegionAverage -Ppm $shotInst.Ppm -X 2 -Y 20 -Radius 2
-    $titleInst = Get-PpmRegionAverage -Ppm $shotInst.Ppm -X $geomInst.TitleX -Y $geomInst.TitleY -Radius 2
+    $titleInst = Get-PpmRegionAverage -Ppm $shotInst.Ppm -X $geomInst.TitleX -Y $geomInst.TitleY -Radius 1
     Write-Host ("  installer frame: samples: wallpaper {0}, Settings title {1}" -f (Format-Rgb $wallTopInst), (Format-Rgb $titleInst))
     Report "B6) Installer frame: Aurora title colour on the Settings title bar" `
         (Test-RgbNear $titleInst $instStyle.Title $Tolerance) `
@@ -1470,7 +1535,7 @@ if ($null -ne $shot2 -and $shot2.Ok -and $shotInst -and $shotInst.Ok) {
         ("{0}/{1} grid cells changed (threshold {2})" -f $diff.DiffCells, $diff.Total, $MinDiffCells)
     if ($mintStyle -and $mintWall) {
         $geom2 = Get-ClientWindowGeom -ScrW $shot2.Ppm.Width -ScrH $shot2.Ppm.Height `
-            -BodyW 620 -BodyH 430 -Dx 40 -Dy 40
+            -BodyW 620 -BodyH 360 -Dx 40 -Dy 40
         $wallTopPx2 = Get-PpmRegionAverage -Ppm $shot2.Ppm -X 2 -Y 20 -Radius 2
         $titlePx2 = Get-PpmRegionAverage -Ppm $shot2.Ppm -X $geom2.TitleX -Y $geom2.TitleY -Radius 2
         Write-Host ("  mint frame     : samples: wallpaper {0}, title {1}" -f (Format-Rgb $wallTopPx2), (Format-Rgb $titlePx2))
@@ -1486,6 +1551,19 @@ if ($null -ne $shot2 -and $shot2.Ok -and $shotInst -and $shotInst.Ok) {
 } else {
     Report "B9) Settings frame captured and parsed" ($null -ne $shot2 -and $shot2.Ok) `
         ($(if ($shot2) { $shot2.Error } else { "no settings screenshot" }))
+}
+
+$shot2b = $shots['settings_search']
+$setSearchOk = ($stageResults.Contains('settings_search') -and $stageResults['settings_search'].Ok)
+Report "B12) Settings Win11 search box filtered themes live (aurora -> 1/5)" `
+    $setSearchOk ("serial marker [settings] search query=aurora matches=1/5 present={0}" -f $setSearchOk)
+if ($shot2 -and $shot2.Ok -and $shot2b -and $shot2b.Ok) {
+    $diff = Compare-PpmSignature -A (Get-PpmSignature -Ppm $shot2.Ppm) -B (Get-PpmSignature -Ppm $shot2b.Ppm)
+    Report "B13) Settings search result frame differs from unfiltered list" `
+        ($diff.DiffCells -ge 1) ("{0}/{1} grid cells changed" -f $diff.DiffCells, $diff.Total)
+} else {
+    Report "B13) Settings search frame captured and parsed" ($null -ne $shot2b -and $shot2b.Ok) `
+        ($(if ($shot2b) { $shot2b.Error } else { "no settings-search screenshot" }))
 }
 
 # ---- (D) Notepad dialogs ----------------------------------------------------
@@ -1508,6 +1586,41 @@ if ($shot3 -and $shot3.Ok -and $shotInst -and $shotInst.Ok) {
 } else {
     Report "D2) Notepad-open frame captured and parsed" ($null -ne $shot3 -and $shot3.Ok) `
         ($(if ($shot3) { $shot3.Error } else { "no screenshot" }))
+}
+$shot3b = $shots['notepad_open_search']
+$dlgSearchOk = ($stageResults.Contains('notepad_dialog_search') -and $stageResults['notepad_dialog_search'].Ok)
+Report "D2b) Open File dialog Win11 search filtered files live (theme -> 5/8)" `
+    $dlgSearchOk ("serial marker [wm] dialog: search owner=Notepad query=theme matches=5/8 present={0}" -f $dlgSearchOk)
+if ($shot3 -and $shot3.Ok -and $shot3b -and $shot3b.Ok) {
+    $diff = Compare-PpmSignature -A (Get-PpmSignature -Ppm $shot3.Ppm) -B (Get-PpmSignature -Ppm $shot3b.Ppm)
+    Report "D2c) Open File dialog search frame differs from unfiltered list" `
+        ($diff.DiffCells -ge 1) ("{0}/{1} grid cells changed" -f $diff.DiffCells, $diff.Total)
+$dlgClearOk = ($stageResults.Contains('notepad_dialog_clear') -and $stageResults['notepad_dialog_clear'].Ok)
+Report "D2d) Esc cleared Open File search without closing dialog" `
+    $dlgClearOk ("empty-query marker present={0}" -f $dlgClearOk)
+
+$shotExp = $shots['explorer']
+$shotExpSearch = $shots['explorer_search']
+$expSearchOk = ($stageResults.Contains('explorer_search') -and $stageResults['explorer_search'].Ok)
+Report "F1) Explorer opened with Win11 search box and scrollbar" `
+    (($null -ne $shotExp) -and $shotExp.Ok -and $stageResults.Contains('explorer_start') -and $stageResults['explorer_start'].Ok) `
+    ("frame_ok={0} start_marker={1}" -f (($null -ne $shotExp) -and $shotExp.Ok), ($stageResults.Contains('explorer_start') -and $stageResults['explorer_start'].Ok))
+Report "F2) Explorer search filtered /mp in real time (query=theme)" $expSearchOk `
+    ("serial marker present={0}" -f $expSearchOk)
+if ($shotExp -and $shotExp.Ok -and $shotExpSearch -and $shotExpSearch.Ok) {
+    $diff = Compare-PpmSignature -A (Get-PpmSignature -Ppm $shotExp.Ppm) -B (Get-PpmSignature -Ppm $shotExpSearch.Ppm)
+    Report "F3) Explorer search frame differs from unfiltered directory view" `
+        ($diff.DiffCells -ge 1) ("{0}/{1} grid cells changed" -f $diff.DiffCells, $diff.Total)
+} else {
+    Report "F3) Explorer search frame captured and parsed" ($null -ne $shotExpSearch -and $shotExpSearch.Ok) `
+        ($(if ($shotExpSearch) { $shotExpSearch.Error } else { "no explorer-search screenshot" }))
+}
+$expClearOk = ($stageResults.Contains('explorer_clear') -and $stageResults['explorer_clear'].Ok)
+Report "F4) Explorer Esc cleared search and restored full directory view" $expClearOk `
+    ("clear marker present={0}" -f $expClearOk)
+} else {
+    Report "D2c) Open File dialog search frame captured and parsed" ($null -ne $shot3b -and $shot3b.Ok) `
+        ($(if ($shot3b) { $shot3b.Error } else { "no notepad-search screenshot" }))
 }
 if ($notepadOpenedMarkers.Count -ge 1) {
     $openedPath = $notepadOpenedMarkers[$notepadOpenedMarkers.Count - 1].Groups[1].Value
@@ -1690,7 +1803,7 @@ if (-not $SkipDiskVerify) {
 # ----------------------------------------------------------------------------
 Write-Host "---- evidence paths ----"
 Write-Host ("  serial log : {0}" -f $serialPath)
-foreach ($key in @('settings_base', 'installer', 'settings', 'macos', 'windows', 'notepad_open', 'notepad_opened', 'notepad_close', 'final')) {
+foreach ($key in @('settings_base', 'installer', 'settings', 'settings_search', 'explorer', 'explorer_search', 'macos', 'windows', 'notepad_open', 'notepad_open_search', 'notepad_opened', 'notepad_close', 'final')) {
     if ($shots.ContainsKey($key) -and $shots[$key]) {
         Write-Host ("  {0,-14}: {1}" -f $key, $shots[$key].Path)
     }

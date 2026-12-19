@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* acpi_tier0.cpp —— ACPI 全局表指针 + FindTable 跳板。
  *
  * acpi.cpp 的解析实现已迁入 kernel.arch.acpi.ko；madt/lapic/ioapic/pci 仍

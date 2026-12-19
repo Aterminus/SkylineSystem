@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * syscall_file.cpp —— 内建组件 kernel.syscall.file：文件类 syscall 实现
  * ============================================================================

@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 #include <drivers/usb/xhci.h>
 #include <drivers/usb/usb_descriptor.h>
 #include <drivers/usb/usb_device.h>

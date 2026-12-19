@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * demo_late.cpp —— DynModule 按需注入的 provider（非 BOOT）
  * ----------------------------------------------------------------------------

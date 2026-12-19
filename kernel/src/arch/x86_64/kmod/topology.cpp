@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * topology.cpp —— kmod 纯函数层：依赖拓扑排序 / 环检测 / 版本 / 命名空间
  * ----------------------------------------------------------------------------

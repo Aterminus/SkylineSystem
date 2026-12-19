@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* procstat.cpp — 进程存活查询 + 桌面进程 id (诊断用)
  *
  * 背景: 用户看到的现象是"PROC 7 自己退了, 然后什么都没有了"。

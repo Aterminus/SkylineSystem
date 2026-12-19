@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 #ifndef _SKYBLKDEV_H_
 #define _SKYBLKDEV_H_
 #include <stdint.h>

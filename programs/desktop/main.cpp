@@ -261,7 +261,7 @@ struct StartItem {
 static const StartItem kStartItems[SKY_START_ITEMS] = {
     {"Explorer",          "Explorer",  "/mp/explorer.elf",  640u, 460u, 0xFF0F0F12u, 110u, 50u, 0, false},
     {"Notepad",           "Notepad",   "/mp/notepad.elf",   560u, 420u, 0xFF0F0F12u,  90u, 70u, 0, false},
-    {"Settings",          "Settings",  "/mp/settings.elf",  620u, 430u, 0xFF121218u,  40u, 40u, 0, false},
+    {"Settings",          "Settings",  "/mp/settings.elf",  620u, 360u, 0xFF121218u,  40u, 40u, 0, false},
     {"Installer / Setup", "Installer", "/mp/installer.elf", 560u, 380u, 0xFF14141Au,  70u, 60u, 0, false},
     {"DOOM",              "DOOM",      "/mp/doom.elf",      640u, 440u, 0xFF000000u, 120u, 60u, 0, true},
     /* 272 而不是 248：contentH = h - TITLE_H(32) - radius(8) - 其余装饰，
@@ -1169,10 +1169,13 @@ extern "C" void CursorThreadEntry() {
 #define DLG_SURF_W      560
 #define DLG_SURF_H      480
 #define DLG_BODY_W      480
-#define DLG_MAX_ROWS      8
+#define DLG_MAX_ROWS      6
 #define DLG_ROW_H        34
 #define DLG_PAD          16
 #define DLG_MSG_H        22
+#define DLG_SEARCH_H     32
+#define DLG_SEARCH_GAP   10
+#define DLG_QUERY_LEN    48
 #define DLG_BTN_H        34
 #define DLG_BTN_GAP       8
 #define DLG_BTN_W_MAX   144
@@ -1186,6 +1189,9 @@ struct WmDialogState {
     char       title[SKYWIN_DLG_TITLE_LEN];
     char       message[SKYWIN_DLG_MSG_LEN];
     char       items[SKYWIN_DLG_MAX_ITEMS][SKYWIN_DLG_ITEM_LEN];
+    char       query[DLG_QUERY_LEN];
+    int32_t    filter[SKYWIN_DLG_MAX_ITEMS];  /* 过滤后第 v 行 -> 原始 items 下标 */
+    int32_t    filter_count;
     int32_t    sel, scroll, hover_item;
     int32_t    rows, msg_h;
     int32_t    body_x, body_y, body_w, body_h;
@@ -1206,8 +1212,98 @@ static bool dlg_is_choice(void) {
     return g_dlg.kind == SKYWIN_DLG_KIND_CHOICE;
 }
 
+static int32_t dlg_view_count(void) {
+    return dlg_is_choice() ? (int32_t)g_dlg.item_count : g_dlg.filter_count;
+}
+
+static int32_t dlg_view_item(int32_t view_idx) {
+    if (dlg_is_choice()) return view_idx;
+    if (view_idx < 0 || view_idx >= g_dlg.filter_count) return -1;
+    return g_dlg.filter[view_idx];
+}
+
+static char dlg_ascii_lower(char c) {
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c;
+}
+
+static bool dlg_match_query(const char* text, const char* query) {
+    if (!query || !query[0]) return true;
+    if (!text) return false;
+    for (const char* p = text; *p; p++) {
+        const char* a = p;
+        const char* b = query;
+        while (*a && *b &&
+               dlg_ascii_lower(*a) == dlg_ascii_lower(*b)) {
+            a++;
+            b++;
+        }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+static int32_t dlg_search_top_rel(void) {
+    return (int32_t)SKYWIN_TITLE_H + DLG_PAD + g_dlg.msg_h +
+           (g_dlg.msg_h ? 6 : 0);
+}
+
+static int32_t dlg_search_top(void) {
+    return g_dlg.body_y + dlg_search_top_rel();
+}
+
 static int32_t dlg_rows_top(void) {
-    return g_dlg.body_y + (int32_t)SKYWIN_TITLE_H + DLG_PAD + g_dlg.msg_h;
+    return dlg_search_top() + DLG_SEARCH_H + DLG_SEARCH_GAP;
+}
+
+/* 重建搜索过滤表；仅改视图，不动原始 items 与返回给客户端的下标。 */
+static void dlg_rebuild_filter(void) {
+    if (dlg_is_choice()) {
+        g_dlg.filter_count = (int32_t)g_dlg.item_count;
+        for (uint32_t i = 0; i < g_dlg.item_count; i++)
+            g_dlg.filter[i] = (int32_t)i;
+        return;
+    }
+    int32_t n = 0;
+    for (uint32_t i = 0; i < g_dlg.item_count; i++) {
+        if (dlg_match_query(g_dlg.items[i], g_dlg.query))
+            g_dlg.filter[n++] = (int32_t)i;
+    }
+    g_dlg.filter_count = n;
+    if (n <= 0) {
+        g_dlg.sel = 0;
+        g_dlg.scroll = 0;
+        g_dlg.hover_item = -1;
+        return;
+    }
+    if (g_dlg.sel >= n) g_dlg.sel = n - 1;
+    if (g_dlg.sel < 0) g_dlg.sel = 0;
+    if (g_dlg.hover_item >= n) g_dlg.hover_item = -1;
+    if (g_dlg.scroll > n - g_dlg.rows) g_dlg.scroll = n - g_dlg.rows;
+    if (g_dlg.scroll < 0) g_dlg.scroll = 0;
+}
+
+static void dlg_owner_name(char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!g_dlg.owner || !g_dlg.owner->title) return;
+    size_t i = 0;
+    while (g_dlg.owner->title[i] && i + 1 < cap) {
+        out[i] = g_dlg.owner->title[i];
+        i++;
+    }
+    out[i] = '\0';
+}
+
+static void dlg_log_search(void) {
+    char owner_name[48];
+    dlg_owner_name(owner_name, sizeof(owner_name));
+    char m[192];
+    int n = snprintf(m, sizeof(m),
+                     "[wm] dialog: search owner=%s query=%s matches=%d/%u\n",
+                     owner_name, g_dlg.query[0] ? g_dlg.query : "(empty)",
+                     (int)g_dlg.filter_count, (unsigned)g_dlg.item_count);
+    if (n > 0) syscall(SYS_DBGSOUT, (uint64_t)m, (uint64_t)n, 0, 0, 0, 0);
 }
 
 /* 相对 body 左上角的按钮几何；paint 时加 M（表面阴影边距），
@@ -1244,13 +1340,14 @@ static void dlg_btn_geom(int32_t i, int32_t* bx, int32_t* by,
 /* Win11 风格列表区域的细滚动条几何：返回 false 表示当前不需要滚动条。 */
 static bool dlg_scrollbar_geom(int32_t* sx, int32_t* sy, int32_t* sw,
                                int32_t* sh, int32_t* ty, int32_t* th) {
-    if (dlg_is_choice() || (int32_t)g_dlg.item_count <= g_dlg.rows)
+    if (dlg_is_choice() || dlg_view_count() <= g_dlg.rows)
         return false;
+    const int32_t vc = dlg_view_count();
     const int32_t x = g_dlg.body_x + g_dlg.body_w - DLG_PAD - 1;
     const int32_t y = dlg_rows_top() + 4;
     const int32_t h = g_dlg.rows * DLG_ROW_H - 10;
-    const int32_t maxScroll = (int32_t)g_dlg.item_count - g_dlg.rows;
-    int32_t thumbH = (h * g_dlg.rows) / (int32_t)g_dlg.item_count;
+    const int32_t maxScroll = vc - g_dlg.rows;
+    int32_t thumbH = (h * g_dlg.rows) / vc;
     if (thumbH < 24) thumbH = 24;
     if (thumbH > h) thumbH = h;
     int32_t thumbY = y;
@@ -1262,7 +1359,7 @@ static bool dlg_scrollbar_geom(int32_t* sx, int32_t* sy, int32_t* sw,
     }
     if (sx) *sx = x;
     if (sy) *sy = y;
-    if (sw) *sw = 4;
+    if (sw) *sw = 6;
     if (sh) *sh = h;
     if (ty) *ty = thumbY;
     if (th) *th = thumbH;
@@ -1281,7 +1378,7 @@ static bool dlg_scrollbar_hit(int32_t mx, int32_t my, bool* onThumb) {
 static void dlg_scrollbar_drag_to(int32_t my) {
     int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
     if (!dlg_scrollbar_geom(&sx, &sy, &sw, &sh, &ty, &th)) return;
-    const int32_t maxScroll = (int32_t)g_dlg.item_count - g_dlg.rows;
+    const int32_t maxScroll = dlg_view_count() - g_dlg.rows;
     if (maxScroll <= 0) return;
     const int32_t span = sh - th;
     int32_t top = my - g_dlg.scroll_grab;
@@ -1301,9 +1398,14 @@ static void dlg_scrollbar_drag_to(int32_t my) {
 
 static void dlg_visible_sel(void) {
     if (!g_dlg.open) return;
+    const int32_t vc = dlg_view_count();
+    if (vc <= 0) {
+        g_dlg.sel = 0;
+        g_dlg.scroll = 0;
+        return;
+    }
     if (g_dlg.sel < 0) g_dlg.sel = 0;
-    if (g_dlg.sel >= (int32_t)g_dlg.item_count)
-        g_dlg.sel = (int32_t)g_dlg.item_count - 1;
+    if (g_dlg.sel >= vc) g_dlg.sel = vc - 1;
     if (dlg_is_choice()) {
         g_dlg.scroll = 0;
         return;
@@ -1312,8 +1414,7 @@ static void dlg_visible_sel(void) {
     if (g_dlg.sel >= g_dlg.scroll + g_dlg.rows)
         g_dlg.scroll = g_dlg.sel - g_dlg.rows + 1;
     if (g_dlg.scroll < 0) g_dlg.scroll = 0;
-    if (g_dlg.scroll > (int32_t)g_dlg.item_count - g_dlg.rows)
-        g_dlg.scroll = (int32_t)g_dlg.item_count - g_dlg.rows;
+    if (g_dlg.scroll > vc - g_dlg.rows) g_dlg.scroll = vc - g_dlg.rows;
     if (g_dlg.scroll < 0) g_dlg.scroll = 0;
 }
 
@@ -1332,6 +1433,7 @@ static void dlg_layout(int32_t scrW, int32_t scrH) {
         if (rows < 1) rows = 1;
         g_dlg.rows = rows;
         g_dlg.body_h = (int32_t)SKYWIN_TITLE_H + DLG_PAD + g_dlg.msg_h +
+                       (g_dlg.msg_h ? 6 : 0) + DLG_SEARCH_H + DLG_SEARCH_GAP +
                        rows * DLG_ROW_H + DLG_PAD;
     }
     int32_t cx = g_dlg.body_x, cy = g_dlg.body_y;
@@ -1427,6 +1529,39 @@ static void dlg_paint(void) {
         y += DLG_MSG_H;
     }
 
+    if (!dlg_is_choice()) {
+        /* Win11 风格目录搜索框：圆角输入框 + 放大镜 + 结果实时过滤。 */
+        const int32_t sx = M + DLG_PAD;
+        const int32_t sy = M + dlg_search_top_rel();
+        const int32_t sw = g_dlg.body_w - 2 * DLG_PAD;
+        const int32_t sh = DLG_SEARCH_H;
+        BasicDraw sd(&fb);
+        const uint32_t fieldFill = 0xFFF7F7F7u;
+        const uint32_t fieldBorder = g_dlg.query[0] ? cAccent : cBorder;
+        sd.DrawRoundedRect((uint64_t)sx, (uint64_t)sy, (uint64_t)sw,
+                           (uint64_t)sh, 6, fieldFill, true);
+        sd.DrawRoundedRect((uint64_t)sx, (uint64_t)sy, (uint64_t)sw,
+                           (uint64_t)sh, 6, fieldBorder, false);
+        /* 放大镜图标：小圆环 + 右下短柄，避免依赖图标字体。 */
+        sd.DrawRoundedRect((uint64_t)(sx + 12), (uint64_t)(sy + 9),
+                           10u, 10u, 5u, cMuted, false);
+        sd.DrawRoundedRect((uint64_t)(sx + 20), (uint64_t)(sy + 18),
+                           6u, 2u, 1u, cMuted, true);
+        sd.DrawRoundedRect((uint64_t)(sx + 24), (uint64_t)(sy + 19),
+                           2u, 5u, 1u, cMuted, true);
+        const int32_t tx = sx + 32;
+        const int32_t ty = sy + (sh - 22) / 2;
+        if (g_dlg.query[0]) {
+            char qbuf[DLG_QUERY_LEN + 2];
+            snprintf(qbuf, sizeof(qbuf), "%s|", g_dlg.query);
+            dlg_text_fit(&fb, tx, ty, sw - 32 - 34, qbuf, cText);
+            TTF_Font* f = console_font();
+            if (f) TTF_DrawText(&fb, f, sx + sw - 25, ty, "x", cMuted);
+        } else {
+            dlg_text_fit(&fb, tx, ty, sw - 32 - 12, "Search files", cMuted);
+        }
+    }
+
     if (dlg_is_choice()) {
         for (int32_t i = 0; i < (int32_t)g_dlg.item_count; i++) {
             int32_t rx = 0, ry = 0, bw = 0, bh = 0;
@@ -1455,13 +1590,20 @@ static void dlg_paint(void) {
 
     const int32_t itemX = M + DLG_PAD - 6;
     const int32_t itemW = g_dlg.body_w - 2 * DLG_PAD + 12;
-    const int32_t rowsTop = M + TH + DLG_PAD + g_dlg.msg_h;
+    const int32_t rowsTop = M + dlg_search_top_rel() + DLG_SEARCH_H +
+                            DLG_SEARCH_GAP;
+    if (g_dlg.filter_count <= 0) {
+        dlg_text_center(&fb, itemX, rowsTop + (DLG_ROW_H - 22) / 2, itemW,
+                        "No matching files", cMuted);
+    }
     for (int32_t r = 0; r < g_dlg.rows; r++) {
-        const int32_t idx = g_dlg.scroll + r;
-        if (idx >= (int32_t)g_dlg.item_count) break;
+        const int32_t v = g_dlg.scroll + r;
+        if (v >= g_dlg.filter_count) break;
+        const int32_t idx = dlg_view_item(v);
+        if (idx < 0) break;
         const int32_t ry = rowsTop + r * DLG_ROW_H;
-        const bool sel = (idx == g_dlg.sel);
-        const bool hov = (idx == g_dlg.hover_item) && !sel;
+        const bool sel = (v == g_dlg.sel);
+        const bool hov = (v == g_dlg.hover_item) && !sel;
         BasicDraw d(&fb);
         if (sel) {
             d.DrawRoundedRect((uint64_t)itemX, (uint64_t)(ry + 1),
@@ -1499,6 +1641,15 @@ static int dlg_close_hit(int32_t mx, int32_t my) {
            my < g_dlg.body_y + (int32_t)SKYWIN_TITLE_H;
 }
 
+static bool dlg_search_clear_hit(int32_t mx, int32_t my) {
+    if (!g_dlg.open || dlg_is_choice() || !g_dlg.query[0]) return false;
+    const int32_t sx = g_dlg.body_x + DLG_PAD;
+    const int32_t sy = dlg_search_top();
+    const int32_t sw = g_dlg.body_w - 2 * DLG_PAD;
+    return mx >= sx + sw - 32 && mx < sx + sw - 4 &&
+           my >= sy && my < sy + DLG_SEARCH_H;
+}
+
 static int dlg_item_at(int32_t mx, int32_t my) {
     if (!g_dlg.open) return -1;
     if (dlg_is_choice()) {
@@ -1517,9 +1668,15 @@ static int dlg_item_at(int32_t mx, int32_t my) {
     if (my < rowsTop) return -1;
     const int32_t r = (my - rowsTop) / DLG_ROW_H;
     if (r < 0 || r >= g_dlg.rows) return -1;
-    const int32_t idx = g_dlg.scroll + r;
-    if (idx < 0 || idx >= (int32_t)g_dlg.item_count) return -1;
-    return idx;
+    const int32_t v = g_dlg.scroll + r;
+    if (v < 0 || v >= g_dlg.filter_count) return -1;
+    return v;
+}
+
+static int dlg_result_for_view(int view_idx) {
+    if (dlg_is_choice()) return view_idx;
+    if (view_idx < 0 || view_idx >= g_dlg.filter_count) return -1;
+    return g_dlg.filter[view_idx];
 }
 
 /* 关闭对话框并把结果写回请求方；reason 仅用于串口审计。 */
@@ -1593,12 +1750,14 @@ static bool dlg_open(Compositor& comp, WmClient* owner,
         memcpy(g_dlg.items[i], req->items[i], SKYWIN_DLG_ITEM_LEN);
         g_dlg.items[i][SKYWIN_DLG_ITEM_LEN - 1] = '\0';
     }
+    g_dlg.query[0] = '\0';
     g_dlg.sel = req->selected;
     g_dlg.hover_item = -1;
     g_dlg.hover_close = false;
     g_dlg.scrolling = false;
     g_dlg.body_x = 0; g_dlg.body_y = 0;
     dlg_layout(scrW, scrH);
+    dlg_rebuild_filter();
     dlg_visible_sel();
 
     if (!g_dlg.surf) {
@@ -1657,27 +1816,62 @@ static void dlg_move_to(Compositor& comp, int32_t nx, int32_t ny,
                     (int32_t)(ny - (int32_t)SKYWIN_SHADOW));
 }
 
+static void dlg_apply_query(Compositor& comp) {
+    g_dlg.sel = 0;
+    g_dlg.scroll = 0;
+    g_dlg.hover_item = -1;
+    dlg_rebuild_filter();
+    dlg_log_search();
+    dlg_paint();
+    comp.ForceFullCompose();
+}
+
 /* 对话框内的键盘处理（模态：调用方只在 g_dlg.open 时调用）。 */
-static void dlg_handle_key(Compositor& comp, uint64_t key) {
+static void dlg_handle_key(Compositor& comp, uint64_t key, uint8_t mods) {
     if (!g_dlg.open) return;
+    const uint8_t ctrlAlt = mods & (KBD_MOD_LCTRL | KBD_MOD_RCTRL |
+                                    KBD_MOD_LALT | KBD_MOD_RALT);
+    if (dlg_is_choice()) {
+        switch (key) {
+        case KBD_KEY_UP:
+        case KBD_KEY_LEFT:
+            g_dlg.sel--; dlg_visible_sel(); dlg_paint();
+            comp.ForceFullCompose();
+            break;
+        case KBD_KEY_DOWN:
+        case KBD_KEY_RIGHT:
+            g_dlg.sel++; dlg_visible_sel(); dlg_paint();
+            comp.ForceFullCompose();
+            break;
+        case KBD_KEY_HOME:
+            g_dlg.sel = 0; dlg_visible_sel(); dlg_paint();
+            comp.ForceFullCompose();
+            break;
+        case KBD_KEY_END:
+            g_dlg.sel = (int32_t)g_dlg.item_count - 1;
+            dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
+            break;
+        case '\n':
+        case '\r':
+            if (g_dlg.item_count > 0)
+                dlg_close(comp, g_dlg.sel, "enter");
+            break;
+        case 0x1B:
+            dlg_close(comp, -1, "esc");
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+
+    const int32_t vc = dlg_view_count();
     switch (key) {
     case KBD_KEY_UP:
         g_dlg.sel--; dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
         break;
     case KBD_KEY_DOWN:
         g_dlg.sel++; dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
-        break;
-    case KBD_KEY_LEFT:
-        if (dlg_is_choice()) {
-            g_dlg.sel--; dlg_visible_sel(); dlg_paint();
-            comp.ForceFullCompose();
-        }
-        break;
-    case KBD_KEY_RIGHT:
-        if (dlg_is_choice()) {
-            g_dlg.sel++; dlg_visible_sel(); dlg_paint();
-            comp.ForceFullCompose();
-        }
         break;
     case KBD_KEY_PGUP:
         g_dlg.sel -= g_dlg.rows; dlg_visible_sel(); dlg_paint();
@@ -1691,17 +1885,48 @@ static void dlg_handle_key(Compositor& comp, uint64_t key) {
         g_dlg.sel = 0; dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
         break;
     case KBD_KEY_END:
-        g_dlg.sel = (int32_t)g_dlg.item_count - 1;
+        g_dlg.sel = vc - 1;
         dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
         break;
     case '\n':
     case '\r':
-        dlg_close(comp, g_dlg.sel, "enter");
+        if (vc > 0)
+            dlg_close(comp, dlg_result_for_view(g_dlg.sel), "enter");
         break;
     case 0x1B:
-        dlg_close(comp, -1, "esc");
+        if (g_dlg.query[0]) {
+            g_dlg.query[0] = '\0';
+            dlg_apply_query(comp);
+        } else {
+            dlg_close(comp, -1, "esc");
+        }
         break;
+    case 0x08:
+    case 0x7F:
+    case KBD_KEY_DEL: {
+        size_t n = strlen(g_dlg.query);
+        if (key == KBD_KEY_DEL) {
+            n = 0;
+        } else if (n > 0) {
+            n--;
+            while (n > 0 && ((unsigned char)g_dlg.query[n] & 0xC0u) == 0x80u)
+                n--;
+        }
+        if (n != strlen(g_dlg.query)) {
+            g_dlg.query[n] = '\0';
+            dlg_apply_query(comp);
+        }
+        break;
+    }
     default:
+        if (!ctrlAlt && key >= 0x20u && key < 0x7Fu) {
+            size_t n = strlen(g_dlg.query);
+            if (n + 1 < sizeof(g_dlg.query)) {
+                g_dlg.query[n] = (char)key;
+                g_dlg.query[n + 1] = '\0';
+                dlg_apply_query(comp);
+            }
+        }
         break;
     }
 }
@@ -1984,7 +2209,7 @@ int main(){
     if (!lowMemMode) {
         bootSettingsClient =
             wm_client_spawn(comp, &fb, "/mp/settings.elf", "Settings",
-                            620u, 430u, 0xFF121218u, 40u, 40u);
+                            620u, 360u, 0xFF121218u, 40u, 40u);
     } else {
         char dm[112];
         int dn = snprintf(dm, sizeof(dm),
@@ -2502,7 +2727,7 @@ int main(){
                     /* 对话框模态独占键盘：任何键都先交给对话框，不落到
                        开始菜单/全局快捷键/客户端。 */
                     if (g_dlg.open) {
-                        dlg_handle_key(comp, ke.key);
+                        dlg_handle_key(comp, ke.key, ke.mods);
                         shortcutDirty = true;
                         wmKbdCursor++;
                         continue;
@@ -2564,7 +2789,7 @@ int main(){
                         }
                         else if (k == 's' || k == 'S')
                             shortcutDirty |= raise_or_spawn("Settings", "/mp/settings.elf",
-                                                            620u, 430u, 0xFF121218u, 40u, 40u);
+                                                            620u, 360u, 0xFF121218u, 40u, 40u);
                         else if (k == 'n' || k == 'N')
                             shortcutDirty |= raise_or_spawn("Notepad", "/mp/notepad.elf",
                                                             560u, 420u, 0xFF0F0F12u, 90u, 70u);
@@ -2939,6 +3164,16 @@ int main(){
                     dlg_paint();
                     comp.ForceFullCompose();
                     wmDirty = true;
+                } else if (dlg_search_clear_hit(mx, my)) {
+                    g_dlg.query[0] = '\0';
+                    g_dlg.sel = 0;
+                    g_dlg.scroll = 0;
+                    g_dlg.hover_item = -1;
+                    dlg_rebuild_filter();
+                    dlg_log_search();
+                    dlg_paint();
+                    comp.ForceFullCompose();
+                    wmDirty = true;
                 } else {
                     bool onThumb = false;
                     int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
@@ -3196,7 +3431,7 @@ int main(){
                     const int idx = dlg_item_at(mx, my);
                     g_dlg.pressed_item = false;
                     if (idx >= 0 && idx == g_dlg.press_item) {
-                        dlg_close(comp, idx, "click");
+                        dlg_close(comp, dlg_result_for_view(idx), "click");
                         wmDirty = true;
                     } else {
                         dlg_paint();

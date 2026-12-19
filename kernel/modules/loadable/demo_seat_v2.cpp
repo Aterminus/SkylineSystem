@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * demo_seat_v2.cpp —— kmod 示例：随机数座位(seat)提供者 v2（非 BOOT，池内）
  * ----------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* fd_ops.cpp —— fd_alloc/fd_get/fd_free，迁入 kernel.fs.vfs.ko。
  * fd_manager_init/destroy/dup 仍留 Tier0（Schedule::Init/进程销毁直接调用）。 */
 #include <fs/fd.h>

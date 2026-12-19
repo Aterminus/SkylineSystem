@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /*
  * SkyExt4 内核侧公开接口。
  * 结构体与常量保持原目录 API 的 ABI，内部实现全部换成原创核心。

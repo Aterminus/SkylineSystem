@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* fs_fccore.cpp —— kernel.fs.fccore：文件缓存核心/后台维护独立 .ko。
  *
  * fc.cpp + fc_idle.cpp 从 Tier0 移出；内核只保留 fc_hook.cpp 的稳定跳板。

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /*
  * 原创 FAT12/16/32 文件系统核心实现（SkyFAT）。
  * 不依赖 FatFs：BPB 解析、FAT 表读写、簇链、8.3/VFAT 长名目录项、

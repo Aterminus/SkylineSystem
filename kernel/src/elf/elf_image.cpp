@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * elf_image.cpp —— 可靠读取 + 结构校验一份 ELF 镜像 (见 elf_image.h)
  * ----------------------------------------------------------------------------

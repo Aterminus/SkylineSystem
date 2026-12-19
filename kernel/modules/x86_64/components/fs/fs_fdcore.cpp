@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* fs_fdcore.cpp —— kernel.fs.fdcore：fd_manager 核心独立 .ko。
  * sched.core 依赖本组件，保证 idle/进程创建前 hook 已注册。 */
 #include <kmod/kmod_component.h>

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /*
  * SkyFAT 内核适配层：PartitionManager 扇区回调、VFS 挂载点登记与全局锁。
  */

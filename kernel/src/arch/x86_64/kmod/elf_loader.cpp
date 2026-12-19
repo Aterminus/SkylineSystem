@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * elf_loader.cpp —??.ko (ET_REL) 内核模块加载器（Tier 0 固定机制?? * ----------------------------------------------------------------------------
  * 职责边界（与 https://aterminus.github.io/docs/skylinesystem/kernel-modules 一致）?? *   1. 解析 ELF64 可重定位目标（ET_REL / x86_64），??*严格**边界校验?? *   2. ??SHF_ALLOC 段分配内核内存镜像并??sh_addralign 布局?? *   3. 应用受限重定位集（见下表），遇到未知类型整体拒绝 —??绝不把未重定?? *      的槽放进内核?? *   4. 解析 .kmod_manifest / .out / .in 三个契约段，做结??字符??布局校验?? *   5. 不解释模块间业务语义：provider/symbol/contract 只是字符??+ 机械校验?? *

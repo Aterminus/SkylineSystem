@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /*
  * SkyExt4 内核适配层：把 PartitionManager 的 512 字节扇区 I/O 接到原创
  * ext4 核心，并维护 VFS 挂载点表（HMapS_MP）与全局串行锁。

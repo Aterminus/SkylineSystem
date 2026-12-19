@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* fc_internal.h — fc.cpp(核心生命周期/API) 与 fc_idle.cpp(后台维护/fsync)
    共享的内部声明 (拆分自 fc.cpp) */
 #pragma once

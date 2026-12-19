@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * demo_cycle_b.cpp —— kmod 示例：依赖环 A→B→A 的另一侧（负向用例，非 BOOT）
  * ----------------------------------------------------------------------------

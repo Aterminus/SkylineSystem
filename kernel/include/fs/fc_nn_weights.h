@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 // 由 tools/gen_fc_nn.c 生成, 勿手改。
 // 合成数据训练 (量化交易风格访问流), 只作冷启动先验。
 // 运行时由内核在线自适应: 每核 8 维 logits 偏置按真实观测 delta-rule 微调,

@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* e1000_lwip.cpp — lwIP 移植胶水 (NO_SYS=1 轮询模式)
  * 结构:
  *   e1000 IRQ 回调 → 帧拷贝 → 无锁环形 FIFO (IRQ 里不跑 lwIP)

@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* fc_hook.cpp —— file cache 的 Tier0 跳板。
  *
  * fc.cpp/fc_idle.cpp 已迁入 kernel.fs.vfs.ko；PIT 的 tick 与 fd.cpp 的

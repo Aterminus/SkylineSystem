@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 
 # kernel.fs.ext4 (SkyExt4 原创实现) sources -> linked into fs_ext4.ko
 common/fs/skyext4/skyext4_core.cpp

@@ -4,9 +4,9 @@ Copyright (C) 2026 Yo-yo-ooo
 
 1. Kernel Source Code
 Scope: kernel/
-License: GPL-2.0-only
-Full text: ./LICENSES/GPL-2.0-only
-Copyleft applies. Any distributed modified kernel binaries must provide full modified source code.
+License: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
+Full text: ./LICENSES/GPL-2.0-only and ./LICENSES/LicenseRef-Skyline-Kernel-Linking-Exception
+Copyleft applies to kernel source code itself: any distributed modified kernel binaries must provide full modified source code. As a special exception, independent modules and other separate works that are not licensed under GPL-2.0-only (including proprietary or closed-source modules) may be linked with the kernel and distributed as a combined work under terms of your choice, provided the kernel source code itself remains under GPL-2.0-only and its notices and SPDX headers are retained.
 
 2. Userspace Source Code & Some part of ablib code
 Scope: lib/ ablib/atomic/  programs/

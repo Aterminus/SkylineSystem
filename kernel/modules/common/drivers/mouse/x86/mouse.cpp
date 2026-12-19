@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yoo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 #ifdef __x86_64__
 #include <drivers/mouse/x86/ps2mouse.h>
 #include <klib/kio.h>

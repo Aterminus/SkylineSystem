@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * demo_sched_v2.cpp —— 示例 .ko：调度策略座位提供者 v2（B5 热替换目标）
  * ----------------------------------------------------------------------------

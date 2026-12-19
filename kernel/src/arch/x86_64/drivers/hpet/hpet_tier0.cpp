@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* hpet_tier0.cpp —— HPET 的 Tier0 跳板。hpet.cpp 已迁入 kernel.time.hpet.ko。 */
 #include <arch/x86_64/drivers/hpet/hpet.h>
 

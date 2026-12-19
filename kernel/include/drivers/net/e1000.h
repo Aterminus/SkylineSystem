@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* drivers/net/e1000.h — Intel 82540EM/82574L (e1000/e1000e) 网卡驱动
  * 寄存器子集: 传统(legacy)收发环, 与 QEMU `-net nic` 模拟的 e1000 兼容;
  * MSI/MSI-X 与多队列(e1000e)留作后续扩展。 */

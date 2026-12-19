@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* mount_hook.cpp —— 挂载点查找的 Tier0 跳板。
  *
  * 挂载点表实现已迁入 kernel.dev.core.ko；kelf_read_file 在桌面/用户进程

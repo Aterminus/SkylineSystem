@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * dosvm_contract.h —— 单核可逆退出 IA-32e（"CPU 下线跑 16 位代码再回来"）
  * 的跨层共享契约。Tier0 / Tier1 内建组件 / Tier2 .ko / 用户态客户端都按

@@ -24,14 +24,19 @@
 #include <syscall.h>
 #include <base/arch/x86_64/syscalln.h>
 #include <graphic/fb.h>
+#include <graphic/basicdraw.hpp>
 #include <graphic/winstyle.h>
 #include <graphic/kbdshare.h>
 #include <base/font/ttf/ttf.h>
+#include <base/prof.h>
 
 #define SET_THEME_MAX   64
 #define SET_NAME_MAX    64
 #define SET_PATH_MAX    96
 #define SET_LINE_MAX    256
+#define SET_QUERY_MAX   40
+#define SET_SEARCH_H    32
+#define SET_SEARCH_GAP   8
 /* 命令邮箱参数区 = SKYWIN_CMD_ARG_BYTES(32) 字节，含 NUL → 路径最长 31 字节 */
 #define SET_CMD_PATH_MAX (SKYWIN_CMD_ARG_BYTES - 1u)
 
@@ -45,6 +50,10 @@ static char g_paths[SET_THEME_MAX][SET_PATH_MAX];
 static int  g_theme_count = 0;
 static int  g_sel = 0;
 static int  g_scroll = 0;
+static char g_query[SET_QUERY_MAX];
+static int  g_filt[SET_THEME_MAX];   /* 搜索过滤后第 i 行 -> 原始主题下标 */
+static int  g_filt_count = 0;
+static bool g_searchTyping = false;
 static char g_current[SET_NAME_MAX];   /* 当前已应用主题显示名；空 = 默认 */
 static char g_status[192];
 static int  g_status_kind = 0;         /* 0=info 1=ok 2=warn */
@@ -134,6 +143,58 @@ static void draw_text_fit(FrameBuffer *cb, TTF_Font *font, int32_t x, int32_t y,
         TTF_DrawText(cb, font, x, y, buf, color);
 }
 
+static char set_ascii_lower(char c)
+{
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c;
+}
+
+static bool set_match_ci(const char *text, const char *query)
+{
+    if (!query || !query[0]) return true;
+    if (!text) return false;
+    for (const char *p = text; *p; p++) {
+        const char *a = p;
+        const char *b = query;
+        while (*a && *b && set_ascii_lower(*a) == set_ascii_lower(*b)) {
+            a++;
+            b++;
+        }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+/* 用搜索词重建主题视图；不改变 g_names/g_paths 的原始顺序。 */
+static void set_filter_rebuild(bool log)
+{
+    g_filt_count = 0;
+    for (int i = 0; i < g_theme_count; i++) {
+        if (set_match_ci(g_names[i], g_query) ||
+            set_match_ci(g_paths[i], g_query))
+            g_filt[g_filt_count++] = i;
+    }
+    if (g_filt_count <= 0) {
+        g_sel = 0;
+        g_scroll = 0;
+    } else {
+        if (g_sel >= g_filt_count) g_sel = g_filt_count - 1;
+        if (g_sel < 0) g_sel = 0;
+        if (g_scroll > g_filt_count - 1) g_scroll = g_filt_count - 1;
+        if (g_scroll < 0) g_scroll = 0;
+    }
+    if (log)
+        settings_log("[settings] search query=%s matches=%d/%d\n",
+                     g_query[0] ? g_query : "(empty)",
+                     g_filt_count, g_theme_count);
+}
+
+static int set_selected_orig(void)
+{
+    if (g_sel < 0 || g_sel >= g_filt_count) return -1;
+    return g_filt[g_sel];
+}
+
 /* ---- /mp/themes.index --------------------------------------------------- */
 /* 行格式: "显示名|/mp/xxx.lua"；空行/以 # 开头的行忽略，坏行跳过。 */
 static void load_theme_list(void)
@@ -144,6 +205,7 @@ static void load_theme_list(void)
 
     FILE *f = fopen(SET_INDEX_FILE, "r");
     if (!f) {
+        set_filter_rebuild(false);
         set_status(2, "(no themes installed - press I to run Installer)");
         return;
     }
@@ -167,19 +229,31 @@ static void load_theme_list(void)
     fclose(f);
 
     if (g_theme_count == 0) {
+        set_filter_rebuild(false);
         set_status(2, "(no themes installed - press I to run Installer)");
         return;
     }
     /* 若当前主题在列表里，默认选中它，Enter 前就能看到"当前项"。 */
+    int want_orig = -1;
     for (int i = 0; i < g_theme_count; i++) {
         if (g_current[0] && strcmp(g_names[i], g_current) == 0) {
-            g_sel = i;
+            want_orig = i;
             break;
         }
     }
+    set_filter_rebuild(false);
+    if (want_orig >= 0) {
+        for (int i = 0; i < g_filt_count; i++) {
+            if (g_filt[i] == want_orig) {
+                g_sel = i;
+                break;
+            }
+        }
+    }
     set_status(1, "Loaded %d theme(s) from %s", g_theme_count, SET_INDEX_FILE);
-    settings_log("[settings] list count=%d current=%s sel=%d\n",
-                 g_theme_count, g_current[0] ? g_current : "(none)", g_sel);
+    settings_log("[settings] list count=%d matches=%d current=%s sel=%d\n",
+                 g_theme_count, g_filt_count,
+                 g_current[0] ? g_current : "(none)", g_sel);
 }
 
 /* ---- /mp/selected_theme.txt（本程序写入 "显示名|路径"，读取兼容旧两行） -- */
@@ -226,15 +300,20 @@ static void send_cmd(uint64_t cmd, const char *arg)
 
 static void apply_selected_theme(void)
 {
-    if (g_theme_count <= 0) {
-        set_status(2, "(no themes installed - press I to run Installer)");
+    if (g_theme_count <= 0 || g_filt_count <= 0) {
+        set_status(2, "(no matching theme selected)");
         return;
     }
-    const char *name = g_names[g_sel];
-    const char *path = g_paths[g_sel];
+    const int orig = set_selected_orig();
+    if (orig < 0) {
+        set_status(2, "(no matching theme selected)");
+        return;
+    }
+    const char *name = g_names[orig];
+    const char *path = g_paths[orig];
     const bool saved = write_selected_theme(name, path);
     settings_log("[settings] apply name=%s path=%s saved=%d sel=%d/%d\n",
-                 name, path, saved ? 1 : 0, g_sel, g_theme_count);
+                 name, path, saved ? 1 : 0, orig, g_theme_count);
     str_copy_bounded(g_current, sizeof(g_current), name);
 
     if (strlen(path) > (size_t)SET_CMD_PATH_MAX) {
@@ -249,11 +328,114 @@ static void apply_selected_theme(void)
         set_status(2, "Sent LOAD_LUA, but failed to write %s", SET_SELECTED_FILE);
 }
 
+/* ---- 布局 + 滚动条几何 -------------------------------------------------- */
+struct SetLayout {
+    int32_t pad;
+    int32_t textMaxW;
+    int32_t titleY;
+    int32_t sepY;
+    int32_t currentY;
+    int32_t searchY;
+    int32_t listTitleY;
+    int32_t listTop;
+    int32_t listBottom;
+    int32_t footerY;
+    int     rows;
+    bool    compact;
+};
+
+static SetLayout set_layout(int32_t lineH, uint32_t contentW, uint32_t contentH)
+{
+    SetLayout L;
+    L.pad = 16;
+    L.textMaxW = (int32_t)contentW - 2 * L.pad;
+    L.titleY = L.pad;
+    L.sepY = L.titleY + lineH + 4;
+    L.currentY = L.sepY + 10;
+    L.searchY = L.currentY + lineH + 6;
+    L.listTitleY = L.searchY + SET_SEARCH_H + SET_SEARCH_GAP;
+    L.listTop = L.listTitleY + lineH + 4;
+    L.compact = (int)contentH < 240;
+    if (L.compact) {
+        L.listBottom = L.listTop;
+        L.footerY = L.listTop;
+        L.rows = 0;
+        return L;
+    }
+    const int footerH = lineH * 3 + 14;
+    L.listBottom = (int)contentH - L.pad - footerH;
+    if (L.listBottom < L.listTop) L.listBottom = L.listTop;
+    L.rows = (L.listBottom - L.listTop) / (lineH > 0 ? lineH : 1);
+    if (L.rows < 1) L.rows = 1;
+    L.footerY = L.listBottom + 4;
+    return L;
+}
+
+static bool set_scrollbar_geom(const SetLayout& L, int32_t lineH,
+                               uint32_t contentW, int32_t* sx, int32_t* sy,
+                               int32_t* sw, int32_t* sh, int32_t* ty,
+                               int32_t* th)
+{
+    if (L.compact || g_filt_count <= L.rows) return false;
+    const int32_t x = (int32_t)contentW - L.pad - 3;
+    const int32_t y = L.listTop + 2;
+    const int32_t h = L.rows * lineH - 4;
+    const int32_t maxScroll = g_filt_count - L.rows;
+    int32_t thumbH = (h * L.rows) / g_filt_count;
+    if (thumbH < 24) thumbH = 24;
+    if (thumbH > h) thumbH = h;
+    int32_t thumbY = y;
+    if (maxScroll > 0) {
+        int32_t off = g_scroll;
+        if (off < 0) off = 0;
+        if (off > maxScroll) off = maxScroll;
+        thumbY = y + (h - thumbH) * off / maxScroll;
+    }
+    if (sx) *sx = x;
+    if (sy) *sy = y;
+    if (sw) *sw = 5;
+    if (sh) *sh = h;
+    if (ty) *ty = thumbY;
+    if (th) *th = thumbH;
+    return true;
+}
+
+static bool set_scrollbar_hit(const SetLayout& L, int32_t lineH,
+                              uint32_t contentW, int32_t mx, int32_t my,
+                              bool* onThumb)
+{
+    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+    if (!set_scrollbar_geom(L, lineH, contentW, &sx, &sy, &sw, &sh, &ty, &th))
+        return false;
+    if (mx < sx - 6 || mx >= sx + sw + 6) return false;
+    if (my < sy || my >= sy + sh) return false;
+    if (onThumb) *onThumb = (my >= ty && my < ty + th);
+    return true;
+}
+
+static void set_clamp_scroll(const SetLayout& L)
+{
+    if (g_filt_count <= 0) {
+        g_sel = 0;
+        g_scroll = 0;
+        return;
+    }
+    if (g_sel < 0) g_sel = 0;
+    if (g_sel >= g_filt_count) g_sel = g_filt_count - 1;
+    if (g_sel < g_scroll) g_scroll = g_sel;
+    if (g_sel >= g_scroll + L.rows) g_scroll = g_sel - L.rows + 1;
+    const int32_t maxScroll = g_filt_count - L.rows;
+    if (maxScroll <= 0) g_scroll = 0;
+    else {
+        if (g_scroll > maxScroll) g_scroll = maxScroll;
+        if (g_scroll < 0) g_scroll = 0;
+    }
+}
+
 /* ---- 渲染 --------------------------------------------------------------- */
 static void render(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
                    uint32_t contentW, uint32_t contentH)
 {
-    const uint32_t PAD      = 16u;
     const uint32_t PAPER    = 0xFF0F0F12u;
     const uint32_t INK      = 0xFFE9E9EFu;
     const uint32_t DIM      = 0xFF9AA0A8u;
@@ -263,165 +445,289 @@ static void render(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
     const uint32_t SEP      = 0xFF2E2E33u;
     const uint32_t OK_C     = 0xFF8FE388u;
     const uint32_t WARN_C   = 0xFFF0C674u;
+    const SetLayout L = set_layout(lineH, contentW, contentH);
+    const uint32_t PAD = (uint32_t)L.pad;
 
     DrawFillRect(cb, 0, 0, contentW, contentH, PAPER);
 
-    int y = (int)PAD;
     /* 标题 */
-    TTF_DrawText(cb, font, (int32_t)PAD, y, "Settings", ACCENT);
-    y += lineH + 4;
-    DrawFillRect(cb, PAD, (uint64_t)y, contentW - 2u * PAD, 1u, SEP);
-    y += 10;
+    TTF_DrawText(cb, font, (int32_t)PAD, L.titleY, "Settings", ACCENT);
+    DrawFillRect(cb, PAD, (uint64_t)L.sepY, contentW - 2u * PAD, 1u, SEP);
 
     /* 当前已应用主题 */
     char line[SET_LINE_MAX];
-    const int32_t textMaxW = (int32_t)contentW - 2 * (int32_t)PAD;
     if (g_current[0])
         snprintf(line, sizeof(line), "Current theme: %s", g_current);
     else
         snprintf(line, sizeof(line), "Current theme: (default desktop.lua)");
-    draw_text_fit(cb, font, (int32_t)PAD, y, line, g_current[0] ? INK : DIM,
-                  textMaxW);
-    y += lineH + 6;
+    draw_text_fit(cb, font, (int32_t)PAD, L.currentY, line,
+                  g_current[0] ? INK : DIM, L.textMaxW);
+
+    /* Win11 风格圆角搜索框：放大镜 + 占位符 + 清空按钮。 */
+    {
+        const int32_t sx = (int32_t)PAD;
+        const int32_t sy = L.searchY;
+        const int32_t sw = (int32_t)contentW - 2 * (int32_t)PAD;
+        const int32_t sh = SET_SEARCH_H;
+        BasicDraw sd(cb);
+        const uint32_t fill = 0xFF1F1F23u;
+        const uint32_t border = (g_searchTyping || g_query[0])
+                                    ? ACCENT : 0xFF3A3A42u;
+        sd.DrawRoundedRect((uint64_t)sx, (uint64_t)sy, (uint64_t)sw,
+                           (uint64_t)sh, 6, fill, true);
+        sd.DrawRoundedRect((uint64_t)sx, (uint64_t)sy, (uint64_t)sw,
+                           (uint64_t)sh, 6, border, false);
+        sd.DrawRoundedRect((uint64_t)(sx + 12), (uint64_t)(sy + 9),
+                           10u, 10u, 5u, DIM, false);
+        sd.DrawRoundedRect((uint64_t)(sx + 20), (uint64_t)(sy + 18),
+                           6u, 2u, 1u, DIM, true);
+        sd.DrawRoundedRect((uint64_t)(sx + 24), (uint64_t)(sy + 19),
+                           2u, 5u, 1u, DIM, true);
+        const int32_t tx = sx + 32;
+        const int32_t ty = sy + (sh - 22) / 2;
+        if (g_query[0]) {
+            char qbuf[SET_QUERY_MAX + 2];
+            snprintf(qbuf, sizeof(qbuf), "%s|", g_query);
+            draw_text_fit(cb, font, tx, ty, qbuf, INK, sw - 32 - 34);
+            if (font) TTF_DrawText(cb, font, sx + sw - 25, ty, "x", MUTED);
+        } else {
+            draw_text_fit(cb, font, tx, ty, "Search themes", MUTED,
+                          sw - 32 - 12);
+        }
+    }
 
     /* 列表标题 + 计数 */
-    snprintf(line, sizeof(line), "Themes (%d)", g_theme_count);
-    draw_text_fit(cb, font, (int32_t)PAD, y, line, INK, textMaxW);
-    y += lineH + 4;
+    if (g_query[0])
+        snprintf(line, sizeof(line), "Themes (%d / %d)", g_filt_count,
+                 g_theme_count);
+    else
+        snprintf(line, sizeof(line), "Themes (%d)", g_theme_count);
+    draw_text_fit(cb, font, (int32_t)PAD, L.listTitleY, line, INK, L.textMaxW);
 
     /* 极窄窗口兜底：放不下 列表 + 两行快捷键 + 状态时，只画一行操作提示，
        避免列表行与底部固定区互相覆盖（正常 620x360 内容区不会走到这里）。 */
-    if ((int)contentH < 240) {
-        draw_text_fit(cb, font, (int32_t)PAD, y,
-                      "Up/Down Enter: apply   R: reload   I: installer   Esc: quit",
-                      DIM, textMaxW);
+    if (L.compact) {
+        draw_text_fit(cb, font, (int32_t)PAD, L.listTop,
+                      "Type: search   Up/Down Enter: apply   R/I/L   Esc: quit",
+                      DIM, L.textMaxW);
         return;
     }
 
-    /* 底部固定区: 2 行快捷键 + 1 行状态 */
-    const int footerH = lineH * 3 + 14;
-    int listTop = y;
-    int listBottom = (int)contentH - (int)PAD - footerH;
-    if (listBottom < listTop)
-        listBottom = listTop;
-    int rows = (listBottom - listTop) / (lineH > 0 ? lineH : 1);
-    if (rows < 1)
-        rows = 1;
-
     if (g_theme_count == 0) {
-        draw_text_fit(cb, font, (int32_t)PAD, listTop,
+        draw_text_fit(cb, font, (int32_t)PAD, L.listTop,
                       "(no themes installed - press I to run Installer)",
-                      WARN_C, textMaxW);
+                      WARN_C, L.textMaxW);
+    } else if (g_filt_count == 0) {
+        draw_text_fit(cb, font, (int32_t)PAD, L.listTop,
+                      "(no matching themes)", WARN_C, L.textMaxW);
     } else {
-        /* 滚动窗口跟随当前选择 */
-        if (g_sel < g_scroll)
-            g_scroll = g_sel;
-        if (g_sel >= g_scroll + rows)
-            g_scroll = g_sel - rows + 1;
-        if (g_scroll > g_theme_count - rows)
-            g_scroll = g_theme_count - rows;
-        if (g_scroll < 0)
-            g_scroll = 0;
+        set_clamp_scroll(L);
+        int32_t sbx = 0, sby = 0, sbw = 0, sbh = 0, ty2 = 0, th2 = 0;
+        const bool hasBar = set_scrollbar_geom(L, lineH, contentW,
+                                               &sbx, &sby, &sbw, &sbh,
+                                               &ty2, &th2);
+        const int32_t rowMaxW = L.textMaxW - (hasBar ? 14 : 0);
 
-        for (int r = 0; r < rows; r++) {
-            int i = g_scroll + r;
-            if (i >= g_theme_count)
-                break;
-            int ry = listTop + r * lineH;
-            bool sel = (i == g_sel);
+        for (int r = 0; r < L.rows; r++) {
+            const int vi = g_scroll + r;
+            if (vi >= g_filt_count) break;
+            const int oi = g_filt[vi];
+            if (oi < 0 || oi >= g_theme_count) continue;
+            const int ry = L.listTop + r * lineH;
+            const bool sel = (vi == g_sel);
             if (sel)
                 DrawFillRect(cb, PAD - 6u, (uint64_t)(ry - 3),
-                             contentW - 2u * (PAD - 6u), (uint64_t)lineH, HILITE);
-            snprintf(line, sizeof(line), "%c %s", sel ? '>' : ' ', g_names[i]);
+                             contentW - 2u * (PAD - 6u), (uint64_t)lineH,
+                             HILITE);
+            snprintf(line, sizeof(line), "%c %s", sel ? '>' : ' ',
+                     g_names[oi]);
             draw_text_fit(cb, font, (int32_t)PAD, ry, line, sel ? INK : DIM,
-                          textMaxW);
+                          rowMaxW);
             /* 选中行右侧跟一段暗色路径（放得下才画，避免越界/压字） */
             if (sel) {
                 int32_t tw = 0, th = 0;
                 TTF_GetTextSize(font, line, &tw, &th);
                 int32_t pw = 0, ph = 0;
-                TTF_GetTextSize(font, g_paths[i], &pw, &ph);
+                TTF_GetTextSize(font, g_paths[oi], &pw, &ph);
                 int32_t px = (int32_t)PAD + tw + 18;
-                if (px + pw < (int32_t)contentW - (int32_t)PAD)
-                    TTF_DrawText(cb, font, px, ry, g_paths[i], MUTED);
+                if (px + pw < (int32_t)contentW - (int32_t)PAD -
+                                  (hasBar ? 14 : 0))
+                    TTF_DrawText(cb, font, px, ry, g_paths[oi], MUTED);
             }
+        }
+        if (hasBar) {
+            BasicDraw sd(cb);
+            sd.DrawRoundedRect((uint64_t)sbx, (uint64_t)sby, (uint64_t)sbw,
+                               (uint64_t)sbh, 2, 0xFF252A33u, true);
+            sd.DrawRoundedRect((uint64_t)sbx, (uint64_t)ty2, (uint64_t)sbw,
+                               (uint64_t)th2, 2, 0xFF8FA4C0u, true);
         }
     }
 
     /* 底部: 分隔线 + 两行快捷键 + 状态行 */
-    int fy = listBottom + 4;
+    int fy = L.footerY;
     DrawFillRect(cb, PAD, (uint64_t)fy, contentW - 2u * PAD, 1u, SEP);
     fy += 8;
     draw_text_fit(cb, font, (int32_t)PAD, fy,
-                  "Up/Down: Select    Enter: Apply", DIM, textMaxW);
+                  "Type: Search   Up/Down: Select   Enter: Apply",
+                  DIM, L.textMaxW);
     fy += lineH;
     draw_text_fit(cb, font, (int32_t)PAD, fy,
-                  "R: Reload desktop  I: Installer  Esc: Quit", DIM, textMaxW);
+                  "R: Reload desktop  I: Installer  Esc: Clear / Quit",
+                  DIM, L.textMaxW);
     fy += lineH;
     if (g_status[0])
         draw_text_fit(cb, font, (int32_t)PAD, fy, g_status,
                       g_status_kind == 2 ? WARN_C
                                          : (g_status_kind == 1 ? OK_C : DIM),
-                      textMaxW);
+                      L.textMaxW);
 
     /* 帧提交: 同 Notepad/Explorer, 让 WM 立刻重合成而不是等 2Hz 兜底。 */
     if (g_q)
         __atomic_add_fetch(&g_q[SKYWIN_PROTO_OUT_SEQ], 1u, __ATOMIC_RELEASE);
 }
 
+static void settings_log_scroll(const SetLayout& L)
+{
+    int maxScroll = g_filt_count - L.rows;
+    if (maxScroll < 0) maxScroll = 0;
+    settings_log("[settings] scroll row=%d max=%d count=%d rows=%d\n",
+                 g_scroll, maxScroll, g_filt_count, L.rows);
+}
+
+static bool set_query_push(char c)
+{
+    size_t n = strlen(g_query);
+    if (n + 1 >= sizeof(g_query)) return false;
+    g_query[n] = c;
+    g_query[n + 1] = '\0';
+    g_searchTyping = true;
+    g_sel = 0;
+    g_scroll = 0;
+    set_filter_rebuild(true);
+    return true;
+}
+
+static bool set_query_backspace(void)
+{
+    size_t n = strlen(g_query);
+    if (n == 0) return false;
+    n--;
+    while (n > 0 && ((unsigned char)g_query[n] & 0xC0u) == 0x80u) n--;
+    g_query[n] = '\0';
+    g_sel = 0;
+    g_scroll = 0;
+    set_filter_rebuild(true);
+    return true;
+}
+
+static void set_query_clear(void)
+{
+    if (!g_query[0]) {
+        g_searchTyping = false;
+        return;
+    }
+    g_query[0] = '\0';
+    g_searchTyping = false;
+    g_sel = 0;
+    g_scroll = 0;
+    set_filter_rebuild(true);
+}
+
+static void set_drag_scroll(const SetLayout& L, int32_t lineH,
+                            uint32_t contentW, int32_t my, int32_t grab)
+{
+    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+    if (!set_scrollbar_geom(L, lineH, contentW, &sx, &sy, &sw, &sh, &ty, &th))
+        return;
+    const int maxScroll = g_filt_count - L.rows;
+    if (maxScroll <= 0) return;
+    const int32_t span = sh - th;
+    int32_t top = my - grab;
+    if (top < sy) top = sy;
+    if (top > sy + span) top = sy + span;
+    int32_t off = span > 0 ? (top - sy) * maxScroll / span : 0;
+    if (off < 0) off = 0;
+    if (off > maxScroll) off = maxScroll;
+    if (off != g_scroll) {
+        g_scroll = off;
+        settings_log_scroll(L);
+    }
+}
+
 /* ---- 键盘 --------------------------------------------------------------- */
-/* 返回 true 表示需要重绘。Esc 设置 g_quit 后主循环退出。 */
+/* 返回 true 表示需要重绘。Esc 在搜索词非空时先清搜索，再按一次退出。 */
 static bool handle_key(uint16_t key)
 {
+    /* 搜索框有内容（或鼠标点进搜索框）时，字母键先当输入，不再触发快捷键。 */
+    const bool typing = g_searchTyping || g_query[0] != '\0';
+
     switch (key) {
-    case 0x1B: /* Esc（kbdshare: 可打印控制键携带 ASCII） */
+    case 0x1B: /* Esc */
+        if (g_query[0]) {
+            set_query_clear();
+            return true;
+        }
         g_quit = true;
         return false;
     case KBD_KEY_UP:
-        if (g_theme_count > 0)
-            g_sel = (g_sel + g_theme_count - 1) % g_theme_count;
+        if (g_filt_count > 0)
+            g_sel = (g_sel + g_filt_count - 1) % g_filt_count;
         return true;
     case KBD_KEY_DOWN:
-        if (g_theme_count > 0)
-            g_sel = (g_sel + 1) % g_theme_count;
+        if (g_filt_count > 0)
+            g_sel = (g_sel + 1) % g_filt_count;
         return true;
     case KBD_KEY_PGUP:
-        if (g_theme_count > 0) {
+        if (g_filt_count > 0) {
             g_sel -= 5;
-            if (g_sel < 0)
-                g_sel = 0;
+            if (g_sel < 0) g_sel = 0;
         }
         return true;
     case KBD_KEY_PGDN:
-        if (g_theme_count > 0) {
+        if (g_filt_count > 0) {
             g_sel += 5;
-            if (g_sel >= g_theme_count)
-                g_sel = g_theme_count - 1;
+            if (g_sel >= g_filt_count) g_sel = g_filt_count - 1;
         }
         return true;
     case KBD_KEY_HOME:
         g_sel = 0;
         return true;
     case KBD_KEY_END:
-        if (g_theme_count > 0)
-            g_sel = g_theme_count - 1;
+        if (g_filt_count > 0) g_sel = g_filt_count - 1;
         return true;
     case '\n':
     case '\r':
         apply_selected_theme();
         return true;
+    case 0x08:
+    case 0x7F:
+        return set_query_backspace();
+    case KBD_KEY_DEL:
+        if (g_query[0]) {
+            g_query[0] = '\0';
+            g_searchTyping = false;
+            g_sel = 0;
+            g_scroll = 0;
+            set_filter_rebuild(true);
+            return true;
+        }
+        return false;
     case 'r':
     case 'R':
+        if (typing) return set_query_push((char)key);
         send_cmd(SKYWIN_CMD_RELOAD_DESKTOP, nullptr);
         set_status(1, "Requested: reload /mp/desktop.lua");
         return true;
     case 'i':
     case 'I':
+        if (typing) return set_query_push((char)key);
         send_cmd(SKYWIN_CMD_SPAWN_INSTALLER, nullptr);
         set_status(1, "Requested: open Installer");
         return true;
     case 'l':
     case 'L':
+        if (typing) return set_query_push((char)key);
         /* 重新读取 themes.index / selected_theme.txt（Installer 安装完成后，
          * 或外部修改 index 后无需重启 Settings）。 */
         load_current_theme();
@@ -430,6 +736,8 @@ static bool handle_key(uint16_t key)
                    SET_INDEX_FILE);
         return true;
     default:
+        if (key >= 0x20u && key < 0x7Fu)
+            return set_query_push((char)key);
         return false;
     }
 }
@@ -479,6 +787,12 @@ int main()
     g_q[SKYWIN_PROTO_CLIENT_READY] = SKYWIN_READY_MAGIC;
 
     uint64_t last_empty_refresh = (uint64_t)syscall(SYSCALL_MONOTONIC_MS, 0, 0, 0, 0, 0, 0);
+    uint64_t mouseSeq = g_q[SKYWIN_PROTO_MOUSE_SEQ];
+    uint32_t mouseBtn = 0;
+    bool scrollDrag = false;
+    int32_t scrollGrab = 0;
+    uint64_t lastClickTsc = 0;
+    int lastClickIdx = -1;
 
     for (;;) {
         uint64_t h = __atomic_load_n(&kbd->head, __ATOMIC_ACQUIRE);
@@ -488,6 +802,13 @@ int main()
         while (cursor < h) {
             KbdEvent e = kbd->ring[cursor & (KBD_RING_CAP - 1u)];
             if (allowed && e.action == KBD_ACTION_DOWN) {
+                /* Ctrl/Alt 组合键是桌面热键（如 Ctrl+Alt+S），不能漏成搜索字符。 */
+                const uint8_t mods = e.mods & (KBD_MOD_LCTRL | KBD_MOD_RCTRL |
+                                               KBD_MOD_LALT | KBD_MOD_RALT);
+                if (mods) {
+                    cursor++;
+                    continue;
+                }
                 if (handle_key(e.key))
                     changed = true;
             }
@@ -497,6 +818,104 @@ int main()
             kbd_reader_setpos(kbd, kbdSlot, cursor);
         if (g_quit)
             break;
+
+        /* ---- 鼠标：搜索框、列表单击/双击、滚动条拖动、滚轮 ---------------- */
+        {
+            const uint64_t mseq = __atomic_load_n(
+                &g_q[SKYWIN_PROTO_MOUSE_SEQ], __ATOMIC_ACQUIRE);
+            if (mseq != mouseSeq) {
+                mouseSeq = mseq;
+                const int32_t mmx = (int32_t)__atomic_load_n(
+                    &g_q[SKYWIN_PROTO_MOUSE_X], __ATOMIC_ACQUIRE);
+                const int32_t mmy = (int32_t)__atomic_load_n(
+                    &g_q[SKYWIN_PROTO_MOUSE_Y], __ATOMIC_ACQUIRE);
+                const uint32_t mbtn = (uint32_t)__atomic_load_n(
+                    &g_q[SKYWIN_PROTO_MOUSE_BTN], __ATOMIC_ACQUIRE);
+                const int64_t mwheel = (int64_t)__atomic_load_n(
+                    &g_q[SKYWIN_PROTO_MOUSE_WHEEL], __ATOMIC_ACQUIRE);
+                const bool left = (mbtn & 1u) != 0;
+                const bool press = left && (mouseBtn & 1u) == 0;
+                const SetLayout L = set_layout(lineH, contentW, contentH);
+
+                if (mwheel != 0 && !L.compact && g_filt_count > L.rows) {
+                    int maxScroll = g_filt_count - L.rows;
+                    int next = g_scroll + (mwheel > 0 ? 3 : -3);
+                    if (next < 0) next = 0;
+                    if (next > maxScroll) next = maxScroll;
+                    if (next != g_scroll) {
+                        g_scroll = next;
+                        settings_log_scroll(L);
+                        changed = true;
+                    }
+                }
+
+                if (press) {
+                    const int32_t sx = L.pad;
+                    const int32_t sy = L.searchY;
+                    const int32_t sw = (int32_t)contentW - 2 * L.pad;
+                    if (g_query[0] && mmx >= sx + sw - 32 &&
+                        mmx < sx + sw - 4 && mmy >= sy &&
+                        mmy < sy + SET_SEARCH_H) {
+                        set_query_clear();
+                        changed = true;
+                    } else {
+                        bool onThumb = false;
+                        int32_t sbx = 0, sby = 0, sbw = 0, sbh = 0, ty = 0, th = 0;
+                        if (set_scrollbar_hit(L, lineH, contentW, mmx, mmy,
+                                              &onThumb) &&
+                            set_scrollbar_geom(L, lineH, contentW, &sbx, &sby,
+                                               &sbw, &sbh, &ty, &th)) {
+                            scrollDrag = true;
+                            scrollGrab = onThumb ? (mmy - ty) : (th / 2);
+                            set_drag_scroll(L, lineH, contentW, mmy, scrollGrab);
+                            changed = true;
+                        } else if (mmx >= sx && mmx < sx + sw &&
+                                   mmy >= sy && mmy < sy + SET_SEARCH_H) {
+                            g_searchTyping = true;
+                            changed = true;
+                        } else if (!L.compact && g_filt_count > 0 &&
+                                   mmy >= L.listTop && mmy < L.listBottom) {
+                            const int r = (mmy - L.listTop) /
+                                          (lineH > 0 ? lineH : 1);
+                            const int vi = g_scroll + r;
+                            if (r >= 0 && r < L.rows && vi >= 0 &&
+                                vi < g_filt_count) {
+                                const uint64_t nowTsc = sky_rdtsc();
+                                const uint64_t dtMs = lastClickTsc
+                                    ? (nowTsc - lastClickTsc) / sky_tsc_per_ms()
+                                    : 0u;
+                                const bool dbl = (vi == lastClickIdx) &&
+                                                 (dtMs <= 700u);
+                                lastClickTsc = nowTsc;
+                                lastClickIdx = vi;
+                                g_sel = vi;
+                                set_clamp_scroll(L);
+                                changed = true;
+                                if (dbl) {
+                                    settings_log("[settings] mouse open idx=%d name=%s dt=%llums\n",
+                                                 set_selected_orig(),
+                                                 g_names[set_selected_orig()],
+                                                 (unsigned long long)dtMs);
+                                    apply_selected_theme();
+                                    lastClickIdx = -1;
+                                } else {
+                                    settings_log("[settings] mouse click idx=%d name=%s dt=%llums\n",
+                                                 set_selected_orig(),
+                                                 g_names[set_selected_orig()],
+                                                 (unsigned long long)dtMs);
+                                }
+                            }
+                        }
+                    }
+                } else if (left && scrollDrag) {
+                    set_drag_scroll(L, lineH, contentW, mmy, scrollGrab);
+                    changed = true;
+                } else if (!left && (mouseBtn & 1u)) {
+                    scrollDrag = false;
+                }
+                mouseBtn = mbtn;
+            }
+        }
 
         /* 首启时 Settings 先于 Installer 打开：若列表为空，每秒重读一次
          * themes.index，安装完成后自动显示主题（无需重启 Settings）。 */

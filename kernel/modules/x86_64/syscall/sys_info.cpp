@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* sys_info.cpp —— sys_sysinfo (slot 16) 实现，迁入 kernel.syscall.info.ko。
  * 信息页本体仍由 Tier0 sysinfo.cpp 持有（init/idle_refresh 被内核调用），
  * 本 .ko 只通过 sysinfo_kernel_* 访问器共享页指针/页数/就绪状态。 */

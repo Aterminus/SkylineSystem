@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /*
  * SkyFAT 内核侧公开接口：挂载/卸载、识别，以及供 fs_fatfs.cpp 使用的文件操作表。
  */

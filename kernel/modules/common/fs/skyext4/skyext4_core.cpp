@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /*
  * 原创 ext4 文件系统核心实现（SkyExt4）。
  * 不包含任何第三方文件系统代码：超级块、组描述符、位图、inode 表、

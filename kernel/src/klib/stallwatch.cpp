@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* stallwatch.cpp — 停滞看门狗实现 (见 include/klib/stallwatch.h) */
 #include <klib/stallwatch.h>
 #include <klib/kio.h>

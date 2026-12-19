@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* lapic_tier0.cpp —— LAPIC 调度/IPI 入口的 Tier0 跳板。 */
 #include <arch/x86_64/lapic/lapic.h>
 

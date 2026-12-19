@@ -32,6 +32,7 @@
 #include <syscall.h>
 #include <base/arch/x86_64/syscalln.h>
 #include <graphic/fb.h>
+#include <graphic/basicdraw.hpp>
 #include <graphic/winstyle.h>
 #include <graphic/kbdshare.h>
 #include <base/font/ttf/ttf.h>
@@ -41,6 +42,9 @@
 #define EXP_NAME_MAX      96
 #define EXP_PATH_MAX     256
 #define EXP_LINE_MAX     256
+#define EXP_QUERY_MAX     40
+#define EXP_SEARCH_H      32
+#define EXP_SEARCH_GAP     8
 #define EXP_BUF_SIZE   16384
 #define EXP_FONT_PATH   "/mp/SourceHanSerifTC_Medium.ttf"
 #define EXP_ROOT        "/mp"
@@ -63,6 +67,10 @@ static ExpEntry  g_entries[EXP_MAX_ENTRIES];
 static int       g_count       = 0;
 static int       g_sel         = 0;
 static int       g_scroll      = 0;
+static char      g_query[EXP_QUERY_MAX];
+static int       g_view[EXP_MAX_ENTRIES];
+static int       g_viewCount   = 0;
+static bool      g_searchTyping = false;
 static char      g_cwd[EXP_PATH_MAX] = EXP_ROOT;
 static char      g_status[192];
 static int       g_status_kind = 0;   /* 0=info 1=ok 2=warn */
@@ -113,6 +121,55 @@ static void set_status(int kind, const char *fmt, ...)
     vsnprintf(g_status, sizeof(g_status), fmt, ap);
     va_end(ap);
     g_status_kind = kind;
+}
+
+static char exp_ascii_lower(char c)
+{
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c;
+}
+
+static bool exp_match_ci(const char *text, const char *query)
+{
+    if (!query || !query[0]) return true;
+    if (!text) return false;
+    for (const char *p = text; *p; p++) {
+        const char *a = p;
+        const char *b = query;
+        while (*a && *b && exp_ascii_lower(*a) == exp_ascii_lower(*b)) {
+            a++;
+            b++;
+        }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+/* 重建搜索视图（视图下标 -> g_entries 原始下标）。 */
+static void exp_rebuild_view(bool log)
+{
+    g_viewCount = 0;
+    for (int i = 0; i < g_count; i++) {
+        if (exp_match_ci(g_entries[i].name, g_query))
+            g_view[g_viewCount++] = i;
+    }
+    if (g_viewCount <= 0) {
+        g_sel = 0;
+        g_scroll = 0;
+    } else {
+        if (g_sel >= g_viewCount) g_sel = g_viewCount - 1;
+        if (g_sel < 0) g_sel = 0;
+    }
+    if (log)
+        explorer_log("[explorer] search query=%s matches=%d/%d cwd=%s\n",
+                     g_query[0] ? g_query : "(empty)",
+                     g_viewCount, g_count, g_cwd);
+}
+
+static int exp_view_orig(int vi)
+{
+    if (vi < 0 || vi >= g_viewCount) return -1;
+    return g_view[vi];
 }
 
 static char *str_trim(char *s)
@@ -268,6 +325,9 @@ static void load_dir(const char *path)
     str_copy_bounded(g_cwd, sizeof(g_cwd), path);
     g_sel = 0;
     g_scroll = 0;
+    g_query[0] = '\0';
+    g_searchTyping = false;
+    g_viewCount = 0;
     g_preview = false;
     g_count = 0;
     g_dmgFull = true;          /* 目录内容整个换了: 必须整页重绘 */
@@ -311,16 +371,18 @@ static void load_dir(const char *path)
     }
     /* 状态栏用**含 ".." 的最终条目数**，与标题栏 "N items" 保持一致
        （".." 是插入项，放在枚举之后才算得进去）。 */
+    exp_rebuild_view(true);
     if (strcmp(g_source, "syscall") == 0)
         set_status(1, "%d item(s) - %s", g_count, g_cwd);
     explorer_log("[explorer] readdir path=%s rc=%lld entries=%d source=%s\n",
                  g_cwd, (long long)rc, g_count, g_source);
 }
 
-static void enter_entry(int idx)
+static void enter_entry(int vi)
 {
-    if (idx < 0 || idx >= g_count) return;
-    const ExpEntry *e = &g_entries[idx];
+    const int orig = exp_view_orig(vi);
+    if (orig < 0) return;
+    const ExpEntry *e = &g_entries[orig];
     g_dmgFull = true;          /* 进目录 / 预览都换掉整块内容 */
 
     if (strcmp(e->name, "..") == 0) {
@@ -427,6 +489,7 @@ struct ExpLayout {
     int32_t titleY;
     int32_t sepY;
     int32_t pathY;        /* 仅 contentH >= 200 时有效 */
+    int32_t searchY;      /* 搜索框顶部；仅 contentH >= 200 且非 compact */
     int32_t hintY;        /* compact 模式的提示行 */
     int32_t listTop;
     int32_t listBottom;
@@ -449,6 +512,7 @@ static ExpLayout exp_layout(int32_t lineH, uint32_t contentW, uint32_t contentH)
     L.titleY    = L.pad;
     L.sepY      = L.titleY + lineH + 4;
     L.pathY     = L.sepY + 8;
+    L.searchY   = L.pathY;
     L.hintY     = L.pathY;
     L.listTop   = L.pathY;
     L.listBottom = L.pathY;
@@ -456,7 +520,11 @@ static ExpLayout exp_layout(int32_t lineH, uint32_t contentW, uint32_t contentH)
     L.rows      = 0;
 
     int y = L.sepY + 8;
-    if ((int)contentH >= 200) y += lineH + 12;      /* 路径栏 */
+    if ((int)contentH >= 200) {
+        y += lineH + 12;                        /* 路径栏 */
+        L.searchY = y;
+        y += EXP_SEARCH_H + EXP_SEARCH_GAP;     /* Win11 搜索框 */
+    }
     L.listTop = y;
     L.hintY   = y;
     if ((int)contentH < 240) {
@@ -473,13 +541,85 @@ static ExpLayout exp_layout(int32_t lineH, uint32_t contentW, uint32_t contentH)
     L.footerY = L.listBottom + 4 + 8;
 
     /* 选中的行必须落在可见窗口内 (与原实现一致) */
-    if (!g_preview && g_count > 0) {
-        if (g_sel < g_scroll) g_scroll = g_sel;
-        if (g_sel >= g_scroll + L.rows) g_scroll = g_sel - L.rows + 1;
-        if (g_scroll > g_count - L.rows) g_scroll = g_count - L.rows;
-        if (g_scroll < 0) g_scroll = 0;
+    if (!g_preview) {
+        if (g_viewCount <= 0) {
+            g_sel = 0;
+            g_scroll = 0;
+        } else {
+            if (g_sel < 0) g_sel = 0;
+            if (g_sel >= g_viewCount) g_sel = g_viewCount - 1;
+            if (g_sel < g_scroll) g_scroll = g_sel;
+            if (g_sel >= g_scroll + L.rows) g_scroll = g_sel - L.rows + 1;
+            if (g_scroll > g_viewCount - L.rows)
+                g_scroll = g_viewCount - L.rows;
+            if (g_scroll < 0) g_scroll = 0;
+        }
     }
     return L;
+}
+
+static bool exp_scrollbar_geom(const ExpLayout& L, int32_t lineH,
+                               uint32_t contentW, int32_t* sx, int32_t* sy,
+                               int32_t* sw, int32_t* sh, int32_t* ty,
+                               int32_t* th)
+{
+    if (L.compact || g_preview || g_viewCount <= L.rows) return false;
+    const int32_t x = (int32_t)contentW - L.pad - 3;
+    const int32_t y = L.listTop + 2;
+    const int32_t h = L.rows * lineH - 6;
+    const int32_t maxScroll = g_viewCount - L.rows;
+    int32_t thumbH = (h * L.rows) / g_viewCount;
+    if (thumbH < 24) thumbH = 24;
+    if (thumbH > h) thumbH = h;
+    int32_t thumbY = y;
+    if (maxScroll > 0) {
+        int32_t off = g_scroll;
+        if (off < 0) off = 0;
+        if (off > maxScroll) off = maxScroll;
+        thumbY = y + (h - thumbH) * off / maxScroll;
+    }
+    if (sx) *sx = x;
+    if (sy) *sy = y;
+    if (sw) *sw = 5;
+    if (sh) *sh = h;
+    if (ty) *ty = thumbY;
+    if (th) *th = thumbH;
+    return true;
+}
+
+static bool exp_scrollbar_hit(const ExpLayout& L, int32_t lineH,
+                              uint32_t contentW, int32_t mx, int32_t my,
+                              bool* onThumb)
+{
+    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+    if (!exp_scrollbar_geom(L, lineH, contentW, &sx, &sy, &sw, &sh, &ty, &th))
+        return false;
+    if (mx < sx - 6 || mx >= sx + sw + 6) return false;
+    if (my < sy || my >= sy + sh) return false;
+    if (onThumb) *onThumb = (my >= ty && my < ty + th);
+    return true;
+}
+
+static void exp_drag_scroll(const ExpLayout& L, int32_t lineH,
+                            uint32_t contentW, int32_t my, int32_t grab)
+{
+    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+    if (!exp_scrollbar_geom(L, lineH, contentW, &sx, &sy, &sw, &sh, &ty, &th))
+        return;
+    const int maxScroll = g_viewCount - L.rows;
+    if (maxScroll <= 0) return;
+    const int32_t span = sh - th;
+    int32_t top = my - grab;
+    if (top < sy) top = sy;
+    if (top > sy + span) top = sy + span;
+    int32_t off = span > 0 ? (top - sy) * maxScroll / span : 0;
+    if (off < 0) off = 0;
+    if (off > maxScroll) off = maxScroll;
+    if (off != g_scroll) {
+        g_scroll = off;
+        explorer_log("[explorer] scroll row=%d max=%d count=%d rows=%d cwd=%s\n",
+                     g_scroll, maxScroll, g_viewCount, L.rows, g_cwd);
+    }
 }
 
 /* 只重绘 [y0,y1) 这几行像素。
@@ -517,7 +657,11 @@ static void render_band(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
     /* 标题栏（内容区内自绘，不与 WM 的窗口 chrome 冲突） */
     if (band_hit(y0, y1, L.titleY, lineH)) {
         if (font) TTF_DrawText(cb, font, (int32_t)PAD, L.titleY, "Explorer", ACCENT);
-        snprintf(line, sizeof(line), "%d items  [%s]", g_count, g_source);
+        if (g_query[0])
+            snprintf(line, sizeof(line), "%d / %d items  [%s]",
+                     g_viewCount, g_count, g_source);
+        else
+            snprintf(line, sizeof(line), "%d items  [%s]", g_count, g_source);
         if (font) {
             int32_t tw = 0, th = 0;
             TTF_GetTextSize(font, line, &tw, &th);
@@ -539,6 +683,39 @@ static void render_band(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
                       textMaxW - 20);
     }
 
+    /* Win11 风格搜索框：圆角输入框 + 放大镜 + 清空按钮。 */
+    if (!L.compact && band_hit(y0, y1, L.searchY, EXP_SEARCH_H)) {
+        const int32_t sx = (int32_t)PAD;
+        const int32_t sy = L.searchY;
+        const int32_t sw = (int32_t)contentW - 2 * (int32_t)PAD;
+        const int32_t sh = EXP_SEARCH_H;
+        BasicDraw sd(cb);
+        const uint32_t fieldFill = 0xFF1F1F23u;
+        const uint32_t fieldBorder = (g_searchTyping || g_query[0])
+                                         ? ACCENT : 0xFF3A3A42u;
+        sd.DrawRoundedRect((uint64_t)sx, (uint64_t)sy, (uint64_t)sw,
+                           (uint64_t)sh, 6, fieldFill, true);
+        sd.DrawRoundedRect((uint64_t)sx, (uint64_t)sy, (uint64_t)sw,
+                           (uint64_t)sh, 6, fieldBorder, false);
+        sd.DrawRoundedRect((uint64_t)(sx + 12), (uint64_t)(sy + 9),
+                           10u, 10u, 5u, DIM, false);
+        sd.DrawRoundedRect((uint64_t)(sx + 20), (uint64_t)(sy + 18),
+                           6u, 2u, 1u, DIM, true);
+        sd.DrawRoundedRect((uint64_t)(sx + 24), (uint64_t)(sy + 19),
+                           2u, 5u, 1u, DIM, true);
+        const int32_t tx = sx + 32;
+        const int32_t ty = sy + (sh - 22) / 2;
+        if (g_query[0]) {
+            char qbuf[EXP_QUERY_MAX + 2];
+            snprintf(qbuf, sizeof(qbuf), "%s|", g_query);
+            draw_text_fit(cb, font, tx, ty, qbuf, INK, sw - 32 - 34);
+            if (font) TTF_DrawText(cb, font, sx + sw - 25, ty, "x", MUTED);
+        } else {
+            draw_text_fit(cb, font, tx, ty, "Search current folder", MUTED,
+                          sw - 32 - 12);
+        }
+    }
+
     if (L.compact) {
         if (band_hit(y0, y1, L.hintY, lineH))
             draw_text_fit(cb, font, (int32_t)PAD, L.hintY,
@@ -547,10 +724,16 @@ static void render_band(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
         return;
     }
 
+    int32_t sbx = 0, sby = 0, sbw = 0, sbh = 0, sty = 0, sth = 0;
+    const bool hasBar = exp_scrollbar_geom(L, lineH, contentW, &sbx, &sby,
+                                           &sbw, &sbh, &sty, &sth);
+    const int32_t rowMaxW = textMaxW - (hasBar ? 14 : 0);
+
     if (g_preview) {
         if (band_hit(y0, y1, L.listTop, lineH)) {
             snprintf(line, sizeof(line), "%s", g_previewPath);
-            draw_text_fit(cb, font, (int32_t)PAD, L.listTop, line, ACCENT, textMaxW);
+            draw_text_fit(cb, font, (int32_t)PAD, L.listTop, line, ACCENT,
+                          textMaxW);
         }
         int py = L.listTop + lineH + 4;
         for (int i = 0; i < g_previewLineCount; i++) {
@@ -565,12 +748,18 @@ static void render_band(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
         if (band_hit(y0, y1, L.listTop, lineH))
             draw_text_fit(cb, font, (int32_t)PAD, L.listTop,
                           "(empty directory or readdir unavailable)", WARN_C,
-                          textMaxW);
+                          rowMaxW);
+    } else if (g_viewCount == 0) {
+        if (band_hit(y0, y1, L.listTop, lineH))
+            draw_text_fit(cb, font, (int32_t)PAD, L.listTop,
+                          "(no matching files)", WARN_C, rowMaxW);
     } else {
         for (int r = 0; r < L.rows; r++) {
-            int i = g_scroll + r;
-            if (i >= g_count) break;
-            int ry = L.listTop + r * lineH;
+            const int i = g_scroll + r;
+            if (i >= g_viewCount) break;
+            const int oi = g_view[i];
+            if (oi < 0 || oi >= g_count) continue;
+            const int ry = L.listTop + r * lineH;
             /* 高亮块的上下各多 3px (ry-3 .. ry+lineH), 按它判相交 */
             if (!band_hit(y0, y1, ry - 3, lineH + 6)) continue;
             const bool sel = (i == g_sel);
@@ -578,7 +767,7 @@ static void render_band(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
                 DrawFillRect(cb, PAD - 6u, (uint64_t)(ry - 3),
                              contentW - 2u * (PAD - 6u),
                              (uint64_t)lineH, HILITE);
-            const ExpEntry *e = &g_entries[i];
+            const ExpEntry *e = &g_entries[oi];
             if (e->kind == 'd')
                 snprintf(line, sizeof(line), "%c [DIR]  %s", sel ? '>' : ' ',
                          e->name);
@@ -587,7 +776,7 @@ static void render_band(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
                          e->name);
             draw_text_fit(cb, font, (int32_t)PAD, ry, line,
                           e->kind == 'd' ? (sel ? DIRC : DIM) : (sel ? INK : DIM),
-                          textMaxW - 110);
+                          rowMaxW - 110);
 
             /* 右列：大小（只对普通文件），留出足够余量避免压到名称 */
             if (e->kind == 'f' && font) {
@@ -595,10 +784,18 @@ static void render_band(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
                 format_size(e->size, sz, sizeof(sz));
                 int32_t sw = 0, sh = 0;
                 TTF_GetTextSize(font, sz, &sw, &sh);
-                int32_t sx = (int32_t)contentW - (int32_t)PAD - sw;
+                int32_t sx = (int32_t)contentW - (int32_t)PAD -
+                             (hasBar ? 14 : 0) - sw;
                 if (sx > (int32_t)PAD + 200)
                     TTF_DrawText(cb, font, sx, ry, sz, MUTED);
             }
+        }
+        if (hasBar && band_hit(y0, y1, L.listTop, L.listBottom - L.listTop)) {
+            BasicDraw sd(cb);
+            sd.DrawRoundedRect((uint64_t)sbx, (uint64_t)sby, (uint64_t)sbw,
+                               (uint64_t)sbh, 2, 0xFF252A33u, true);
+            sd.DrawRoundedRect((uint64_t)sbx, (uint64_t)sty, (uint64_t)sbw,
+                               (uint64_t)sth, 2, 0xFF8FA4C0u, true);
         }
     }
 
@@ -634,24 +831,74 @@ static void render(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
 /* 条目 idx 在屏幕上的行 y (不可见返回 -1)。用于算局部重绘的行带。 */
 static int32_t exp_row_y(const ExpLayout &L, int32_t lineH, int idx)
 {
-    if (idx < 0 || idx >= g_count) return -1;
+    if (idx < 0 || idx >= g_viewCount) return -1;
     const int r = idx - g_scroll;
     if (r < 0 || r >= L.rows) return -1;
     return L.listTop + r * lineH;
 }
 
-/* 内容区局部坐标 cy -> 条目下标 (点不中返回 -1)。鼠标点击/命中共用。 */
+/* 内容区局部坐标 cy -> 视图条目下标 (点不中返回 -1)。鼠标点击/命中共用。 */
 static int exp_row_at(int32_t lineH, uint32_t contentW, uint32_t contentH,
                       int32_t cy)
 {
-    if (g_preview || g_count <= 0) return -1;
+    if (g_preview || g_viewCount <= 0) return -1;
     const ExpLayout L = exp_layout(lineH, contentW, contentH);
     if (L.compact) return -1;
     if (cy < L.listTop - 3 || cy >= L.listBottom) return -1;
     const int r = (cy - L.listTop) / (lineH > 0 ? lineH : 1);
     const int idx = g_scroll + r;
-    if (r < 0 || r >= L.rows || idx < 0 || idx >= g_count) return -1;
+    if (r < 0 || r >= L.rows || idx < 0 || idx >= g_viewCount) return -1;
     return idx;
+}
+
+static bool exp_query_push(char c)
+{
+    size_t n = strlen(g_query);
+    if (n + 1 >= sizeof(g_query)) return false;
+    g_query[n] = c;
+    g_query[n + 1] = '\0';
+    g_searchTyping = true;
+    g_sel = 0;
+    g_scroll = 0;
+    exp_rebuild_view(true);
+    set_status(1, "Search: %s (%d matches)", g_query, g_viewCount);
+    g_dmgFull = true;
+    return true;
+}
+
+static bool exp_query_backspace(void)
+{
+    size_t n = strlen(g_query);
+    if (n == 0) return false;
+    n--;
+    while (n > 0 && ((unsigned char)g_query[n] & 0xC0u) == 0x80u) n--;
+    g_query[n] = '\0';
+    g_sel = 0;
+    g_scroll = 0;
+    exp_rebuild_view(true);
+    if (g_query[0])
+        set_status(1, "Search: %s (%d matches)", g_query, g_viewCount);
+    else {
+        g_searchTyping = false;
+        set_status(1, "%d item(s) - %s", g_count, g_cwd);
+    }
+    g_dmgFull = true;
+    return true;
+}
+
+static void exp_query_clear(void)
+{
+    if (!g_query[0]) {
+        g_searchTyping = false;
+        return;
+    }
+    g_query[0] = '\0';
+    g_searchTyping = false;
+    g_sel = 0;
+    g_scroll = 0;
+    exp_rebuild_view(true);
+    set_status(1, "%d item(s) - %s", g_count, g_cwd);
+    g_dmgFull = true;
 }
 
 /* ---- 键盘 --------------------------------------------------------------- */
@@ -671,35 +918,47 @@ static bool handle_key(uint16_t key)
         return false;
     }
 
+    const bool typing = g_searchTyping || g_query[0] != '\0';
     switch (key) {
-    case 0x1B:                      /* Esc：退出（WM 自动回收窗口） */
+    case 0x1B:                      /* Esc：先清搜索，再退出 */
+        if (g_query[0]) {
+            exp_query_clear();
+            return true;
+        }
         g_quit = true;
         return false;
     case KBD_KEY_UP:
-        if (g_count > 0) g_sel = (g_sel + g_count - 1) % g_count;
+        if (g_viewCount > 0)
+            g_sel = (g_sel + g_viewCount - 1) % g_viewCount;
         return true;
     case KBD_KEY_DOWN:
-        if (g_count > 0) g_sel = (g_sel + 1) % g_count;
+        if (g_viewCount > 0)
+            g_sel = (g_sel + 1) % g_viewCount;
         return true;
     case KBD_KEY_PGUP:
         g_sel -= 5; if (g_sel < 0) g_sel = 0;
         return true;
     case KBD_KEY_PGDN:
-        g_sel += 5; if (g_sel >= g_count) g_sel = g_count > 0 ? g_count - 1 : 0;
+        g_sel += 5;
+        if (g_sel >= g_viewCount)
+            g_sel = g_viewCount > 0 ? g_viewCount - 1 : 0;
         return true;
     case KBD_KEY_HOME:
         g_sel = 0;
         return true;
     case KBD_KEY_END:
-        if (g_count > 0) g_sel = g_count - 1;
+        if (g_viewCount > 0) g_sel = g_viewCount - 1;
         return true;
     case '\n':
     case '\r':
     case KBD_KEY_RIGHT:
         enter_entry(g_sel);
         return true;
-    case 0x08:                      /* Backspace */
+    case 0x08:                      /* Backspace：搜索里删字，空搜索回上级 */
+        if (g_query[0]) return exp_query_backspace();
+        /* fallthrough */
     case KBD_KEY_LEFT: {
+        if (g_query[0]) return false;
         char parent[EXP_PATH_MAX];
         parent_path(parent, sizeof(parent), g_cwd);
         if (strcmp(parent, g_cwd) != 0) {
@@ -708,12 +967,23 @@ static bool handle_key(uint16_t key)
         }
         return true;
     }
+    case 0x7F:
+        return exp_query_backspace();
+    case KBD_KEY_DEL:
+        if (g_query[0]) {
+            exp_query_clear();
+            return true;
+        }
+        return false;
     case 'r':
     case 'R':
+        if (typing) return exp_query_push((char)key);
         load_dir(g_cwd);
         set_status(1, "Reloaded %d item(s)", g_count);
         return true;
     default:
+        if (key >= 0x20u && key < 0x7Fu)
+            return exp_query_push((char)key);
         return false;
     }
 }
@@ -779,6 +1049,8 @@ int main()
        收到的坐标已经是 content-local, 不需要再做窗口换算。 */
     uint64_t mouseSeq  = g_q[SKYWIN_PROTO_MOUSE_SEQ];
     uint32_t mouseBtn  = 0;
+    bool     scrollDrag = false;
+    int32_t  scrollGrab = 0;
     uint64_t lastClickTsc = 0;
     int      lastClickIdx = -1;
 
@@ -794,53 +1066,122 @@ int main()
             KbdEvent e = kbd->ring[cursor & (KBD_RING_CAP - 1u)];
             if (allowed && e.action == KBD_ACTION_DOWN) {
                 if (tFirstKey == 0) tFirstKey = sky_rdtsc();
-                if (handle_key(e.key)) changed = true;
+                /* 桌面热键带 Ctrl/Alt，不能当搜索字符塞进查询。 */
+                const uint8_t mods = e.mods & (KBD_MOD_LCTRL | KBD_MOD_RCTRL |
+                                               KBD_MOD_LALT | KBD_MOD_RALT);
+                if (!mods && handle_key(e.key)) changed = true;
             }
             cursor++;
         }
         if (kbdSlot >= 0) kbd_reader_setpos(kbd, kbdSlot, cursor);
         if (g_quit) break;
 
-        /* ---- 鼠标 (P1): 左键单击选中, 双击 (700ms 内同一行) 打开 ----
-           700ms 比桌面常见的 500ms 宽: QEMU TCG 下 WM 以 30Hz 采样鼠标, 一次
-           按下/抬起各要占一个采样点, 门禁用 HMP 注入时两击间隔本来就有 ~0.5s。 */
+        /* ---- 鼠标 (P1): 搜索框、滚动条、单击选中、双击打开 ------------------ */
         {
-            const uint64_t mseq = g_q[SKYWIN_PROTO_MOUSE_SEQ];
+            const uint64_t mseq = __atomic_load_n(
+                &g_q[SKYWIN_PROTO_MOUSE_SEQ], __ATOMIC_ACQUIRE);
             if (mseq != mouseSeq) {
                 mouseSeq = mseq;
-                const int32_t cxm = (int32_t)g_q[SKYWIN_PROTO_MOUSE_X];
-                const int32_t cym = (int32_t)g_q[SKYWIN_PROTO_MOUSE_Y];
-                const uint32_t btn = (uint32_t)g_q[SKYWIN_PROTO_MOUSE_BTN];
+                const int32_t cxm = (int32_t)__atomic_load_n(
+                    &g_q[SKYWIN_PROTO_MOUSE_X], __ATOMIC_ACQUIRE);
+                const int32_t cym = (int32_t)__atomic_load_n(
+                    &g_q[SKYWIN_PROTO_MOUSE_Y], __ATOMIC_ACQUIRE);
+                const uint32_t btn = (uint32_t)__atomic_load_n(
+                    &g_q[SKYWIN_PROTO_MOUSE_BTN], __ATOMIC_ACQUIRE);
+                const int64_t wheel = (int64_t)__atomic_load_n(
+                    &g_q[SKYWIN_PROTO_MOUSE_WHEEL], __ATOMIC_ACQUIRE);
                 const bool press = ((btn & 1u) != 0) && ((mouseBtn & 1u) == 0);
+                const bool left = (btn & 1u) != 0;
                 mouseBtn = btn;
-                (void)cxm;   /* 目前只用行位置; 列位置留给"按列排序"等后续 */
-                if (press) {
-                    const int idx = exp_row_at(lineH, contentW, contentH, cym);
-                    if (idx >= 0) {
-                        /* 双击窗口用 TSC 量, 不用 SYSCALL_MONOTONIC_MS ——
-                           实测后者的刻度与真实时间不一致 (同一次点击序列里它
-                           报 3735ms, 真实只有 ~0.37s), 拿它做时间窗会永远判
-                           "不是双击"。桌面主循环同样以 TSC 为时基。 */
-                        const uint64_t nowTsc = sky_rdtsc();
-                        const uint64_t dtMs = lastClickTsc
-                            ? (nowTsc - lastClickTsc) / sky_tsc_per_ms() : 0u;
-                        const bool dbl = (idx == lastClickIdx) && (dtMs <= 700u);
-                        lastClickTsc = nowTsc;
-                        lastClickIdx = idx;
-                        g_sel = idx;
+                const ExpLayout L = exp_layout(lineH, contentW, contentH);
+
+                if (!g_preview && wheel != 0 && !L.compact &&
+                    g_viewCount > L.rows) {
+                    const int maxScroll = g_viewCount - L.rows;
+                    int next = g_scroll + (wheel > 0 ? 3 : -3);
+                    if (next < 0) next = 0;
+                    if (next > maxScroll) next = maxScroll;
+                    if (next != g_scroll) {
+                        g_scroll = next;
+                        explorer_log("[explorer] scroll row=%d max=%d count=%d rows=%d cwd=%s\n",
+                                     g_scroll, maxScroll, g_viewCount, L.rows,
+                                     g_cwd);
                         changed = true;
-                        if (dbl) {
-                            explorer_log("[explorer] mouse open idx=%d name=%s dt=%llums\n",
-                                         idx, g_entries[idx].name,
-                                         (unsigned long long)dtMs);
-                            enter_entry(idx);          /* -> g_dmgFull */
-                            lastClickIdx = -1;         /* 三击不再算双击 */
+                        g_dmgFull = true;
+                    }
+                }
+
+                if (press) {
+                    const int32_t sx = L.pad;
+                    const int32_t sy = L.searchY;
+                    const int32_t sw = (int32_t)contentW - 2 * L.pad;
+                    const bool onClear = !g_preview && !L.compact &&
+                        g_query[0] && cxm >= sx + sw - 32 &&
+                        cxm < sx + sw - 4 && cym >= sy &&
+                        cym < sy + EXP_SEARCH_H;
+                    if (onClear) {
+                        exp_query_clear();
+                        changed = true;
+                    } else {
+                        bool onThumb = false;
+                        int32_t sbx = 0, sby = 0, sbw = 0, sbh = 0, ty = 0, th = 0;
+                        if (!g_preview && !L.compact &&
+                            exp_scrollbar_hit(L, lineH, contentW, cxm, cym,
+                                              &onThumb) &&
+                            exp_scrollbar_geom(L, lineH, contentW, &sbx, &sby,
+                                               &sbw, &sbh, &ty, &th)) {
+                            scrollDrag = true;
+                            scrollGrab = onThumb ? (cym - ty) : (th / 2);
+                            exp_drag_scroll(L, lineH, contentW, cym, scrollGrab);
+                            changed = true;
+                            g_dmgFull = true;
+                        } else if (!g_preview && !L.compact &&
+                                   cxm >= sx && cxm < sx + sw &&
+                                   cym >= sy && cym < sy + EXP_SEARCH_H) {
+                            g_searchTyping = true;
+                            changed = true;
+                            g_dmgFull = true;
                         } else {
-                            explorer_log("[explorer] mouse click idx=%d name=%s dt=%llums\n",
-                                         idx, g_entries[idx].name,
-                                         (unsigned long long)dtMs);
+                            const int idx = exp_row_at(lineH, contentW,
+                                                       contentH, cym);
+                            if (idx >= 0) {
+                                const int orig = exp_view_orig(idx);
+                                if (orig >= 0) {
+                                    /* 双击窗口用 TSC 量, 不用 SYSCALL_MONOTONIC_MS ——
+                                       实测后者的刻度与真实时间不一致 (同一次点击序列里它
+                                       报 3735ms, 真实只有 ~0.37s), 拿它做时间窗会永远判
+                                       "不是双击"。桌面主循环同样以 TSC 为时基。 */
+                                    const uint64_t nowTsc = sky_rdtsc();
+                                    const uint64_t dtMs = lastClickTsc
+                                        ? (nowTsc - lastClickTsc) / sky_tsc_per_ms()
+                                        : 0u;
+                                    const bool dbl = (idx == lastClickIdx) &&
+                                                     (dtMs <= 700u);
+                                    lastClickTsc = nowTsc;
+                                    lastClickIdx = idx;
+                                    g_sel = idx;
+                                    changed = true;
+                                    if (dbl) {
+                                        explorer_log("[explorer] mouse open idx=%d name=%s dt=%llums\n",
+                                                     orig, g_entries[orig].name,
+                                                     (unsigned long long)dtMs);
+                                        enter_entry(idx);  /* -> g_dmgFull */
+                                        lastClickIdx = -1;
+                                    } else {
+                                        explorer_log("[explorer] mouse click idx=%d name=%s dt=%llums\n",
+                                                     orig, g_entries[orig].name,
+                                                     (unsigned long long)dtMs);
+                                    }
+                                }
+                            }
                         }
                     }
+                } else if (left && scrollDrag) {
+                    exp_drag_scroll(L, lineH, contentW, cym, scrollGrab);
+                    changed = true;
+                    g_dmgFull = true;
+                } else if (!left && scrollDrag) {
+                    scrollDrag = false;
                 }
             }
         }

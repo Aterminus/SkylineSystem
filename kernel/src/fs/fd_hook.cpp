@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* fd_hook.cpp —— fd_manager 的 Tier0 跳板。
  * fd.cpp 已迁入 kernel.fs.fdcore.ko；sched.core 显式依赖 fdcore，确保
  * Schedule::Init 创建 idle 进程前 hook 已注册。 */

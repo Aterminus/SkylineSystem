@@ -21,7 +21,7 @@
   QEMU only, tested between 512 MB and 2 GB of guest RAM.</em>
 </p>
 
-[![Kernel](https://img.shields.io/badge/kernel-GPL--2.0--only-red)](./LICENSES/GPL-2.0-only)
+[![Kernel](https://img.shields.io/badge/kernel-GPLv2--only%20w%2FLinking%20Exception-orange)](./LICENSES/LicenseRef-Skyline-Kernel-Linking-Exception)
 [![Userspace](https://img.shields.io/badge/userspace-MIT-green)](./LICENSES/MIT)
 ![Arch](https://img.shields.io/badge/arch-x86__64-blue)
 ![SMP](https://img.shields.io/badge/SMP-multicore-brightgreen)
@@ -676,11 +676,15 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 
 ## 10. License
 
-[![GPL-2.0 Kernel](https://img.shields.io/badge/Kernel-GPLv2--only-red)](./LICENSES/GPL-2.0-only)
+[![GPL-2.0 Kernel w/ Linking Exception](https://img.shields.io/badge/Kernel-GPLv2--only%20w%2FLinking%20Exception-orange)](./LICENSES/LicenseRef-Skyline-Kernel-Linking-Exception)
 [![MIT Userspace](https://img.shields.io/badge/Userspace-MIT-green)](./LICENSES/MIT)
 [![GPLv3 w/RLE](https://img.shields.io/badge/ablib_freestndchdrs-GPLv3%20w%2FRLE-blue)](https://www.gnu.org/licenses/gcc-exception-3.1.html)
 
-* `kernel/`：GPL-2.0-only（copyleft；分发修改后的内核二进制须提供完整修改源码）
+* `kernel/`：GPL-2.0-only WITH [Skyline Kernel Linking Exception](./LICENSES/LicenseRef-Skyline-Kernel-Linking-Exception)
+  （内核源码本身仍是 copyleft，分发修改后的内核二进制须提供完整修改源码；
+  链接例外允许非 GPL 模块、闭源模块与内核链接并随组合作品一起分发，
+  但不得把内核源码本身改许可为其他许可证，且必须保留版权声明、SPDX 头和例外声明。
+  kernel/ 下 vendored 的 lwIP、flanterm 等 BSD 类宽松代码保持原有许可，无需也不适用该例外）
 * `lib/`、`programs/`、`ablib/atomic/`：MIT
 * `ablib/freestndchdrs/`：GPL-3.0-or-later WITH GCC-exception-3.1
   （可链接进独立/闭源程序，见该目录 `COPYING3.RUNTIME`）

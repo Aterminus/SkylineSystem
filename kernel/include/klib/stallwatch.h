@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* stallwatch.h — 停滞看门狗 (per-CPU 心跳 + 最后现场)
  *
  * 为解决"整机看似随机挂死, 串口在某一行中间停住, 却看不到任何线索"的问题:

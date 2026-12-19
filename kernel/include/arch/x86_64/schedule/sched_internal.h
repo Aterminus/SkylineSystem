@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* sched_internal.h — sched.cpp(核心) 与 sched_rip.cpp(RIP 反馈/量子层)
    共享的内部声明 (拆分自 sched.cpp) */
 #pragma once

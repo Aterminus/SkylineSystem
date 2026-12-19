@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /*
  * 文件系统挂载点锁：线程所有者 + 递归深度 + 中断保存。
  * 磁盘 I/O 期间 AHCI 轮询会短暂开中断，必须按线程而不是 CPU 认所有者；

@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* pci_name_hook.cpp —— PCI 名称表的 Tier0 跳板。
  *
  * pcidesc.cpp 已迁入 kernel.pci.core.ko；内核 pci.cpp 的日志在枚举时查名，

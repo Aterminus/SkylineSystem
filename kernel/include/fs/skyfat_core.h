@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /*
  * 原创 FAT12/16/32 文件系统核心（SkyFAT）。
  * 与内核无关：块设备经 512 字节扇区回调接入，宿主测试可以用普通文件。

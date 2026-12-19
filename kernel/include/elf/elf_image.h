@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * elf_image.h —— 内核态"可靠读取 + 校验"一份 ELF 镜像 (可执行文件 / .so)
  * ----------------------------------------------------------------------------

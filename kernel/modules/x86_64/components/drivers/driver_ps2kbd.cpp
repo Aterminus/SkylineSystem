@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * driver_ps2kbd.cpp —— 内建组件 kernel.input.ps2.kbd (Tier1 POLICY)
  * ----------------------------------------------------------------------------

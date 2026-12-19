@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 // fc_idle.cpp - 文件缓存后台维护与 fsync (拆分自 fc.cpp)
 //   idle_handler / tick / 写回冲刷 / fsync / 淘汰扫描
 #include <fs/fc.h>

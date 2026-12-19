@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 // sysinfo.cpp — 实时共享只读信息页 + 映射 syscall + idle 刷新
 #include <arch/x86_64/schedule/sched.h>
 #include <arch/x86_64/schedule/syscall.h>

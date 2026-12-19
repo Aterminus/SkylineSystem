@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
  * demo_klib_v1.cpp —— 示例 .ko：Tier0 共享服务（klib/sync）消费者
  * ----------------------------------------------------------------------------

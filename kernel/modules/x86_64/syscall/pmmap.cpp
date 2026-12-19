@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* pmmap.cpp —— sys_pmmapSHARE (slot 10)，从 task.cpp 拆出以便 task.cpp
  * 整体迁入 syscall.proc.ko；本文件链接进 syscall.mem.ko。 */
 #include <arch/x86_64/schedule/sched.h>

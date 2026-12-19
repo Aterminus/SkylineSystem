@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 // GENERATED FILE -- DO NOT EDIT.
 // Source: programs/dos/trampoline.nasm
 // Regenerate: tools/bin/gen_dosvm_trampoline

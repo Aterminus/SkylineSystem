@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* mount.cpp —— 挂载点表实现，从 fd.cpp 拆出并随 kernel.dev.core.ko 迁移。
  * fd.cpp 保留 per-process fd_manager（kernel task.cpp 直接调用）。 */
 #include <fs/fd.h>

@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-//SPDX-License-Identifier: GPL-2.0-only
+//SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* heap_internal.h — SLAB/SLUB/kmalloc 三个编译单元共享的内部辅助
    (拆分自 heap.cpp: irq 关断包装、自旋锁+关中断、slab_fatal) */
 #pragma once

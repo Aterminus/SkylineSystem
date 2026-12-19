@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* demo_xmod.cpp —— 跨模块 ELF 符号解析消费者（BOOT）
  *
  * 不经过 KMOD_IMPORT 函数指针，直接声明 extern "C" hello_fn；加载器在

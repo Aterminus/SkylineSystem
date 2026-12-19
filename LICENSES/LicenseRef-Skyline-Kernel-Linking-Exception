@@ -1,0 +1,30 @@
+Skyline Kernel Linking Exception
+Version 1.0, 19 December 2026
+
+Copyright (C) 2026 Yo-yo-ooo
+
+As a special exception, the copyright holders of the SkylineSystem kernel
+give you permission to link any kernel code licensed under GPL-2.0-only
+with independent modules or other code that is not licensed under
+GPL-2.0-only (including proprietary, closed-source, or otherwise non-GPL
+code), and to copy, distribute and/or modify the resulting combined work
+under terms of your choice, provided that:
+
+  a) You comply with the GNU General Public License version 2 for the
+     kernel code itself, including making the complete corresponding
+     source code of the kernel and any modifications to kernel code
+     available under GPL-2.0-only;
+
+  b) You retain all copyright notices, SPDX license identifiers, and
+     this exception notice in kernel source files, and clearly mark
+     any modifications to kernel source files;
+
+  c) You do not represent that the kernel code itself is licensed under
+     terms other than GPL-2.0-only, and you do not remove or alter this
+     exception notice in redistributed kernel source files.
+
+This exception applies only to linking independent modules or other
+separate works with the kernel code and distributing the resulting
+combined work. It does not grant permission to relicense, sublicense,
+or distribute the kernel code itself, or any modified version of it,
+under any license other than GPL-2.0-only.

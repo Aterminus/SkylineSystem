@@ -1,5 +1,5 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* rtc_tier0.cpp —— RTC 共享字段 + Init/read/update 跳板。
  * rtc.cpp 已迁入 kernel.time.rtc.ko；PIT 与 syscall.time 通过稳定符号访问。 */
 #include <arch/x86_64/rtc/rtc.h>
