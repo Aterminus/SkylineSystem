@@ -36,6 +36,188 @@ static int fails = 0;
     if (!(cond)) { printf("FAIL: %s (line %d)\n", msg, __LINE__); fails++; } \
 } while (0)
 
+#define SK_E_NOENT 2
+#define SK_E_EXIST 17
+#define SK_E_INVAL 22
+#define SK_E_NOTEMPTY 39
+#define SK_E_LOOP 40
+
+static uint64_t g_clock_val = 0;
+static uint64_t test_clock(void) { return g_clock_val; }
+
+/* 深度 2 extent 树、顺序写合并与截断回收。 */
+static void extent_tree_test(void)
+{
+    char path[] = "/tmp/skyext4_tree_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { perror("mkstemp tree"); fails++; return; }
+    unlink(path);
+    const uint32_t blocks = 2048;
+    if (ftruncate(fd, (off_t)blocks * 4096u) != 0) {
+        perror("ftruncate tree");
+        close(fd);
+        fails++;
+        return;
+    }
+    HostDev hd = { fd };
+    SkyBlkDev dev = { &hd, host_read, host_write, (uint64_t)blocks * 8u };
+    CHECK(skyext4_format(dev, blocks) == 0, "tree format");
+    CHECK(skyext4_mount(dev, "/tree/", 0) == 0, "tree mount");
+    SkyExt4Stats base;
+    CHECK(skyext4_stats("/tree", &base) == 0, "tree base stats");
+    uint64_t baseline_free = base.free_blocks_count;
+    SkyExt4File f;
+
+    /* 连续写合并：300 个块只消耗 300 个数据块，不分配 extent 树节点。 */
+    uint8_t *seq = (uint8_t *)malloc(300u * 4096u);
+    for (size_t i = 0; i < 300u * 4096u; i++) seq[i] = (uint8_t)(i * 31u + 17u);
+    CHECK(skyext4_open(&f, "/tree/seq.bin",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0, "tree seq create");
+    size_t wcnt = 0;
+    CHECK(skyext4_write(&f, seq, 300u * 4096u, &wcnt) == 0 &&
+          wcnt == 300u * 4096u, "tree seq write");
+    CHECK(skyext4_close(&f) == 0, "tree seq close");
+    SkyExt4Stat st;
+    CHECK(skyext4_stat("/tree/seq.bin", &st, 1) == 0 &&
+          st.size == 300u * 4096u && st.blocks512 == 300u * 8u,
+          "tree seq stat");
+    SkyExt4Stats after_seq;
+    CHECK(skyext4_stats("/tree", &after_seq) == 0 &&
+          after_seq.free_blocks_count == baseline_free - 300u,
+          "extent merge allocates exact blocks");
+    CHECK(skyext4_unlink("/tree/seq.bin") == 0, "tree seq unlink");
+    CHECK(skyext4_stats("/tree", &after_seq) == 0 &&
+          after_seq.free_blocks_count == baseline_free,
+          "tree seq free blocks returned");
+    free(seq);
+
+    /* 1361 个不连续 extent 触发叶分裂和深度 2 根扩展。 */
+    CHECK(skyext4_open(&f, "/tree/deep.bin",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0, "tree deep create");
+    for (uint64_t i = 0; i < 1361; i++) {
+        uint8_t v = (uint8_t)(i * 7u + 3u);
+        CHECK(skyext4_seek(&f, i * 2u * 4096u, SKY_EXT4_SEEK_SET) == 0,
+              "tree deep seek");
+        CHECK(skyext4_write(&f, &v, 1, &wcnt) == 0 && wcnt == 1,
+              "tree deep write");
+    }
+    CHECK(skyext4_close(&f) == 0, "tree deep close");
+    CHECK(skyext4_stat("/tree/deep.bin", &st, 1) == 0 &&
+          st.size == 1360u * 2u * 4096u + 1u &&
+          st.blocks512 == 1361u * 8u, "tree deep stat");
+    SkyExt4Stats after_deep;
+    CHECK(skyext4_stats("/tree", &after_deep) == 0, "tree deep stats");
+    uint64_t deep_used = baseline_free - after_deep.free_blocks_count;
+    CHECK(deep_used == 1361u + 9u,
+          "depth2 extent tree uses 8 leaves + 1 index block");
+
+    CHECK(skyext4_open(&f, "/tree/deep.bin", O_RDONLY) == 0,
+          "tree deep open read");
+    const uint64_t samples[] = {0, 1, 169, 170, 339, 340, 509, 510, 679, 680,
+                                849, 850, 1019, 1020, 1189, 1190, 1359,
+                                1360};
+    for (size_t s = 0; s < sizeof(samples) / sizeof(samples[0]); s++) {
+        uint64_t i = samples[s];
+        uint8_t tmp = 0;
+        size_t got = 0;
+        CHECK(skyext4_seek(&f, i * 2u * 4096u, SKY_EXT4_SEEK_SET) == 0,
+              "tree sample seek");
+        CHECK(skyext4_read(&f, &tmp, 1, &got) == 0 && got == 1 &&
+              tmp == (uint8_t)(i * 7u + 3u), "tree sample data");
+        tmp = 0xFF;
+        CHECK(skyext4_seek(&f, (i * 2u + 1u) * 4096u, SKY_EXT4_SEEK_SET) == 0,
+              "tree hole seek");
+        if (i < 1360) {
+            CHECK(skyext4_read(&f, &tmp, 1, &got) == 0 && got == 1 &&
+                  tmp == 0, "tree hole data zero");
+        } else {
+            CHECK(skyext4_read(&f, &tmp, 1, &got) == 0 && got == 0,
+                  "tree read beyond eof zero");
+        }
+    }
+    CHECK(skyext4_close(&f) == 0, "tree deep read close");
+
+    CHECK(skyext4_truncate("/tree/deep.bin", 700u * 2u * 4096u) == 0,
+          "tree deep truncate half");
+    CHECK(skyext4_stat("/tree/deep.bin", &st, 1) == 0 &&
+          st.size == 700u * 2u * 4096u && st.blocks512 == 700u * 8u,
+          "tree deep truncate stat");
+    CHECK(skyext4_open(&f, "/tree/deep.bin", O_RDONLY) == 0,
+          "tree deep truncate open");
+    uint8_t tailv = 0;
+    size_t got = 0;
+    CHECK(skyext4_seek(&f, 699u * 2u * 4096u, SKY_EXT4_SEEK_SET) == 0 &&
+          skyext4_read(&f, &tailv, 1, &got) == 0 && got == 1 &&
+          tailv == (uint8_t)(699u * 7u + 3u), "tree truncate keeps prefix");
+    CHECK(skyext4_seek(&f, 700u * 2u * 4096u, SKY_EXT4_SEEK_SET) == 0 &&
+          skyext4_read(&f, &tailv, 1, &got) == 0 && got == 0,
+          "tree truncate drops suffix");
+    CHECK(skyext4_close(&f) == 0, "tree deep truncate close");
+    CHECK(skyext4_truncate("/tree/deep.bin", 0) == 0, "tree deep truncate zero");
+    CHECK(skyext4_stat("/tree/deep.bin", &st, 1) == 0 &&
+          st.size == 0 && st.blocks512 == 0, "tree deep zero stat");
+    CHECK(skyext4_unlink("/tree/deep.bin") == 0, "tree deep unlink");
+    CHECK(skyext4_stats("/tree", &after_deep) == 0 &&
+          after_deep.free_blocks_count == baseline_free,
+          "depth2 extent tree frees all blocks");
+    CHECK(skyext4_umount("/tree/") == 0, "tree umount");
+    close(fd);
+}
+
+/* 多块组格式化与 64 位组描述符备份。 */
+static void multigroup_test(void)
+{
+    char path[] = "/tmp/skyext4_mg_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { perror("mkstemp mg"); fails++; return; }
+    unlink(path);
+    const uint32_t blocks = 33000;
+    if (ftruncate(fd, (off_t)blocks * 4096u) != 0) {
+        perror("ftruncate mg");
+        close(fd);
+        fails++;
+        return;
+    }
+    HostDev hd = { fd };
+    SkyBlkDev dev = { &hd, host_read, host_write, (uint64_t)blocks * 8u };
+    CHECK(skyext4_format(dev, blocks) == 0, "multigroup format");
+    CHECK(skyext4_mount(dev, "/mg/", 0) == 0, "multigroup mount");
+    SkyExt4Stats st;
+    CHECK(skyext4_stats("/mg", &st) == 0 &&
+          st.blocks_count == blocks && st.block_group_count == 2u &&
+          st.inodes_count == 1024u && st.free_inodes_count == 1014u &&
+          st.desc_size == 64u && st.free_blocks_count == 32927u,
+          "multigroup stats");
+    SkyExt4File f;
+    size_t wcnt = 0;
+    uint8_t data[9000];
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i * 11u + 5u);
+    CHECK(skyext4_open(&f, "/mg/file.bin",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0, "mg create");
+    CHECK(skyext4_write(&f, data, sizeof(data), &wcnt) == 0 &&
+          wcnt == sizeof(data), "mg write");
+    CHECK(skyext4_close(&f) == 0, "mg close");
+    CHECK(skyext4_open(&f, "/mg/file.bin", O_RDONLY) == 0, "mg open read");
+    uint8_t back[sizeof(data)];
+    uint8_t *p = back;
+    size_t left = sizeof(back);
+    while (left > 0) {
+        size_t r = 0;
+        int rr = skyext4_read(&f, p, left, &r);
+        if (rr != 0 || r == 0) break;
+        p += r;
+        left -= r;
+    }
+    CHECK(left == 0 && memcmp(back, data, sizeof(data)) == 0,
+          "mg read back");
+    CHECK(skyext4_close(&f) == 0, "mg close read");
+    CHECK(skyext4_unlink("/mg/file.bin") == 0, "mg unlink");
+    CHECK(skyext4_stats("/mg", &st) == 0 &&
+          st.free_blocks_count == 32927u, "mg free blocks restored");
+    CHECK(skyext4_umount("/mg/") == 0, "mg umount");
+    close(fd);
+}
+
 int main(void)
 {
     char path[] = "/tmp/skyext4_test_XXXXXX";
@@ -158,6 +340,276 @@ int main(void)
     CHECK(count == 180, "many entry count 180");
     CHECK(last_seen, "many last entry visible");
 
+    /* 现代特性：64 位组描述符、元数据、软硬链接、重命名、截断与稀疏写。 */
+    skyext4_set_clock(test_clock);
+    g_clock_val = 1700000000ULL;
+    SkyExt4Stats mst;
+    CHECK(skyext4_stats("/mp", &mst) == 0, "modern stats");
+    CHECK(mst.desc_size == 64u, "modern desc_size 64");
+    CHECK((mst.features_incompat & 0x00C2u) == 0x00C2u,
+          "modern incompat filetype/extents/64bit");
+    CHECK((mst.features_ro_compat & 0x006Bu) == 0x006Bu,
+          "modern ro_compat flags");
+    CHECK(mst.read_only == 0, "modern rw flag");
+
+    CHECK(skyext4_open(&f, "/mp/modern.txt",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0, "create modern");
+    CHECK(skyext4_write(&f, "modern", 6, &wcnt) == 0 && wcnt == 6,
+          "write modern");
+    CHECK(skyext4_close(&f) == 0, "close modern");
+    SkyExt4Stat s1;
+    CHECK(skyext4_stat("/mp/modern.txt", &s1, 1) == 0, "stat modern");
+    CHECK(s1.file_type == SKY_EXT4_DE_REG_FILE && s1.links == 1 &&
+          s1.size == 6 && s1.mtime == g_clock_val &&
+          s1.crtime == g_clock_val && s1.uid == 0 && s1.gid == 0,
+          "stat modern fields");
+    CHECK(skyext4_chmod("/mp/modern.txt", 0600) == 0, "chmod modern");
+    CHECK(skyext4_chown("/mp/modern.txt", 1000, 1001) == 0, "chown modern");
+    CHECK(skyext4_utimens("/mp/modern.txt", 0x123456789ULL,
+                          0x23456789AULL) == 0, "utimens modern");
+    CHECK(skyext4_stat("/mp/modern.txt", &s1, 1) == 0 &&
+          (s1.mode & 07777) == 0600 && s1.uid == 1000 && s1.gid == 1001 &&
+          s1.atime == 0x123456789ULL && s1.mtime == 0x23456789AULL,
+          "stat metadata after chmod/chown/utimens");
+    g_clock_val = 1700000100ULL;
+    CHECK(skyext4_utimens("/mp/modern.txt", SKY_EXT4_TIME_NOW,
+                          SKY_EXT4_TIME_NOW) == 0, "utimens now sentinel");
+    CHECK(skyext4_stat("/mp/modern.txt", &s1, 1) == 0 &&
+          s1.atime == 1700000100ULL && s1.mtime == 1700000100ULL &&
+          s1.ctime == 1700000100ULL, "utimens now values");
+
+    CHECK(skyext4_link("/mp/modern.txt", "/mp/modern_hard.txt") == 0,
+          "hard link create");
+    CHECK(skyext4_link("/mp/modern.txt", "/mp/modern_hard.txt") ==
+              SK_E_EXIST, "hard link existing fails");
+    SkyExt4Stat sh;
+    CHECK(skyext4_stat("/mp/modern_hard.txt", &sh, 1) == 0 &&
+          sh.inode == s1.inode && sh.links == 2, "hard link stat");
+    CHECK(skyext4_unlink("/mp/modern.txt") == 0, "unlink one hard link");
+    CHECK(skyext4_stat("/mp/modern_hard.txt", &sh, 1) == 0 &&
+          sh.links == 1, "hard link links after unlink");
+    CHECK(skyext4_open(&f, "/mp/modern_hard.txt", O_RDONLY) == 0,
+          "open remaining hard link");
+    char mbuf[16];
+    memset(mbuf, 0, sizeof(mbuf));
+    CHECK(skyext4_read(&f, mbuf, sizeof(mbuf), &got) == 0 && got == 6 &&
+          memcmp(mbuf, "modern", 6) == 0, "hard link content");
+    CHECK(skyext4_close(&f) == 0, "close hard link");
+    CHECK(skyext4_unlink("/mp/modern_hard.txt") == 0, "unlink last hard link");
+    CHECK(skyext4_stat("/mp/modern_hard.txt", &sh, 1) == SK_E_NOENT,
+          "hard link gone");
+
+    CHECK(skyext4_dir_mk("/mp/links") == 0, "mkdir links");
+    CHECK(skyext4_symlink("/mp/system/apps/hello.txt", "/mp/links/fast") == 0,
+          "symlink fast create");
+    char lbuf[256];
+    size_t llen = 0;
+    CHECK(skyext4_readlink("/mp/links/fast", lbuf, sizeof(lbuf), &llen) == 0 &&
+          llen == strlen("/mp/system/apps/hello.txt") &&
+          memcmp(lbuf, "/mp/system/apps/hello.txt", llen) == 0,
+          "readlink fast");
+    SkyExt4Stat sl, slf;
+    CHECK(skyext4_stat("/mp/links/fast", &slf, 0) == 0 &&
+          slf.file_type == SKY_EXT4_DE_SYMLINK &&
+          (slf.mode & 0170000) == 0120000, "lstat fast symlink");
+    CHECK(skyext4_stat("/mp/links/fast", &sl, 1) == 0 &&
+          sl.file_type == SKY_EXT4_DE_REG_FILE && sl.size == strlen(small),
+          "stat follows fast symlink");
+    CHECK(skyext4_open(&f, "/mp/links/fast", O_RDONLY) == 0,
+          "open through symlink");
+    memset(sbuf, 0, sizeof(sbuf));
+    CHECK(skyext4_read(&f, sbuf, sizeof(sbuf), &got) == 0 &&
+          got == strlen(small) && memcmp(sbuf, small, strlen(small)) == 0,
+          "read through symlink");
+    CHECK(skyext4_close(&f) == 0, "close through symlink");
+
+    CHECK(skyext4_symlink("/mp/absent-target", "/mp/links/broken") == 0,
+          "symlink broken create");
+    CHECK(skyext4_stat("/mp/links/broken", &sl, 1) == SK_E_NOENT,
+          "stat broken symlink fails");
+    CHECK(skyext4_stat("/mp/links/broken", &sl, 0) == 0 &&
+          sl.file_type == SKY_EXT4_DE_SYMLINK, "lstat broken symlink");
+    CHECK(skyext4_symlink("/mp/links/loop_b", "/mp/links/loop_a") == 0 &&
+          skyext4_symlink("/mp/links/loop_a", "/mp/links/loop_b") == 0,
+          "symlink loop create");
+    CHECK(skyext4_stat("/mp/links/loop_a", &sl, 1) == SK_E_LOOP,
+          "symlink loop detected");
+
+    char longname[96];
+    memset(longname, 't', 70);
+    longname[0] = 'l';
+    memcpy(longname + 70, ".txt", 4);
+    longname[74] = '\0';
+    char longpath[160];
+    snprintf(longpath, sizeof(longpath), "/mp/links/%s", longname);
+    CHECK(skyext4_open(&f, longpath,
+                       O_WRONLY | O_CREAT | O_TRUNC) == 0,
+          "create long target");
+    CHECK(skyext4_write(&f, "slow", 4, &wcnt) == 0, "write long target");
+    CHECK(skyext4_close(&f) == 0, "close long target");
+    CHECK(skyext4_symlink(longpath, "/mp/links/slow") == 0,
+          "symlink slow create");
+    CHECK(skyext4_readlink("/mp/links/slow", lbuf, sizeof(lbuf), &llen) == 0 &&
+          llen == strlen(longpath) && memcmp(lbuf, longpath, llen) == 0,
+          "readlink slow");
+    CHECK(skyext4_stat("/mp/links/slow", &sl, 1) == 0 && sl.size == 4,
+          "stat follows slow symlink");
+    CHECK(skyext4_open(&f, "/mp/links/slow", O_RDONLY) == 0,
+          "open slow symlink");
+    memset(mbuf, 0, sizeof(mbuf));
+    CHECK(skyext4_read(&f, mbuf, sizeof(mbuf), &got) == 0 && got == 4 &&
+          memcmp(mbuf, "slow", 4) == 0, "read slow symlink");
+    CHECK(skyext4_close(&f) == 0, "close slow symlink");
+    CHECK(skyext4_unlink("/mp/links/fast") == 0 &&
+          skyext4_unlink("/mp/links/broken") == 0 &&
+          skyext4_unlink("/mp/links/loop_a") == 0 &&
+          skyext4_unlink("/mp/links/loop_b") == 0 &&
+          skyext4_unlink("/mp/links/slow") == 0 &&
+          skyext4_unlink(longpath) == 0, "cleanup symlinks");
+    CHECK(skyext4_rmdir("/mp/links") == 0, "rmdir links");
+
+    CHECK(skyext4_dir_mk("/mp/ren_a") == 0 &&
+          skyext4_dir_mk("/mp/ren_b") == 0 &&
+          skyext4_dir_mk("/mp/ren_a/sub") == 0, "mkdir rename dirs");
+    CHECK(skyext4_open(&f, "/mp/ren_a/f.txt",
+                       O_WRONLY | O_CREAT | O_TRUNC) == 0,
+          "create rename file");
+    CHECK(skyext4_write(&f, "REN", 3, &wcnt) == 0, "write rename file");
+    CHECK(skyext4_close(&f) == 0, "close rename file");
+    CHECK(skyext4_rename("/mp/ren_a/f.txt", "/mp/ren_b/g.txt") == 0,
+          "rename file across dir");
+    CHECK(skyext4_stat("/mp/ren_a/f.txt", &s1, 1) == SK_E_NOENT,
+          "rename old gone");
+    CHECK(skyext4_stat("/mp/ren_b/g.txt", &s1, 1) == 0 && s1.size == 3,
+          "rename new present");
+    CHECK(skyext4_open(&f, "/mp/ren_b/other.txt",
+                       O_WRONLY | O_CREAT | O_TRUNC) == 0,
+          "create replace target");
+    CHECK(skyext4_write(&f, "OLD", 3, &wcnt) == 0, "write replace target");
+    CHECK(skyext4_close(&f) == 0, "close replace target");
+    uint32_t moved_ino = s1.inode;
+    CHECK(skyext4_rename("/mp/ren_b/g.txt", "/mp/ren_b/other.txt") == 0,
+          "rename replace file");
+    CHECK(skyext4_stat("/mp/ren_b/other.txt", &s1, 1) == 0 &&
+          s1.inode == moved_ino && s1.size == 3 && s1.links == 1,
+          "rename replace stat");
+    CHECK(skyext4_rename("/mp/ren_b/other.txt", "/mp/ren_b/other.txt") == 0,
+          "rename same path noop");
+    CHECK(skyext4_rename("/mp/ren_a/sub", "/mp/ren_b/sub2") == 0,
+          "rename dir across dir");
+    CHECK(skyext4_dir_open(&dir, "/mp/ren_b/sub2") == 0, "open moved dir");
+    bool saw_dot = false, saw_dotdot = false;
+    while ((de = skyext4_dir_next(&dir)) != nullptr) {
+        if (de->name_length == 1 && de->name[0] == '.') saw_dot = true;
+        if (de->name_length == 2 && de->name[0] == '.' &&
+            de->name[1] == '.') saw_dotdot = true;
+    }
+    CHECK(saw_dot && saw_dotdot, "moved dir has . and ..");
+    skyext4_dir_close(&dir);
+    CHECK(skyext4_open(&f, "/mp/ren_b/sub2/x.txt",
+                       O_WRONLY | O_CREAT | O_TRUNC) == 0,
+          "create file in moved dir");
+    CHECK(skyext4_write(&f, "MOVE", 4, &wcnt) == 0, "write moved file");
+    CHECK(skyext4_close(&f) == 0, "close moved file");
+    CHECK(skyext4_stat("/mp/ren_a/sub/x.txt", &s1, 1) == SK_E_NOENT,
+          "old dir path gone");
+    CHECK(skyext4_dir_mk("/mp/ren_b/sub2/inner") == 0, "mkdir cycle inner");
+    CHECK(skyext4_rename("/mp/ren_b/sub2", "/mp/ren_b/sub2/inner/sub3") ==
+              SK_E_INVAL, "rename dir into own subtree rejected");
+    CHECK(skyext4_rmdir("/mp/ren_b") == SK_E_NOTEMPTY,
+          "rmdir nonempty rejected");
+    CHECK(skyext4_rmdir("/mp/ren_b/sub2") == SK_E_NOTEMPTY,
+          "rmdir nonempty dir rejected");
+    CHECK(skyext4_unlink("/mp/ren_b/other.txt") == 0 &&
+          skyext4_unlink("/mp/ren_b/sub2/x.txt") == 0 &&
+          skyext4_rmdir("/mp/ren_b/sub2/inner") == 0 &&
+          skyext4_rmdir("/mp/ren_b/sub2") == 0 &&
+          skyext4_rmdir("/mp/ren_b") == 0 &&
+          skyext4_rmdir("/mp/ren_a") == 0, "cleanup rename dirs");
+
+    CHECK(skyext4_open(&f, "/mp/trunc.bin",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0, "create trunc");
+    uint8_t tbuf[3 * 4096 + 100];
+    for (size_t i = 0; i < sizeof(tbuf); i++)
+        tbuf[i] = (uint8_t)(i * 13u + 7u);
+    CHECK(skyext4_write(&f, tbuf, sizeof(tbuf), &wcnt) == 0 &&
+          wcnt == sizeof(tbuf), "write trunc initial");
+    CHECK(skyext4_close(&f) == 0, "close trunc initial");
+    CHECK(skyext4_stat("/mp/trunc.bin", &s1, 1) == 0 &&
+          s1.size == sizeof(tbuf) && s1.blocks512 == 4u * 8u,
+          "trunc initial stat");
+    CHECK(skyext4_truncate("/mp/trunc.bin", 2 * 4096 + 2048) == 0,
+          "truncate shrink");
+    CHECK(skyext4_stat("/mp/trunc.bin", &s1, 1) == 0 &&
+          s1.size == 2 * 4096 + 2048 && s1.blocks512 == 3u * 8u,
+          "truncate shrink stat");
+    CHECK(skyext4_truncate("/mp/trunc.bin", 5 * 4096) == 0,
+          "truncate grow sparse");
+    CHECK(skyext4_stat("/mp/trunc.bin", &s1, 1) == 0 &&
+          s1.size == 5 * 4096 && s1.blocks512 == 3u * 8u,
+          "truncate grow stat");
+    CHECK(skyext4_open(&f, "/mp/trunc.bin", O_RDWR) == 0,
+          "open trunc sparse");
+    uint8_t hole[32];
+    CHECK(skyext4_seek(&f, 3 * 4096, SKY_EXT4_SEEK_SET) == 0,
+          "seek into hole");
+    memset(hole, 0xFF, sizeof(hole));
+    CHECK(skyext4_read(&f, hole, sizeof(hole), &got) == 0 &&
+          got == sizeof(hole), "read sparse hole");
+    bool hole_zero = true;
+    for (size_t i = 0; i < sizeof(hole); i++)
+        if (hole[i] != 0) hole_zero = false;
+    CHECK(hole_zero, "sparse hole reads zero");
+    CHECK(skyext4_seek(&f, 3 * 4096 + 10, SKY_EXT4_SEEK_SET) == 0,
+          "seek write hole");
+    CHECK(skyext4_write(&f, "HOLE", 4, &wcnt) == 0 && wcnt == 4,
+          "write into sparse hole");
+    CHECK(skyext4_close(&f) == 0, "close trunc sparse");
+    CHECK(skyext4_stat("/mp/trunc.bin", &s1, 1) == 0 &&
+          s1.size == 5 * 4096 && s1.blocks512 == 4u * 8u,
+          "sparse write stat");
+    CHECK(skyext4_open(&f, "/mp/trunc.bin", O_RDONLY) == 0,
+          "open trunc verify");
+    uint8_t verify_block[20];
+    CHECK(skyext4_seek(&f, 3 * 4096, SKY_EXT4_SEEK_SET) == 0,
+          "seek verify hole");
+    CHECK(skyext4_read(&f, verify_block, sizeof(verify_block), &got) == 0 &&
+          got == sizeof(verify_block), "read verify hole");
+    bool hole_prefix = true;
+    for (int i = 0; i < 10; i++)
+        if (verify_block[i] != 0) hole_prefix = false;
+    CHECK(hole_prefix && memcmp(verify_block + 10, "HOLE", 4) == 0,
+          "hole write content");
+    CHECK(skyext4_close(&f) == 0, "close trunc verify");
+    CHECK(skyext4_unlink("/mp/trunc.bin") == 0, "unlink trunc");
+
+    /* 截断到半块再增长：原块尾部必须清零。 */
+    CHECK(skyext4_open(&f, "/mp/zero_tail.bin",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0,
+          "create zero tail");
+    uint8_t ablk[4096];
+    memset(ablk, 'A', sizeof(ablk));
+    CHECK(skyext4_write(&f, ablk, sizeof(ablk), &wcnt) == 0,
+          "write zero tail");
+    CHECK(skyext4_close(&f) == 0, "close zero tail");
+    CHECK(skyext4_truncate("/mp/zero_tail.bin", 1000) == 0 &&
+          skyext4_truncate("/mp/zero_tail.bin", 4096) == 0,
+          "truncate half then regrow");
+    CHECK(skyext4_open(&f, "/mp/zero_tail.bin", O_RDONLY) == 0,
+          "open zero tail");
+    uint8_t rblk[4096];
+    CHECK(skyext4_read(&f, rblk, sizeof(rblk), &got) == 0 && got == 4096,
+          "read zero tail");
+    bool tail_zero = true;
+    for (int i = 0; i < 1000; i++)
+        if (rblk[i] != 'A') tail_zero = false;
+    for (int i = 1000; i < 4096; i++)
+        if (rblk[i] != 0) tail_zero = false;
+    CHECK(tail_zero, "truncate zeroed block tail");
+    CHECK(skyext4_close(&f) == 0, "close zero tail");
+    CHECK(skyext4_unlink("/mp/zero_tail.bin") == 0, "unlink zero tail");
+    skyext4_set_clock(nullptr);
+
     /* 卸载后重挂，验证数据落盘且统计一致。 */
     uint64_t free_before = 0;
     SkyExt4Stats st2;
@@ -183,6 +635,8 @@ int main(void)
     CHECK(skyext4_stats("/mp/", &st3) == 0 && st3.free_blocks_count == free_before,
           "free block count stable after remount");
     CHECK(skyext4_umount("/mp/") == 0, "umount final");
+    extent_tree_test();
+    multigroup_test();
 
     free(big);
     free(rb);

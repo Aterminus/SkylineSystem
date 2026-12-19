@@ -17,9 +17,16 @@
 extern "C" void *kmalloc(uint64_t size);
 extern "C" void kfree(void *ptr);
 
+namespace RTC { uint32_t ToUnixTime(); }
+
 namespace {
 
 SkyFsLock g_skyfat_lock = {0, 0, 0};
+
+uint64_t fat_kernel_clock(void)
+{
+    return (uint64_t)RTC::ToUnixTime();
+}
 
 struct FatDevCtx {
     VsDevType type;
@@ -156,6 +163,7 @@ bool fatfs_kernel_init(const char *devname, const char *mpname, uint32_t wpart)
     core_mp[l] = '\0';
     while (l > 1 && core_mp[l - 1] == '/') core_mp[--l] = '\0';
     skyfs_lock_acquire(&g_skyfat_lock);
+    skyfat_set_clock(fat_kernel_clock);
     int rc = skyfat_mount(bd, core_mp, 0);
     skyfs_lock_release(&g_skyfat_lock);
     if (rc < 0) {
@@ -227,6 +235,104 @@ int32_t fatfs_umount(const char *mount_point)
         }
     }
     return 0;
+}
+
+int32_t fatfs_stat(const char *path, SkyFatStat *out)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_stat(path, out);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_statfs(const char *mount_point, SkyFatStats *out)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_statfs(mount_point, out);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_truncate(const char *path, uint32_t size)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_truncate(path, size);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_unlink(const char *path)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_unlink(path);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_rmdir(const char *path)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_rmdir(path);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_rename(const char *old_path, const char *new_path)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_rename(old_path, new_path);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_set_attr(const char *path, uint8_t attr)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_set_attr(path, attr);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_utime(const char *path, uint64_t atime, uint64_t mtime)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_utime(path, atime, mtime);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_check(const char *mount_point, int repair, uint32_t *issues)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_check(mount_point, repair, issues);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_dir_mk(const char *path)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_dir_mk(path);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+int32_t fatfs_dir_open(SkyFatDir *dir, const char *path)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_dir_open(dir, path);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+const SkyFatDirEntry *fatfs_dir_next(SkyFatDir *dir)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    const SkyFatDirEntry *r = skyfat_dir_next(dir);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r;
+}
+int32_t fatfs_dir_close(SkyFatDir *dir)
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    int32_t r = skyfat_dir_close(dir);
+    skyfs_lock_release(&g_skyfat_lock);
+    return r > 0 ? -r : r;
+}
+void fatfs_set_clock(uint64_t (*clock_fn)(void))
+{
+    skyfs_lock_acquire(&g_skyfat_lock);
+    skyfat_set_clock(clock_fn);
+    skyfs_lock_release(&g_skyfat_lock);
 }
 
 FS_TYPE IdentifyFat(VsDevType DriverType, uint32_t DriverID,

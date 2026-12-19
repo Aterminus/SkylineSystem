@@ -17,9 +17,16 @@
 extern "C" void *kmalloc(uint64_t size);
 extern "C" void kfree(void *ptr);
 
+namespace RTC { uint32_t ToUnixTime(); }
+
 namespace {
 
 SkyFsLock g_skyext4_lock = {0, 0, 0};
+
+uint64_t ext4_kernel_clock(void)
+{
+    return (uint64_t)RTC::ToUnixTime();
+}
 
 struct DevCtx {
     VsDevType type;
@@ -140,7 +147,10 @@ bool ext4_kernel_init(const char *devname, const char *mpname, uint32_t wpart)
     bd.read = dev_read_cb;
     bd.write = dev_write_cb;
     bd.sectors = max_sec;
+    skyfs_lock_acquire(&g_skyext4_lock);
+    skyext4_set_clock(ext4_kernel_clock);
     int rc = skyext4_mount(bd, mpname, 0);
+    skyfs_lock_release(&g_skyext4_lock);
     if (rc < 0) {
         kprintf("[skyext4] mount %s at %s failed rc=%d\n", devname, mpname,
                 (int)rc);
@@ -221,6 +231,11 @@ int32_t ext4_mount_point_stats(const char *mount_point,
     stats->blocks_per_group = st.blocks_per_group;
     stats->inodes_per_group = st.inodes_per_group;
     for (int i = 0; i < 16; i++) stats->volume_name[i] = st.volume_name[i];
+    stats->desc_size = st.desc_size;
+    stats->features_compat = st.features_compat;
+    stats->features_incompat = st.features_incompat;
+    stats->features_ro_compat = st.features_ro_compat;
+    stats->read_only = st.read_only;
     return 0;
 }
 
@@ -295,6 +310,91 @@ int32_t ext4_dir_close(ext4_dir *dir)
     int32_t r = skyext4_dir_close(dir);
     skyfs_lock_release(&g_skyext4_lock);
     return r;
+}
+
+int32_t ext4_stat(const char *path, SkyExt4Stat *out, int follow)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_stat(path, out, follow);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_truncate(const char *path, uint64_t size)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_truncate(path, size);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_unlink(const char *path)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_unlink(path);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_rmdir(const char *path)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_rmdir(path);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_rename(const char *old_path, const char *new_path)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_rename(old_path, new_path);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_link(const char *old_path, const char *new_path)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_link(old_path, new_path);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_symlink(const char *target, const char *link_path)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_symlink(target, link_path);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_readlink(const char *path, char *buf, size_t size,
+                      size_t *out_len)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_readlink(path, buf, size, out_len);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_chmod(const char *path, uint32_t mode)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_chmod(path, mode);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_chown(const char *path, uint32_t uid, uint32_t gid)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_chown(path, uid, gid);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+int32_t ext4_utimens(const char *path, uint64_t atime, uint64_t mtime)
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    int32_t r = skyext4_utimens(path, atime, mtime);
+    skyfs_lock_release(&g_skyext4_lock);
+    return r > 0 ? -r : r;
+}
+void ext4_set_clock(uint64_t (*clock_fn)(void))
+{
+    skyfs_lock_acquire(&g_skyext4_lock);
+    skyext4_set_clock(clock_fn);
+    skyfs_lock_release(&g_skyext4_lock);
 }
 
 FS_TYPE IdentifyExtx(VsDevType DriverType, uint32_t DriverID,
