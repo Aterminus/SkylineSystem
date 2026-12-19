@@ -22,6 +22,16 @@
 
 sky.log("desktop.lua file active")
 
+-- ---- 桌面形态（机制/策略分离）------------------------------------------
+-- 桌面外壳由策略决定，脚本一行就能切换整机布局与窗口控制键样式：
+--   sky.set_desktop_policy("windows")  -- 底部任务栏 + 右侧字符控制键
+--   sky.set_desktop_policy("macos")    -- 顶部菜单栏 + 底部程序坞 + 左侧红绿灯
+-- 也可以传表微调：{ shell = "macos", bar_height = 28, dock_height = 84,
+--                   accent_color = 0x0A84FF, control_side = "left",
+--                   control_style = "traffic_lights", bar_position = "top" }
+-- 安装后的 /mp/theme_macos.lua 与 /mp/theme_windows.lua 是两套完整示例。
+sky.set_desktop_policy("windows")
+
 -- 直接使用预置的壁纸 FrameBuffer 变量
 local fb = wallpaper
 local w, h = fb.width, fb.height

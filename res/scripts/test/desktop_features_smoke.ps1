@@ -531,7 +531,7 @@ img='$ImageWsl'
 echo '=== LIST BEFORE ==='
 e2ls "`$img:/" 2>&1
 echo '=== DELETE ==='
-for f in themes.index selected_theme.txt installer.log theme_aurora.lua theme_ember.lua theme_mint.lua files.index notes.txt; do
+for f in themes.index selected_theme.txt installer.log theme_aurora.lua theme_ember.lua theme_mint.lua theme_macos.lua theme_windows.lua files.index notes.txt; do
   if e2ls "`$img:/" 2>/dev/null | tr -s ' ' '\n' | grep -qx "`$f"; then
     out=`$(e2rm "`$img:/`$f" 2>&1); rc=`$?
     echo "rm `$f rc=`$rc `$out"
@@ -552,7 +552,7 @@ function Invoke-DiskPostcheck {
 img='$ImageWsl'
 echo '=== ROOT ==='
 e2ls "`$img:/" 2>&1
-for f in themes.index selected_theme.txt files.index notes.txt theme_aurora.lua theme_ember.lua theme_mint.lua; do
+for f in themes.index selected_theme.txt files.index notes.txt theme_aurora.lua theme_ember.lua theme_mint.lua theme_macos.lua theme_windows.lua; do
   echo "=== FILE `$f ==="
   tmp="/tmp/dsk_postcheck_`$f"
   rm -f "`$tmp"
@@ -825,7 +825,7 @@ $serialDir = Split-Path -Parent $serialPath
 if ($serialDir -and -not (Test-Path -LiteralPath $serialDir)) { New-Item -ItemType Directory -Force -Path $serialDir | Out-Null }
 
 Remove-Item -LiteralPath $serialPath -Force -ErrorAction SilentlyContinue
-foreach ($suffix in @('settings_base', 'installer', 'settings', 'notepad_open', 'notepad_opened', 'notepad_close', 'final')) {
+foreach ($suffix in @('settings_base', 'installer', 'settings', 'macos', 'windows', 'notepad_open', 'notepad_opened', 'notepad_close', 'final')) {
     Remove-Item -LiteralPath ("{0}_{1}.ppm" -f $shotPrefix, $suffix) -Force -ErrorAction SilentlyContinue
 }
 
@@ -852,7 +852,7 @@ if (-not $SkipPreprocess) {
         Exit-Environment ("disk.img is missing required base files: " + ($missingBase -join ', '))
     }
     $leftInstalled = @()
-    foreach ($gone in @('themes.index', 'selected_theme.txt', 'installer.log', 'theme_aurora.lua', 'theme_ember.lua', 'theme_mint.lua', 'files.index', 'notes.txt')) {
+    foreach ($gone in @('themes.index', 'selected_theme.txt', 'installer.log', 'theme_aurora.lua', 'theme_ember.lua', 'theme_mint.lua', 'theme_macos.lua', 'theme_windows.lua', 'files.index', 'notes.txt')) {
         if ($afterTokens -contains $gone) { $leftInstalled += $gone }
     }
     if ($leftInstalled.Count -gt 0) {
@@ -1147,6 +1147,73 @@ try {
             $shots['settings'] = $shot2
             if ($shot2.Ok) { Write-Step ("screenshot settings: {0}" -f $shot2.Path) }
             else { Write-Host ("ERROR: settings screenshot failed: " + $shot2.Error) }
+        }
+
+        # ---------- Desktop policy switch through Lua theme scripts ----------
+        # Select macOS (themes.index #4, Home + 3x Down) then Windows (#5, Home + 4x Down).
+        # The selected_theme.txt falls back to Mint afterwards so E5 keeps its meaning.
+        if ($shot2.Ok) {
+            $snapPre = Get-SerialSnapshot -Path $serialPath -Attempts 2
+            $macThemeBefore = Get-PatternCount -Text $snapPre -Pattern '\[desktop\] theme: load path=/mp/theme_macos\.lua'
+            $macPolicyBefore = Get-PatternCount -Text $snapPre -Pattern '\[desktop\] policy: shell=macos bar=top bar_h=28 dock_h=84 controls=left style=traffic_lights'
+            [void](Send-KeyChecked -Session $phase1 -Keys 'ctrl-alt-s')
+            Start-Sleep -Milliseconds 350
+            [void](Send-KeyChecked -Session $phase1 -Keys 'home')
+            Start-Sleep -Milliseconds 250
+            foreach ($step in 1..3) {
+                [void](Send-KeyChecked -Session $phase1 -Keys 'down')
+                Start-Sleep -Milliseconds 280
+            }
+            [void](Send-KeyChecked -Session $phase1 -Keys 'ret')
+            $macThemeWait = Wait-SerialAtLeast -Path $serialPath -Pattern '\[desktop\] theme: load path=/mp/theme_macos\.lua' -MinCount ($macThemeBefore + 1) -TimeoutSeconds 12 -Proc $phase1.Proc
+            $macPolicyWait = Wait-SerialAtLeast -Path $serialPath -Pattern '\[desktop\] policy: shell=macos bar=top bar_h=28 dock_h=84 controls=left style=traffic_lights' -MinCount ($macPolicyBefore + 1) -TimeoutSeconds 5 -Proc $phase1.Proc
+            $stageResults['theme_macos'] = $macThemeWait
+            $stageResults['policy_macos'] = $macPolicyWait
+            Start-Sleep -Milliseconds 1000
+            $shotMac = Save-Screenshot -Session $phase1.Monitor -Path ("{0}_macos.ppm" -f $shotPrefix)
+            $shots['macos'] = $shotMac
+            $serialSnapshots['macos'] = Get-SerialSnapshot -Path $serialPath -Attempts 2
+
+            $winThemeBefore = Get-PatternCount -Text $serialSnapshots['macos'] -Pattern '\[desktop\] theme: load path=/mp/theme_windows\.lua'
+            $winPolicyBefore = Get-PatternCount -Text $serialSnapshots['macos'] -Pattern '\[desktop\] policy: shell=windows bar=bottom bar_h=44 dock_h=0 controls=right style=glyphs'
+            [void](Send-KeyChecked -Session $phase1 -Keys 'ctrl-alt-s')
+            Start-Sleep -Milliseconds 350
+            [void](Send-KeyChecked -Session $phase1 -Keys 'home')
+            Start-Sleep -Milliseconds 250
+            foreach ($step in 1..4) {
+                [void](Send-KeyChecked -Session $phase1 -Keys 'down')
+                Start-Sleep -Milliseconds 280
+            }
+            [void](Send-KeyChecked -Session $phase1 -Keys 'ret')
+            $winThemeWait = Wait-SerialAtLeast -Path $serialPath -Pattern '\[desktop\] theme: load path=/mp/theme_windows\.lua' -MinCount ($winThemeBefore + 1) -TimeoutSeconds 12 -Proc $phase1.Proc
+            $winPolicyWait = Wait-SerialAtLeast -Path $serialPath -Pattern '\[desktop\] policy: shell=windows bar=bottom bar_h=44 dock_h=0 controls=right style=glyphs' -MinCount ($winPolicyBefore + 1) -TimeoutSeconds 5 -Proc $phase1.Proc
+            $stageResults['theme_windows'] = $winThemeWait
+            $stageResults['policy_windows'] = $winPolicyWait
+            Start-Sleep -Milliseconds 1000
+            $shotWin = Save-Screenshot -Session $phase1.Monitor -Path ("{0}_windows.ppm" -f $shotPrefix)
+            $shots['windows'] = $shotWin
+            $serialSnapshots['windows'] = Get-SerialSnapshot -Path $serialPath -Attempts 2
+
+            # Restore Mint (themes.index #3, Home + 2x Down); Mint does not set a
+            # policy, so this also proves SkyPolicyReset restores the Windows default.
+            $mintThemeBefore = Get-PatternCount -Text $serialSnapshots['windows'] -Pattern '\[desktop\] theme: load path=/mp/theme_mint\.lua'
+            [void](Send-KeyChecked -Session $phase1 -Keys 'ctrl-alt-s')
+            Start-Sleep -Milliseconds 350
+            [void](Send-KeyChecked -Session $phase1 -Keys 'home')
+            Start-Sleep -Milliseconds 250
+            foreach ($step in 1..2) {
+                [void](Send-KeyChecked -Session $phase1 -Keys 'down')
+                Start-Sleep -Milliseconds 280
+            }
+            [void](Send-KeyChecked -Session $phase1 -Keys 'ret')
+            $mintBackWait = Wait-SerialAtLeast -Path $serialPath -Pattern '\[desktop\] theme: load path=/mp/theme_mint\.lua' -MinCount ($mintThemeBefore + 1) -TimeoutSeconds 12 -Proc $phase1.Proc
+            $stageResults['theme_mint_restore'] = $mintBackWait
+            if ($mintBackWait.Ok) {
+                Write-Step "Desktop policy switched macOS -> Windows -> Mint default"
+                Start-Sleep -Milliseconds 1000
+            } else {
+                Write-Host "DESKTOP FEATURES: could not restore Mint after macOS/Windows policy switch"
+            }
         }
 
         # ---------- Notepad Open / Close dialogs ----------
@@ -1480,6 +1547,30 @@ if ($notepadCancelMarkers -ge 1) {
     Warn "D7) Notepad close-cancel serial marker missing" ("no [notepad] close choice=cancel marker")
 }
 
+# ---- (F) Desktop policy switch (Lua: macOS / Windows) ----------------------
+$macThemeOk = ($stageResults.Contains('theme_macos') -and $stageResults['theme_macos'].Ok)
+$macPolicyCount = Get-PatternCount -Text $finalSerialText -Pattern '\[desktop\] policy: shell=macos bar=top bar_h=28 dock_h=84 controls=left style=traffic_lights'
+Report "F1) Lua theme switched desktop to macOS (top bar + bottom dock + left traffic lights)" `
+    ($macThemeOk -and $macPolicyCount -ge 1) `
+    ("theme_macos={0}, shell=macos policy markers={1}" -f $macThemeOk, $macPolicyCount)
+$winThemeOk = ($stageResults.Contains('theme_windows') -and $stageResults['theme_windows'].Ok)
+$winPolicyCount = Get-PatternCount -Text $finalSerialText -Pattern '\[desktop\] policy: shell=windows bar=bottom bar_h=44 dock_h=0 controls=right style=glyphs'
+Report "F2) Lua theme switched desktop to Windows (bottom taskbar + right glyph controls)" `
+    ($winThemeOk -and $winPolicyCount -ge 2) `
+    ("theme_windows={0}, shell=windows policy markers={1} (expect >=2 incl. default/restore)" -f $winThemeOk, $winPolicyCount)
+$mintBackOk = ($stageResults.Contains('theme_mint_restore') -and $stageResults['theme_mint_restore'].Ok)
+Report "F3) Mint theme restored the default Windows policy after macOS/Windows switch" `
+    $mintBackOk ("theme_mint reload ok={0}" -f $mintBackOk)
+$shotMac = if ($shots.ContainsKey('macos')) { $shots['macos'] } else { $null }
+$shotWin = if ($shots.ContainsKey('windows')) { $shots['windows'] } else { $null }
+if ($shotMac -and $shotMac.Ok -and $shotWin -and $shotWin.Ok) {
+    $diff = Compare-PpmSignature -A (Get-PpmSignature -Ppm $shotMac.Ppm) -B (Get-PpmSignature -Ppm $shotWin.Ppm)
+    Report "F4) macOS and Windows shells render visibly different frames" `
+        ($diff.DiffCells -ge $MinDiffCells) ("{0}/{1} cells changed" -f $diff.DiffCells, $diff.Total)
+} else {
+    Report "F4) macOS and Windows screenshots captured and parsed" $false "macos/windows screenshot missing"
+}
+
 # ---- (C) Settings R / I -----------------------------------------------------
 Report "C1) Settings R reloaded /mp/desktop.lua (rc=0)" `
     ($desktopLoads.Count -ge 1 -and $desktopLoads[0].Rc -eq 0) `
@@ -1534,16 +1625,20 @@ if (-not $SkipDiskVerify) {
         $filesIndex = Get-DiskFile $files 'files.index'
         $notes = Get-DiskFile $files 'notes.txt'
         $selected = Get-DiskFile $files 'selected_theme.txt'
+        $macosTheme = Get-DiskFile $files 'theme_macos.lua'
+        $windowsTheme = Get-DiskFile $files 'theme_windows.lua'
 
         $themesOk = $false
         $themesDetail = "themes.index missing"
         if ($null -ne $themesIndex -and $themesIndex.Rc -eq 0) {
             $themesOk = ((($themesIndex.Content -match 'Aurora\|/mp/theme_aurora\.lua') -and
                           ($themesIndex.Content -match 'Ember\|/mp/theme_ember\.lua') -and
-                          ($themesIndex.Content -match 'Mint\|/mp/theme_mint\.lua')))
+                          ($themesIndex.Content -match 'Mint\|/mp/theme_mint\.lua') -and
+                          ($themesIndex.Content -match 'macOS\|/mp/theme_macos\.lua') -and
+                          ($themesIndex.Content -match 'Windows\|/mp/theme_windows\.lua')))
             $themesDetail = "themes.index: " + (Format-MonitorText $themesIndex.Content)
         }
-        Report "E1) /mp/themes.index installed with Aurora/Ember/Mint" $themesOk $themesDetail
+        Report "E1) /mp/themes.index installed with Aurora/Ember/Mint/macOS/Windows" $themesOk $themesDetail
 
         $auroraOk = ($null -ne $aurora -and $aurora.Rc -eq 0 -and
                      ($aurora.Content -match 'wallpaper') -and
@@ -1566,8 +1661,25 @@ if (-not $SkipDiskVerify) {
 
         $emberExists = ($rootTokens -contains 'theme_ember.lua')
         $mintExists = ($rootTokens -contains 'theme_mint.lua')
-        Report "E6) all three theme scripts present on the disk" ($emberExists -and $mintExists -and ($null -ne $aurora)) `
-            ("ember={0} mint={1} aurora={2}" -f $emberExists, $mintExists, ($null -ne $aurora))
+        $macosExists = ($rootTokens -contains 'theme_macos.lua')
+        $windowsExists = ($rootTokens -contains 'theme_windows.lua')
+        Report "E6) all five theme scripts present on the disk" `
+            ($emberExists -and $mintExists -and $macosExists -and $windowsExists -and ($null -ne $aurora)) `
+            ("ember={0} mint={1} macos={2} windows={3} aurora={4}" -f $emberExists, $mintExists, $macosExists, $windowsExists, ($null -ne $aurora))
+
+        $macosScriptOk = ($null -ne $macosTheme -and $macosTheme.Rc -eq 0 -and
+                          ($macosTheme.Content -match 'wallpaper') -and
+                          ($macosTheme.Content -match 'set_desktop_policy') -and
+                          ($macosTheme.Content -match 'shell = "macos"'))
+        Report "E7) /mp/theme_macos.lua installed (wallpaper + set_desktop_policy macos)" $macosScriptOk `
+            ($(if ($macosTheme) { "rc={0}, {1} bytes" -f $macosTheme.Rc, $macosTheme.Content.Length } else { "theme_macos.lua missing" }))
+
+        $windowsScriptOk = ($null -ne $windowsTheme -and $windowsTheme.Rc -eq 0 -and
+                            ($windowsTheme.Content -match 'wallpaper') -and
+                            ($windowsTheme.Content -match 'set_desktop_policy') -and
+                            ($windowsTheme.Content -match 'shell = "windows"'))
+        Report "E8) /mp/theme_windows.lua installed (wallpaper + set_desktop_policy windows)" $windowsScriptOk `
+            ($(if ($windowsTheme) { "rc={0}, {1} bytes" -f $windowsTheme.Rc, $windowsTheme.Content.Length } else { "theme_windows.lua missing" }))
     }
 } else {
     Warn "disk verification skipped (-SkipDiskVerify)"
@@ -1578,14 +1690,14 @@ if (-not $SkipDiskVerify) {
 # ----------------------------------------------------------------------------
 Write-Host "---- evidence paths ----"
 Write-Host ("  serial log : {0}" -f $serialPath)
-foreach ($key in @('settings_base', 'installer', 'settings', 'notepad_open', 'notepad_opened', 'notepad_close', 'final')) {
+foreach ($key in @('settings_base', 'installer', 'settings', 'macos', 'windows', 'notepad_open', 'notepad_opened', 'notepad_close', 'final')) {
     if ($shots.ContainsKey($key) -and $shots[$key]) {
         Write-Host ("  {0,-14}: {1}" -f $key, $shots[$key].Path)
     }
 }
 Write-Host "---- key serial markers ----"
-foreach ($line in (Get-LastLines $finalSerialText 400)) {
-    if ($line -match '\[installer\] (start|Install complete|READY|theme apply|exit)|\[desktop\] theme: load|\[desktop\] lua: style|\[desktop\] lua: wallpaper: script-painted|\[wm\] spawn (Installer|Settings|Notepad)|\[notepad\]') {
+foreach ($line in (Get-LastLines $finalSerialText 800)) {
+    if ($line -match '\[installer\] (start|Install complete|READY|theme apply|exit)|\[desktop\] theme: load|\[desktop\] policy:|\[desktop\] lua: style|\[desktop\] lua: wallpaper: script-painted|\[wm\] spawn (Installer|Settings|Notepad)|\[wm\] dialog:|\[notepad\]') {
         Write-Host ("  " + $line)
     }
 }

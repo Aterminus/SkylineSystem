@@ -303,7 +303,7 @@ bool Compositor::Init(FrameBuffer* screen) {
     dx0_ = dy0_ = dx1_ = dy1_ = 0;
     dirty_ = 0;
     cov_y0_ = cov_y1_ = 0;
-    dyn_y0_ = dyn_y1_ = 0;
+    dyn_y0_ = dyn_y1_ = 0; dyn2_y0_ = dyn2_y1_ = 0;
     force_full_ = 1;             /* 第一帧必须整屏铺一次壁纸 */
 
     /* Off-screen compose target, same layout as the scanout (pitch == PSL).
@@ -337,7 +337,14 @@ void Compositor::ForceFullCompose(void) {
 void Compositor::SetDynamicRows(int32_t y0, int32_t y1) {
     CompScanGuard _sg(this);
     dyn_y0_ = y0; dyn_y1_ = y1;
+    dyn2_y0_ = dyn2_y1_ = 0;
     force_full_ = 1;             /* 行带刚变更, 让它画一次再进入增量态 */
+}
+
+void Compositor::SetDynamicRows2(int32_t y0, int32_t y1) {
+    CompScanGuard _sg(this);
+    dyn2_y0_ = y0; dyn2_y1_ = y1;
+    force_full_ = 1;
 }
 
 /* ---- registry spinlock --------------------------------------------------- */
@@ -660,7 +667,8 @@ void Compositor::ComposeRangeToBack(uint32_t ry0, uint32_t ry1, uint32_t* stage,
         }
         const bool cur_row = (cur_visible_ != 0) &&
                              ((int32_t)y >= cur_y_) && ((int32_t)y < cur_y_ + SKY_CURS);
-        const bool dyn_row = ((int32_t)y >= dyn_y0_) && ((int32_t)y < dyn_y1_);
+        const bool dyn_row = (((int32_t)y >= dyn_y0_) && ((int32_t)y < dyn_y1_)) ||
+                             (((int32_t)y >= dyn2_y0_) && ((int32_t)y < dyn2_y1_));
 
         /* ---- 快路 1: 静态背景行整行跳过 -------------------------------
            本帧没有内容窗口盖住、光标也不在本行, 上一帧同样没有 ——

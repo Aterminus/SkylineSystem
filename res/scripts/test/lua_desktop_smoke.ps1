@@ -40,12 +40,13 @@
 # USAGE (run AFTER the Lead built the ISO and the user disk image)
 #   powershell -ExecutionPolicy Bypass -File res/scripts/test/lua_desktop_smoke.ps1 `
 #       -UseDisk -WaitSeconds 90 -MinSelftestWait 20 -RequireSource file `
-#       -ExpectWallpaperTop 0x102040 -ExpectWallpaperBottom 0x7A2F6E `
 #       -ExpectTitleColor 0x232A45
+#   (the default desktop.lua draws a 4-stop gradient plus soft glows, so the
+#    wall colours are sanity-checked unless explicit -ExpectWallpaperTop /
+#    -ExpectWallpaperBottom values are passed)
 #   powershell -ExecutionPolicy Bypass -File res/scripts/test/lua_desktop_smoke.ps1
 #   (the plain form only sanity-checks the wallpaper and derives the title
 #    colour from the window-style serial marker)
-#   powershell -ExecutionPolicy Bypass -File res/scripts/test/lua_desktop_smoke.ps1 -NoDisk
 #
 #   Extra parameters:
 #     -Root <dir>            repository root (default: 3 levels above this script)

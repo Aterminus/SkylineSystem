@@ -37,6 +37,7 @@ struct WmClient {
     uint32_t        paperRGB;        /* chrome paper colour                     */
     uint32_t*       rzSurf;          /* WM-owned resize surface (lazy, max size)*/
     int32_t         rzPitch;
+    int32_t         rzRows;
     bool            resizing;        /* edge/corner drag in progress            */
     bool            maximized;       /* body stretched to the work area         */
     bool            pre_minimized_max; /* 最小化前的最大化态（恢复时还原）     */
@@ -100,6 +101,9 @@ void      wm_client_restore (Compositor& comp, WmClient* c,
    mirrored 1:1, so this is "more room", not scaling). */
 void      wm_client_toggle_max(WmClient* c, int32_t scrW, int32_t scrH,
                                int32_t taskbarH, bool* dirty);
+/* 策略/主题切换后按新工作区重新摆放已最大化的客户端（不改变最大化状态）。 */
+void      wm_client_apply_policy(WmClient* c, int32_t scrW, int32_t scrH,
+                                 int32_t taskbarH, bool* dirty);
 
 /* Enumeration used by taskbar drawing / focus routing. */
 int       wm_client_count       (void);                 /* used slots              */

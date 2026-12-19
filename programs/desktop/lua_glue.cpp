@@ -29,6 +29,7 @@
  * ==========================================================================*/
 #include "lua_glue.h"
 #include "sky_style.h"
+#include "sky_policy.h"
 
 /* Lua 上游头是纯 C 头（无 extern "C" guard）；本 TU 是 C++，必须用
  * extern "C" 包住，否则 luaL 系列与 luaopen 系列会按 C++ mangled 符号引用。 */
@@ -341,6 +342,117 @@ static int sky_get_style(lua_State *L)
     return 1;
 }
 
+/* ---- 桌面外壳策略（机制/策略分离的 Lua 入口） -------------------------
+ * sky.set_desktop_policy("macos") 或
+ * sky.set_desktop_policy{ shell = "macos", ...可选覆盖... }
+ * 只改 sky_policy 的策略数值：任务栏/菜单栏/程序坞、窗口控制键位置与样式、
+ * 强调色。窗口合成、z 序、输入路由等机制代码完全不感知脚本存在。
+ * 可选项：bar_height (20..64)、accent_color (0xRRGGBB)、
+ *         control_side = "left"|"right"、control_style = "glyphs"|"traffic_lights"、
+ *         bar_position = "top"|"bottom"、dock_height (0..160)。 */
+static const char *policy_opt_string(lua_State *L, int idx, const char *key)
+{
+    lua_getfield(L, idx, key);
+    const char *s = lua_isstring(L, -1) ? lua_tostring(L, -1) : NULL;
+    /* 返回的指针指向 Lua 栈里的字符串，调用方应在下一次 pop 前用完；
+       这里只做立即比较，所以弹栈前复制到静态缓冲更安全。 */
+    static char buf[24];
+    if (s) {
+        size_t n = strlen(s);
+        if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+        memcpy(buf, s, n);
+        buf[n] = '\0';
+    } else {
+        buf[0] = '\0';
+    }
+    lua_pop(L, 1);
+    return s ? buf : NULL;
+}
+
+static void policy_apply_shell_name(lua_State *L, const char *name)
+{
+    (void)L;
+    if (!name) return;
+    if (strcmp(name, "macos") == 0 || strcmp(name, "mac") == 0 ||
+        strcmp(name, "macOS") == 0) {
+        SkyPolicyApplyPreset(SKY_SHELL_MACOS);
+    } else if (strcmp(name, "windows") == 0 || strcmp(name, "win") == 0 ||
+               strcmp(name, "Windows") == 0) {
+        SkyPolicyApplyPreset(SKY_SHELL_WINDOWS);
+    } else {
+        LuaLog("[desktop] lua: policy: unknown shell '%s' (keep current)\n",
+               name);
+    }
+}
+
+static int sky_set_desktop_policy(lua_State *L)
+{
+    if (lua_isstring(L, 1)) {
+        const char *s = lua_tostring(L, 1);
+        char tmp[24];
+        size_t n = s ? strlen(s) : 0;
+        if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+        if (s) memcpy(tmp, s, n);
+        tmp[n] = '\0';
+        policy_apply_shell_name(L, tmp);
+        return 0;
+    }
+    if (lua_istable(L, 1)) {
+        const char *sh = policy_opt_string(L, 1, "shell");
+        if (sh) policy_apply_shell_name(L, sh);
+
+        const char *bp = policy_opt_string(L, 1, "bar_position");
+        if (bp) {
+            if (strcmp(bp, "top") == 0) g_sky_policy.bar_pos = SKY_BAR_TOP;
+            else if (strcmp(bp, "bottom") == 0) g_sky_policy.bar_pos = SKY_BAR_BOTTOM;
+        }
+        const char *cs = policy_opt_string(L, 1, "control_side");
+        if (cs) {
+            if (strcmp(cs, "left") == 0) g_sky_policy.controls_left = 1;
+            else if (strcmp(cs, "right") == 0) g_sky_policy.controls_left = 0;
+        }
+        const char *ct = policy_opt_string(L, 1, "control_style");
+        if (ct) {
+            if (strcmp(ct, "traffic_lights") == 0 || strcmp(ct, "traffic") == 0)
+                g_sky_policy.control_style = SKY_CTRL_TRAFFIC;
+            else if (strcmp(ct, "glyphs") == 0)
+                g_sky_policy.control_style = SKY_CTRL_GLYPHS;
+        }
+        g_sky_policy.bar_h = (int32_t)clamp_u32(
+            opt_int(L, 1, "bar_height", (lua_Integer)g_sky_policy.bar_h),
+            20u, 64u);
+        g_sky_policy.dock_h = (int32_t)clamp_u32(
+            opt_int(L, 1, "dock_height", (lua_Integer)g_sky_policy.dock_h),
+            0u, 160u);
+        g_sky_policy.accent_rgb =
+            color_field(L, 1, "accent_color", g_sky_policy.accent_rgb);
+        return 0;
+    }
+    if (!lua_isnoneornil(L, 1))
+        return luaL_argerror(L, 1, "expected shell name or policy table");
+    return 0;
+}
+
+static int sky_get_desktop_policy(lua_State *L)
+{
+    lua_newtable(L);
+    lua_pushstring(L, SkyPolicyShellName());
+    lua_setfield(L, -2, "shell");
+    lua_pushstring(L, SkyPolicyBarPosName());
+    lua_setfield(L, -2, "bar_position");
+    lua_pushinteger(L, (lua_Integer)g_sky_policy.bar_h);
+    lua_setfield(L, -2, "bar_height");
+    lua_pushinteger(L, (lua_Integer)g_sky_policy.dock_h);
+    lua_setfield(L, -2, "dock_height");
+    lua_pushstring(L, SkyPolicyControlSideName());
+    lua_setfield(L, -2, "control_side");
+    lua_pushstring(L, SkyPolicyControlStyleName());
+    lua_setfield(L, -2, "control_style");
+    lua_pushinteger(L, (lua_Integer)g_sky_policy.accent_rgb);
+    lua_setfield(L, -2, "accent_color");
+    return 1;
+}
+
 /* 预置给脚本的**壁纸 FrameBuffer 变量**（`wallpaper` / `sky.wallpaper`）：
  *   wallpaper.addr        lightuserdata，ARGB 像素首地址
  *   wallpaper.addr_u64    同地址的整数形式（仅供打印/调试：LuaJIT 的数值是
@@ -395,6 +507,8 @@ static const luaL_Reg kSkyFuncs[] = {
     {"log",               sky_log},
     {"set_window_style",  sky_set_window_style},
     {"get_style",         sky_get_style},
+    {"set_desktop_policy", sky_set_desktop_policy},
+    {"get_desktop_policy", sky_get_desktop_policy},
 
     {"wallpaper_info",    sky_wallpaper_info},
     {"wallpaper_size",    sky_wallpaper_size},
@@ -475,6 +589,16 @@ static void lua_log_style(void)
            (unsigned)g_sky_style.win_shadow_alpha);
 }
 
+static void lua_log_policy(void)
+{
+    LuaLog("[desktop] policy: shell=%s bar=%s bar_h=%d dock_h=%d "
+           "controls=%s style=%s accent=0x%06X\n",
+           SkyPolicyShellName(), SkyPolicyBarPosName(),
+           (int)g_sky_policy.bar_h, (int)g_sky_policy.dock_h,
+           SkyPolicyControlSideName(), SkyPolicyControlStyleName(),
+           (unsigned)g_sky_policy.accent_rgb);
+}
+
 static void lua_log_wallpaper(void)
 {
     /* 回读脚本画出的 framebuffer 实际像素（不是解析配置）。 */
@@ -525,6 +649,7 @@ static int lua_run_config(const char *path, bool allow_fallback)
     }
 
     SkyStyleReset();
+    SkyPolicyReset();
     lua_clear_wallpaper();
 
     g_L = luaL_newstate();
@@ -569,6 +694,7 @@ static int lua_run_config(const char *path, bool allow_fallback)
         LuaLog("[desktop] lua: reload file=%s source=%s\n", use_path, source);
 
     lua_log_style();
+    lua_log_policy();
     lua_log_wallpaper();
     return 0;
 }

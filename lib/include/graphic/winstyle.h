@@ -161,10 +161,46 @@ extern "C" {
 #define SKYWIN_PROTO_SLOTS      24u
 #define SKYWIN_PROTO_PAGE_VA  0x400000UL  /* client fixed .prepad protocol page */
 
+/* [24..26] WM 管理的真实对话框（2026-12 新增；载荷区从 slot 32 开始，占字节
+ * 偏移 256，4 KiB 协议页余量充足）。
+ *   [24] DLG_RESULT  WM -> 客户端: -1 = 取消（Esc/关闭按钮），>=0 = 选中项下标
+ *   [25] DLG_RSEQ    WM -> 客户端: 每关闭一次对话框 +1（release），结果就绪信号
+ *   [26] DLG_STATE   WM -> 客户端: 1 = 对话框当前打开，0 = 已关闭
+ *   [32..] DLG_PAYLOAD 客户端 -> WM: SkyWinDialogRequest（整块按字节拷贝）
+ * 一次对话框的完整生命周期：
+ *   1) 客户端把请求写进载荷区，skywin_send_command(q, SKYWIN_CMD_DIALOG_OPEN, 0)；
+ *   2) WM 分配/复用一个独立的顶层窗口（自己的标题栏、阴影、圆角、关闭按钮，
+ *      居中盖在父窗口上方，模态持有键盘焦点），收到输入后关闭窗口；
+ *   3) WM 先写 DLG_RESULT/STATE，再 ++DLG_RSEQ (release)；客户端等待 RSEQ 变化
+ *      后读取结果。对话框是真正的窗口，不再是画在客户端画布里的浮层。 */
+#define SKYWIN_PROTO_DLG_RESULT   24u
+#define SKYWIN_PROTO_DLG_RSEQ     25u
+#define SKYWIN_PROTO_DLG_STATE    26u
+#define SKYWIN_PROTO_DLG_PAYLOAD  32u   /* slot 下标；字节偏移 = 32 * 8 */
+
+#define SKYWIN_DLG_KIND_LIST      1u    /* 列表选择（Open）        */
+#define SKYWIN_DLG_KIND_CHOICE    2u    /* 确认/分支选择（Close）  */
+#define SKYWIN_DLG_MAX_ITEMS      20u
+#define SKYWIN_DLG_TITLE_LEN      48u
+#define SKYWIN_DLG_MSG_LEN       128u
+#define SKYWIN_DLG_ITEM_LEN       56u
+
+typedef struct SkyWinDialogRequest {
+    uint32_t kind;          /* SKYWIN_DLG_KIND_*                       */
+    uint32_t item_count;    /* 1..SKYWIN_DLG_MAX_ITEMS                 */
+    int32_t  selected;      /* 初始高亮项                              */
+    uint32_t reserved;
+    char     title[SKYWIN_DLG_TITLE_LEN];                 /* 标题栏文字 */
+    char     message[SKYWIN_DLG_MSG_LEN];                 /* 可选的错误提示行 */
+    char     items[SKYWIN_DLG_MAX_ITEMS][SKYWIN_DLG_ITEM_LEN];
+} SkyWinDialogRequest;
+
 #define SKYWIN_CMD_NONE            0u
 #define SKYWIN_CMD_LOAD_LUA        1u  /* arg = /mp/...lua path */
 #define SKYWIN_CMD_RELOAD_DESKTOP  2u  /* no arg: reload /mp/desktop.lua */
 #define SKYWIN_CMD_SPAWN_INSTALLER 3u  /* no arg: open /mp/installer.elf */
+#define SKYWIN_CMD_DIALOG_OPEN     4u  /* 载荷区 = SkyWinDialogRequest */
+#define SKYWIN_CMD_DIALOG_CANCEL   5u  /* 客户端主动取消自己名下的对话框 */
 #define SKYWIN_CMD_ARG_BYTES       32u
 
 /* Client-side helper: publish one command into the WM protocol page.
@@ -189,6 +225,21 @@ static inline void skywin_send_command(volatile uint64_t *q, uint64_t cmd,
     }
     q[SKYWIN_PROTO_CMD] = cmd;
     __atomic_add_fetch(&q[SKYWIN_PROTO_CMD_SEQ], 1u, __ATOMIC_RELEASE);
+}
+
+/* Client-side helper: copy a dialog request into the protocol payload area
+ * (byte offset = SKYWIN_PROTO_DLG_PAYLOAD * 8). The caller follows up with
+ * skywin_send_command(q, SKYWIN_CMD_DIALOG_OPEN, 0). */
+static inline void skywin_dlg_publish(volatile uint64_t *q,
+                                      const SkyWinDialogRequest *req)
+{
+    if (!q || !req)
+        return;
+    const volatile uint8_t *src = (const volatile uint8_t *)req;
+    volatile uint8_t *dst = (volatile uint8_t *)q +
+                            (uintptr_t)(SKYWIN_PROTO_DLG_PAYLOAD * 8u);
+    for (uint32_t i = 0; i < (uint32_t)sizeof(SkyWinDialogRequest); i++)
+        dst[i] = src[i];
 }
 
 

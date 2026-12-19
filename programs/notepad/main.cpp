@@ -10,10 +10,12 @@
 //   Ctrl+O  Open dialog  - file list from /mp/files.index (fallback built in)
 //   Ctrl+W  Close dialog - Save and Close / Discard and Close / Cancel
 //   Ctrl+S  Save the buffer to the current path (default /mp/notes.txt)
-// A dialog is modal: while it is open, text editing keys are ignored and
-// Up/Down/Enter/Esc drive the dialog. Everything is drawn with the same
-// TTF + DrawFillRect primitives as the editor itself; the modal is centered
-// from the *content* geometry, so it stays inside the surface on resize.
+// A dialog is modal: it is a real top-level window owned by the desktop WM
+// (independent title bar, shadow, close button, keyboard/mouse modality),
+// requested through the protocol page (SKYWIN_CMD_DIALOG_OPEN) and awaited
+// synchronously here. This file only builds the request and acts on the
+// returned item index; no modal overlay is painted into the editor canvas.
+// Up/Down/Enter/Esc are handled by the WM while the dialog has input focus.
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -73,10 +75,11 @@ struct NoteIndexEntry {
 
 static NoteIndexEntry g_index[NOTE_MAX_INDEX];
 static int  g_nIndex = 0;
-static int  g_dialog = DLG_NONE;
-static int  g_dlgSel = 0;
-static int  g_dlgScroll = 0;
 static char g_dlgErr[128];
+/* note_dlg_run() 返回后置 1：主循环借此把本地键盘游标同步到 WM 已推进过的
+   reader 位置（对话框模态期间的按键全部丢弃，不能补读成编辑输入）。 */
+static int  g_dlgSync = 0;
+static bool g_needFullRedraw = false;
 
 static const char* const kCloseItems[3] = {
     "Save and Close",
@@ -438,7 +441,7 @@ static void note_load_index(void) {
 }
 
 /* ================================================================== */
-/* dialogs                                                             */
+/* dialogs (WM-owned real windows)                                     */
 /* ================================================================== */
 static void note_statusf(bool is_error, const char* fmt, const char* a,
                          const char* b) {
@@ -475,56 +478,66 @@ static void note_quick_save(void) {
     }
 }
 
-static int note_dlg_item_count(void) {
-    if (g_dialog == DLG_OPEN) return g_nIndex + 1; /* files + Cancel */
-    if (g_dialog == DLG_CLOSE) return 3;
-    return 0;
-}
-
-static const char* note_dlg_item_label(int idx) {
-    if (g_dialog == DLG_OPEN) {
-        if (idx >= 0 && idx < g_nIndex) return g_index[idx].label;
-        return "Cancel";
+static int note_dlg_run(const SkyWinDialogRequest* req) {
+    volatile uint64_t* q = (volatile uint64_t*)SKYWIN_PROTO_PAGE_VA;
+    const uint64_t rseq = __atomic_load_n(&q[SKYWIN_PROTO_DLG_RSEQ],
+                                          __ATOMIC_ACQUIRE);
+    skywin_dlg_publish(q, req);
+    skywin_send_command(q, SKYWIN_CMD_DIALOG_OPEN, nullptr);
+    const uint64_t t0 = note_now_ms();
+    for (;;) {
+        if (__atomic_load_n(&q[SKYWIN_PROTO_DLG_RSEQ], __ATOMIC_ACQUIRE) != rseq)
+            break;
+        if (note_now_ms() - t0 > 15000u) {
+            note_log("[notepad] dialog=timeout\n");
+            g_dlgSync = 1;
+            return -1;
+        }
+        sys_yield();
     }
-    if (g_dialog == DLG_CLOSE && idx >= 0 && idx < 3) return kCloseItems[idx];
-    return "";
+    int64_t res = (int64_t)__atomic_load_n(&q[SKYWIN_PROTO_DLG_RESULT],
+                                           __ATOMIC_ACQUIRE);
+    g_dlgSync = 1;
+    return res < 0 ? -1 : (int)res;
 }
 
-static void note_dlg_begin(int which) {
-    g_dlgErr[0] = '\0';
-    g_dlgSel = 0;
-    g_dlgScroll = 0;
-    if (which == DLG_OPEN) {
-        note_load_index();
-        g_dialog = DLG_OPEN;
-        note_log("[notepad] dialog=open items=%d\n", g_nIndex);
-    } else {
-        g_dialog = DLG_CLOSE;
-        note_log("[notepad] dialog=close\n");
-    }
+static void note_dlg_item(SkyWinDialogRequest* req, const char* text) {
+    if (!req || req->item_count >= SKYWIN_DLG_MAX_ITEMS) return;
+    note_copy(req->items[req->item_count], SKYWIN_DLG_ITEM_LEN, text);
+    req->item_count++;
 }
 
-static void note_dlg_begin_open(void) { note_dlg_begin(DLG_OPEN); }
-static void note_dlg_begin_close(void) { note_dlg_begin(DLG_CLOSE); }
-
-static void note_dlg_activate(int idx) {
-    if (g_dialog == DLG_OPEN) {
-        if (idx < 0 || idx >= g_nIndex) {        /* Cancel */
-            g_dialog = DLG_NONE;
+static void note_open_dialog_flow(void) {
+    note_load_index();
+    note_log("[notepad] dialog=open items=%d\n", g_nIndex);
+    char errmsg[SKYWIN_DLG_MSG_LEN];
+    errmsg[0] = '\0';
+    for (;;) {
+        static SkyWinDialogRequest req;
+        memset(&req, 0, sizeof(req));
+        req.kind = SKYWIN_DLG_KIND_LIST;
+        req.selected = 0;
+        note_copy(req.title, sizeof(req.title), "Open File");
+        if (errmsg[0]) note_copy(req.message, sizeof(req.message), errmsg);
+        for (int i = 0; i < g_nIndex; i++)
+            note_dlg_item(&req, g_index[i].label);
+        note_dlg_item(&req, "Cancel");
+        const int res = note_dlg_run(&req);
+        if (res < 0 || res >= g_nIndex) {
             g_dlgErr[0] = '\0';
             return;
         }
         char err[96];
         bool truncated = false;
         uint64_t nbytes = 0;
-        if (note_load(g_index[idx].path, err, sizeof(err), &truncated,
+        if (note_load(g_index[res].path, err, sizeof(err), &truncated,
                       &nbytes) != 0) {
             snprintf(g_dlgErr, sizeof(g_dlgErr), "Open failed: %s", err);
-            note_log("[notepad] open_failed path=%s\n", g_index[idx].path);
-            return;
+            note_copy(errmsg, sizeof(errmsg), g_dlgErr);
+            note_log("[notepad] open_failed path=%s\n", g_index[res].path);
+            continue;
         }
-        note_set_path(g_index[idx].path);
-        g_dialog = DLG_NONE;
+        note_set_path(g_index[res].path);
         g_dlgErr[0] = '\0';
         note_log("[notepad] opened path=%s bytes=%llu\n", g_path,
                  (unsigned long long)nbytes);
@@ -532,22 +545,34 @@ static void note_dlg_activate(int idx) {
             note_statusf(false, "Opened: %s (truncated)", g_path, "");
         else
             note_statusf(false, "Opened: %s", g_path, "");
+        g_needFullRedraw = true;
         return;
     }
+}
 
-    if (g_dialog == DLG_CLOSE) {
-        if (idx == 1) {                          /* Discard and Close */
+static void note_close_dialog_flow(void) {
+    note_log("[notepad] dialog=close\n");
+    char errmsg[SKYWIN_DLG_MSG_LEN];
+    errmsg[0] = '\0';
+    for (;;) {
+        static SkyWinDialogRequest req;
+        memset(&req, 0, sizeof(req));
+        req.kind = SKYWIN_DLG_KIND_CHOICE;
+        req.selected = 0;
+        note_copy(req.title, sizeof(req.title), "Close Document");
+        if (errmsg[0]) note_copy(req.message, sizeof(req.message), errmsg);
+        for (int i = 0; i < 3; i++) note_dlg_item(&req, kCloseItems[i]);
+        const int res = note_dlg_run(&req);
+        if (res == 1) {                          /* Discard and Close */
             note_log("[notepad] close choice=discard\n");
             note_log("[notepad] len=%llu lines=%d\n",
                      (unsigned long long)note_total_chars(), g_nLines);
             note_log_ttf("exit");
             note_log("[notepad] exit saved=0\n");
             sys_exit(0);
-            return;
         }
-        if (idx != 0) {                          /* Cancel */
+        if (res != 0) {                          /* Cancel / Esc / close X */
             note_log("[notepad] close choice=cancel\n");
-            g_dialog = DLG_NONE;
             g_dlgErr[0] = '\0';
             return;
         }
@@ -558,8 +583,9 @@ static void note_dlg_activate(int idx) {
         uint64_t nbytes = 0;
         if (note_save(path, err, sizeof(err), &nbytes) != 0) {
             snprintf(g_dlgErr, sizeof(g_dlgErr), "Save failed: %s", err);
+            note_copy(errmsg, sizeof(errmsg), g_dlgErr);
             note_log("[notepad] save_failed path=%s\n", path);
-            return;
+            continue;
         }
         if (!g_path[0]) note_set_path(path);
         note_log("[notepad] saved path=%s bytes=%llu\n", g_path,
@@ -569,31 +595,6 @@ static void note_dlg_activate(int idx) {
         note_log_ttf("exit");
         note_log("[notepad] exit saved=1\n");
         sys_exit(0);                             /* WM reaps the window */
-    }
-}
-
-static void note_dlg_key(uint16_t key) {
-    int n = note_dlg_item_count();
-    if (n <= 0) { g_dialog = DLG_NONE; return; }
-    switch (key) {
-    case KBD_KEY_UP:
-        if (g_dlgSel > 0) g_dlgSel--;
-        return;
-    case KBD_KEY_DOWN:
-        if (g_dlgSel < n - 1) g_dlgSel++;
-        return;
-    case '\n':
-    case '\r':
-        note_dlg_activate(g_dlgSel);
-        return;
-    case 0x1B:                                   /* Esc */
-        if (g_dialog == DLG_CLOSE)
-            note_log("[notepad] close choice=cancel\n");
-        g_dialog = DLG_NONE;
-        g_dlgErr[0] = '\0';
-        return;
-    default:
-        return;
     }
 }
 
@@ -634,113 +635,16 @@ static void note_draw_status(FrameBuffer* cb, TTF_Font* font, int32_t lineH,
                   (int32_t)contentW - 16);
 }
 
-static void note_draw_dialog(FrameBuffer* cb, TTF_Font* font, int32_t lineH,
-                             uint32_t contentWArg, uint32_t contentHArg) {
-    if (g_dialog == DLG_NONE) return;
-    int32_t W = (int32_t)contentWArg;
-    int32_t H = (int32_t)contentHArg;
-    if (W < 40 || H < 40) return;
-
-    int32_t n = note_dlg_item_count();
-    if (n <= 0) return;
-
-    int32_t titleH  = lineH + 10;
-    int32_t itemH   = lineH + 6;
-    int32_t footerH = lineH + 8 + (g_dlgErr[0] ? (lineH + 2) : 0);
-
-    int32_t mw = W - 24;
-    if (mw > 460) mw = 460;
-    if (mw < 120) mw = W;
-
-    int32_t maxRows = (H - 12 - titleH - footerH) / itemH;
-    if (maxRows < 1) maxRows = 1;
-    int32_t rows = n < maxRows ? n : maxRows;
-    int32_t mh = titleH + rows * itemH + footerH + 12;
-    if (mh > H - 8) mh = H - 8;
-    if (mh < titleH + footerH + itemH) return;   /* too small to draw safely */
-
-    /* keep selection visible inside the scroll window */
-    if (g_dlgSel < 0) g_dlgSel = 0;
-    if (g_dlgSel >= n) g_dlgSel = n - 1;
-    if (g_dlgSel < g_dlgScroll) g_dlgScroll = g_dlgSel;
-    if (g_dlgSel >= g_dlgScroll + rows) g_dlgScroll = g_dlgSel - rows + 1;
-    if (g_dlgScroll > n - rows) g_dlgScroll = n - rows;
-    if (g_dlgScroll < 0) g_dlgScroll = 0;
-
-    int32_t mx = (W - mw) / 2;
-    int32_t my = (H - mh) / 2;
-    if (mx < 0) mx = 0;
-    if (my < 0) my = 0;
-    if (mx + mw > W) mw = W - mx;
-    if (my + mh > H) mh = H - my;
-
-    /* body + border + title bar */
-    DrawFillRect(cb, (uint64_t)mx, (uint64_t)my, (uint64_t)mw, (uint64_t)mh,
-                 0xFF15151Au);
-    DrawFillRect(cb, (uint64_t)mx, (uint64_t)my, (uint64_t)mw, 1, 0xFF4A4A55u);
-    DrawFillRect(cb, (uint64_t)mx, (uint64_t)(my + mh - 1), (uint64_t)mw, 1,
-                 0xFF4A4A55u);
-    DrawFillRect(cb, (uint64_t)mx, (uint64_t)my, 1, (uint64_t)mh, 0xFF4A4A55u);
-    DrawFillRect(cb, (uint64_t)(mx + mw - 1), (uint64_t)my, 1, (uint64_t)mh,
-                 0xFF4A4A55u);
-    DrawFillRect(cb, (uint64_t)(mx + 1), (uint64_t)(my + 1),
-                 (uint64_t)(mw - 2), (uint64_t)titleH, 0xFF26262Au);
-    DrawFillRect(cb, (uint64_t)(mx + 1), (uint64_t)(my + 1 + titleH),
-                 (uint64_t)(mw - 2), 1, 0xFF3D3D44u);
-
-    const char* title = (g_dialog == DLG_OPEN) ? "Open File" : "Close Document";
-    note_text_fit(cb, font, mx + 10, my + 5, title, 0xFFECECECu, mw - 20);
-
-    /* list */
-    for (int32_t r = 0; r < rows; r++) {
-        int32_t idx = g_dlgScroll + r;
-        if (idx >= n) break;
-        int32_t iy = my + 1 + titleH + 4 + r * itemH;
-        if (iy + itemH > my + mh - footerH) break;
-        if (idx == g_dlgSel) {
-            DrawFillRect(cb, (uint64_t)(mx + 8), (uint64_t)iy,
-                         (uint64_t)(mw - 16), (uint64_t)itemH, 0xFF34343Cu);
-            DrawFillRect(cb, (uint64_t)(mx + 8), (uint64_t)iy, 3,
-                         (uint64_t)itemH, 0xFF60CDFFu);
-        }
-        note_text_fit(cb, font, mx + 18, iy + 2, note_dlg_item_label((int)idx),
-                      (idx == g_dlgSel) ? 0xFFFFFFFFu : 0xFFD0D0D8u, mw - 36);
-    }
-
-    /* scroll hint when the list does not fit */
-    if (n > rows && mw >= 140) {
-        char cnt[32];
-        snprintf(cnt, sizeof(cnt), "%d-%d/%d", (int)(g_dlgScroll + 1),
-                 (int)(g_dlgScroll + rows), (int)n);
-        note_text_fit(cb, font, mx + mw - 8 - 72, my + 5, cnt, 0xFF9A9AA5u, 64);
-    }
-
-    /* error line (only one, keeps the modal inside the surface) */
-    if (g_dlgErr[0]) {
-        note_text_fit(cb, font, mx + 10, my + mh - footerH - lineH - 2,
-                      g_dlgErr, 0xFFFF8A8Au, mw - 20);
-    }
-
-    /* footer hints */
-    const char* hint = (g_dialog == DLG_OPEN)
-        ? "Up/Down: select   Enter: open   Esc: cancel"
-        : "Up/Down: select   Enter: confirm   Esc: cancel";
-    note_text_fit(cb, font, mx + 10, my + mh - lineH - 5, hint, 0xFF9A9AA5u,
-                  mw - 20);
-}
-
 /* ================================================================== */
-/* key dispatch (editor vs modal)                                      */
+/* key dispatch                                                        */
 /* ================================================================== */
 static void note_handle_key(uint16_t key, uint8_t mods) {
-    if (g_dialog != DLG_NONE) { note_dlg_key(key); return; }
-
     if (note_ctrl_held(mods)) {
         /* Ctrl+Alt+* 是 desktop 的全局快捷键（Settings/Notepad/Installer）；
          * 客户端必须忽略，否则 Notepad 会把 Ctrl+Alt+S 误当成 Ctrl+S 保存。 */
         if (note_alt_held(mods)) return;
-        if (key == 'o' || key == 'O') { note_dlg_begin_open(); return; }
-        if (key == 'w' || key == 'W') { note_dlg_begin_close(); return; }
+        if (key == 'o' || key == 'O') { note_open_dialog_flow(); return; }
+        if (key == 'w' || key == 'W') { note_close_dialog_flow(); return; }
         if (key == 's' || key == 'S') { note_quick_save(); return; }
         return;   /* consume other Ctrl combos so they never insert text */
     }
@@ -834,9 +738,9 @@ int main() {
             if (g_lines[i][0])
                 TTF_DrawText(&cb, font, PAD_X, y, g_lines[i], INK);
         }
-        if (g_dialog == DLG_NONE) {
-            /* caret: a 2 px bar at the pixel width of the prefix text.
-               只在它所在的行带被重绘时补画 (旧光标已被同一带的清屏擦掉)。 */
+        /* caret: a 2 px bar at the pixel width of the prefix text.
+           只在它所在的行带被重绘时补画 (旧光标已被同一带的清屏擦掉)。 */
+        {
             char prefix[NOTE_MAX_COLS];
             int n = g_curCol;
             if (n < 0) n = 0;
@@ -856,18 +760,12 @@ int main() {
         if (sy < y1 && sy + lineH + 1 > y0)
             note_draw_status(&cb, font, lineH, contentW, contentH);
 
-        /* 帧提交: 曾经这里从不递增, 打完字只能等 2Hz 任务栏时钟 (500ms)
-           兜底, 实测按键->上屏 p50 414ms / p99 448ms。现在提交必须发生在
-           **全部**像素写入之后 (含模态层): 局部重绘 (打字) 以 commit=true
-           在这里就地提交; render_full() 以 commit=false 绘制底图, 把提交
-           推迟到 note_draw_dialog() 画完模态层之后, 再调用 commit_frame()。
-           release 语义保证这些像素写入先于 OUT_SEQ 对 WM 可见。 */
+        /* 帧提交必须发生在全部像素写入之后。 */
         if (commit) commit_frame();
     };
     auto render_full = [&]() {
         render_band(0, (int32_t)contentH, false);
-        note_draw_dialog(&cb, font, lineH, contentW, contentH);
-        commit_frame();   /* 帧提交必须在所有像素（含模态层）写完之后 */
+        commit_frame();
     };
 
     /* 输入延迟样本 (每 32 个按键批次汇总一次 p50/p99 到串口) */
@@ -916,7 +814,6 @@ int main() {
         /* 变化前的光标/行数/弹窗态: 决定局部重绘的行带 */
         const int prevCurLine = g_curLine;
         const int prevNLines  = g_nLines;
-        const int prevDialog  = g_dialog;
         const bool hadStatus  = (g_status[0] != 0);
         /* Focus gate: only the focused notepad edits text; a non-focused
            instance still drains the ring below. */
@@ -931,6 +828,19 @@ int main() {
                 }
                 note_handle_key(e.key, e.mods);
                 keyChanged = true;
+                if (g_dlgSync) {
+                    /* WM 对话框关闭时已把本客户端 reader 游标推进到 head；
+                       丢弃旧快照里的剩余按键，重新对齐本地游标。 */
+                    g_dlgSync = 0;
+                    uint64_t p = (kbdSlot >= 0)
+                                     ? kbd_reader_pos(kbd, kbdSlot)
+                                     : __atomic_load_n(&kbd->head,
+                                                       __ATOMIC_ACQUIRE);
+                    cursor = kbd_reader_resync(kbd, p);
+                    h = __atomic_load_n(&kbd->head, __ATOMIC_ACQUIRE);
+                    if (cursor >= h) { cursor = h; break; }
+                    continue;
+                }
             }
             cursor++;
         }
@@ -944,10 +854,11 @@ int main() {
             const bool statusVisible = (g_status[0] != 0) || hadStatus;
             const uint64_t t0 = keyChanged ? tFirstKey : sky_rdtsc();
             const uint64_t tr0 = sky_rdtsc();      /* 纯绘制耗时起点 */
-            if (SKY_FULL_REDRAW) {
+            if (g_needFullRedraw) {
+                g_needFullRedraw = false;
+                render_full();               /* 打开新文件/换缓冲区后整页重画 */
+            } else if (SKY_FULL_REDRAW) {
                 render_full();               /* A/B: 优化前的整页重绘 */
-            } else if (g_dialog != DLG_NONE || prevDialog != DLG_NONE) {
-                render_full();               /* 模态层: 必须整页重绘 */
             } else if (g_nLines != prevNLines) {
                 /* 行数变了 (Enter / 行首退格 / Delete 合并行): 从最早变化的
                    那一行一直重画到文本区末尾 —— 下面的行整体位移了。 */

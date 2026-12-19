@@ -33,6 +33,7 @@
 #include <base/font/ttf/ttf.h>
 #include <graphic/winstyle.h>
 #include "sky_style.h"
+#include "sky_policy.h"
 
 #define PAGE_SIZE    4096UL
 #define SHARE_FLAGS  7UL
@@ -113,23 +114,54 @@ static inline uint32_t sky_title_fill(int32_t by, int32_t TH) {
     return (r << 16) | (g << 8) | b;
 }
 
-/* Stamp the three Win11 caption glyphs (minimize / maximize-or-restore /
-   close), right-aligned inside a body whose top-left within the tightly
-   packed surface is (bx0,by0) and whose width is bodyW. Shared by the fixed
-   normal chrome (rounded shadow surface) and the full-work-area maximized
-   chrome, so their click hit-areas can never drift apart. maximized != 0 draws
-   the two overlapping boxes "restore" glyph on the middle button. */
+/* Solid disc for macOS traffic lights (DrawCircle in fb.c only outlines). */
+static void sky_fill_disc(FrameBuffer* s, int32_t cx, int32_t cy, int32_t r,
+                          uint32_t color) {
+    for (int32_t dy = -r; dy <= r; dy++) {
+        int32_t span = r * r - dy * dy;
+        if (span < 0) continue;
+        int32_t dx = (int32_t)__builtin_sqrtf((float)span);
+        DrawFillRect(s, (uint64_t)(cx - dx), (uint64_t)(cy + dy),
+                     (uint64_t)(2 * dx + 1), 1u, color);
+    }
+}
+
+/* Stamp the three caption controls (minimize / maximize-or-restore / close)
+   inside a body whose top-left within the tightly packed surface is (bx0,by0)
+   and whose width is bodyW. Geometry comes from SkyCtrlRect() so the painter
+   and the WM hit-tests share one source of truth: Win11 right-aligned glyphs
+   or macOS left-aligned traffic lights, chosen by the shell policy. */
 void SkyPaintCaptionIcons(FrameBuffer* s, int32_t bx0, int32_t by0,
                           int32_t bodyW, int32_t titleH, int maximized) {
-    const int32_t bw = (int32_t)SKYWIN_BTN_W;
     const int32_t cy = by0 + titleH / 2;
 
-    /* minimize: one horizontal rule centred in [B-3BTN, B-2BTN) */
-    int32_t cx = bx0 + (int32_t)SKYWIN_BTN_MIN_L((uint32_t)bodyW) + bw / 2;
+    if (g_sky_policy.control_style == SKY_CTRL_TRAFFIC) {
+        /* macOS traffic lights: close=red, minimize=yellow, maximize=green. */
+        static const uint32_t kLight[3] = {
+            0xFFFEBC2Eu,   /* which 0 = minimize */
+            0xFF28C840u,   /* which 1 = maximize */
+            0xFFFF5F57u,   /* which 2 = close    */
+        };
+        for (int which = 0; which < 3; which++) {
+            int32_t rx = 0, rw = 0;
+            SkyCtrlRect(bodyW, which, &rx, &rw);
+            const int32_t cx = bx0 + rx + rw / 2;
+            sky_fill_disc(s, cx, cy, 6, kLight[which]);
+        }
+        return;
+    }
+
+    int32_t rx = 0, rw = 0;
+    const int32_t bw = (int32_t)SKYWIN_BTN_W;
+
+    /* minimize: one horizontal rule centred in the button */
+    SkyCtrlRect(bodyW, 0, &rx, &rw);
+    int32_t cx = bx0 + rx + bw / 2;
     DrawLine(s, cx - 5, cy, cx + 5, cy, SkyRGBClose());
 
     /* maximize / restore: hollow square, or two overlapping squares */
-    cx = bx0 + (int32_t)SKYWIN_BTN_MAX_L((uint32_t)bodyW) + bw / 2;
+    SkyCtrlRect(bodyW, 1, &rx, &rw);
+    cx = bx0 + rx + bw / 2;
     if (maximized) {
         DrawRect(s, cx - 2, cy - 8, 7, 7, SkyRGBClose());    /* rear box  */
         DrawRect(s, cx - 5, cy - 5, 10, 10, SkyRGBClose());  /* front box */
@@ -137,22 +169,96 @@ void SkyPaintCaptionIcons(FrameBuffer* s, int32_t bx0, int32_t by0,
         DrawRect(s, cx - 5, cy - 5, 10, 10, SkyRGBClose());
     }
 
-    /* close: a cross centred in the right-most button */
-    cx = bx0 + (int32_t)SKYWIN_BTN_CLOSE_L((uint32_t)bodyW) + bw / 2;
+    /* close: a cross centred in the close button */
+    SkyCtrlRect(bodyW, 2, &rx, &rw);
+    cx = bx0 + rx + bw / 2;
     DrawLine(s, cx - 5, cy - 5, cx + 5, cy + 5, SkyRGBClose());
     DrawLine(s, cx + 5, cy - 5, cx - 5, cy + 5, SkyRGBClose());
 }
+
+/* Dialog caption control: only the close button (a red traffic light in
+   macOS mode, the usual cross in Windows mode). */
+static void sky_paint_dialog_close(FrameBuffer* s, int32_t bx0, int32_t by0,
+                                   int32_t bodyW, int32_t titleH) {
+    int32_t rx = 0, rw = 0;
+    SkyCtrlRect(bodyW, 2, &rx, &rw);
+    const int32_t cx = bx0 + rx + rw / 2;
+    const int32_t cy = by0 + titleH / 2;
+    if (g_sky_policy.control_style == SKY_CTRL_TRAFFIC) {
+        sky_fill_disc(s, cx, cy, 6, 0xFFFF5F57u);
+    } else {
+        DrawLine(s, cx - 5, cy - 5, cx + 5, cy + 5, SkyRGBClose());
+        DrawLine(s, cx + 5, cy - 5, cx - 5, cy + 5, SkyRGBClose());
+    }
+}
+
+/* Caption text placement follows the pointer policy: Win11 keeps the title
+   left-aligned after the border; macOS centres it inside the title bar. */
+static void sky_paint_title(FrameBuffer* wb, int32_t bx0, int32_t by0,
+                            int32_t bodyW, int32_t titleH, const char* title) {
+    int32_t tx = bx0 + 14;
+    if (g_sky_policy.controls_left) {
+        int32_t len = 0;
+        while (title && title[len]) len++;
+        int32_t tw = len * 9;               /* 22px serif ≈ 9px per glyph */
+        tx = bx0 + (bodyW - tw) / 2;
+        if (tx < bx0 + 72) tx = bx0 + 72;   /* keep clear of traffic lights */
+    }
+    TTF_Font* font = console_font();
+    if (font)
+        TTF_DrawText(wb, font, tx, by0 + (titleH - 22) / 2,
+                     title ? title : "", SkyRGBInk());
+}
+
+void sky_paint_chrome_impl(FrameBuffer *wb, int32_t surfW, int32_t surfH,
+                           int32_t bodyW, int32_t bodyH, int restoreGlyph,
+                           const char* title, uint32_t paperRGB,
+                           int dialogOnlyClose);
 
 /* Rasterize the modern rounded/shadowed chrome for a body of bodyW x bodyH
    placed at (M,M) inside a surface whose scanline pitch is surfW and whose
    painted height is surfH. The fixed normal surface passes the tightly-packed
    SKYWIN_SURF_* size; the WM runtime resize surface passes a fixed maximum
    pitch and only the current body height, so a resized window keeps the exact
-   same Win11 look (pixels right/below the body stay alpha 0 and are skipped by
-   the compositor). restoreGlyph selects the two-box "restore" caption icon. */
+   same look (pixels right/below the body stay alpha 0 and are skipped by the
+   compositor). restoreGlyph selects the two-box "restore" caption icon.
+   Title/control placement comes from the shell policy (sky_policy.h). */
 void SkyPaintChromeSized(FrameBuffer *wb, int32_t surfW, int32_t surfH,
                          int32_t bodyW, int32_t bodyH, int restoreGlyph,
                          const char* title, uint32_t paperRGB) {
+    sky_paint_chrome_impl(wb, surfW, surfH, bodyW, bodyH, restoreGlyph,
+                          title, paperRGB, 0);
+}
+
+/* Dialog chrome: same rounded/shadowed body, but only ONE caption control
+   (close). The dialog window is a real WM window, so it needs its own frame;
+   it simply carries no minimize/maximize buttons. */
+void SkyPaintDialogChrome(FrameBuffer *wb, int32_t surfW, int32_t surfH,
+                          int32_t bodyW, int32_t bodyH,
+                          const char* title, uint32_t paperRGB) {
+    sky_paint_chrome_impl(wb, surfW, surfH, bodyW, bodyH, 0,
+                          title, paperRGB, 1);
+}
+
+/* Maximized console surface: opaque, fills its whole surface (no shadow
+   margin), body top-left at (0,0). Follows the same policy for title align
+   and caption controls as the normal rounded chrome. */
+void SkyPaintMaximizedChrome(FrameBuffer* wb, int32_t w, int32_t h,
+                             const char* title) {
+    const int32_t TH = (int32_t)SKYWIN_TITLE_H;
+    DrawFillRect(wb, 0, 0, (uint64_t)w, (uint64_t)TH, SkyRGBTitle());
+    DrawFillRect(wb, 0, (uint64_t)TH, (uint64_t)w, (uint64_t)(h - TH),
+                 SkyRGBPaper());
+    DrawFillRect(wb, 0, (uint64_t)(TH - 1), (uint64_t)w, 1u,
+                 SkyRGBSeparator());
+    sky_paint_title(wb, 0, 0, w, TH, title);
+    SkyPaintCaptionIcons(wb, 0, 0, w, TH, 1);
+}
+
+void sky_paint_chrome_impl(FrameBuffer *wb, int32_t surfW, int32_t surfH,
+                           int32_t bodyW, int32_t bodyH, int restoreGlyph,
+                           const char* title, uint32_t paperRGB,
+                           int dialogOnlyClose) {
     const int32_t SW = surfW;
     const int32_t SH = surfH;
     const int32_t M  = (int32_t)SKYWIN_SHADOW;
@@ -230,14 +336,15 @@ void SkyPaintChromeSized(FrameBuffer *wb, int32_t surfW, int32_t surfH,
         }
     }
 
-    /* 4) caption glyph, left-aligned and vertically centred in the bar */
-    TTF_Font *font = console_font();
-    if (font)
-        TTF_DrawText(wb, font, M + 14, M + (TH - 22) / 2,
-                     title ? title : "", SkyRGBInk());
+    /* 4) caption glyph, placed according to the shell policy */
+    sky_paint_title(wb, M, M, bodyW, TH, title);
 
-    /* 5) caption glyphs: minimize / maximize / close, right-aligned */
-    SkyPaintCaptionIcons(wb, M, M, bodyW, TH, restoreGlyph);
+    /* 5) caption controls: Win11 min/max/close glyphs, macOS traffic lights,
+       or the dialog's single close control. */
+    if (dialogOnlyClose)
+        sky_paint_dialog_close(wb, M, M, bodyW, TH);
+    else
+        SkyPaintCaptionIcons(wb, M, M, bodyW, TH, restoreGlyph);
 }
 
 /* Spawn a windowed userspace app and hand it an ARGB surface (chrome painted

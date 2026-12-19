@@ -32,7 +32,9 @@
 static const char kThemesIndex[] =
     "Aurora|/mp/theme_aurora.lua\n"
     "Ember|/mp/theme_ember.lua\n"
-    "Mint|/mp/theme_mint.lua\n";
+    "Mint|/mp/theme_mint.lua\n"
+    "macOS|/mp/theme_macos.lua\n"
+    "Windows|/mp/theme_windows.lua\n";
 
 /* Aurora：0x102040 -> 0x7A2F6E 线性渐变 + 极光带 + 星点；圆角 14。 */
 static const char kThemeAurora[] = R"LUA_AURORA(
@@ -191,13 +193,107 @@ sky.set_window_style{
 sky.log("theme: mint window style applied")
 )LUA_MINT";
 
+/* macOS 形态：深蓝紫渐变壁纸 + 顶栏/底部程序坞/左侧红绿灯控制键策略。 */
+static const char kThemeMacos[] = R"LUA_MACOS(
+-- SkylineSystem theme "macOS" (installed by /mp/installer.elf)
+-- 桌面策略由 Lua 脚本配置：顶栏 + 程序坞 + 左侧红绿灯控制键。
+local fb = wallpaper
+local w, h = fb.width, fb.height
+local top, bottom = 0x141B33, 0x4A2A5C
+local tr, tg, tb = bit.band(bit.rshift(top, 16), 0xFF), bit.band(bit.rshift(top, 8), 0xFF), bit.band(top, 0xFF)
+local br, bg, bb = bit.band(bit.rshift(bottom, 16), 0xFF), bit.band(bit.rshift(bottom, 8), 0xFF), bit.band(bottom, 0xFF)
+local den = (h > 1) and (h - 1) or 1
+for y = 0, h - 1 do
+    local t = y / den
+    local r = math.floor(tr + (br - tr) * t + 0.5)
+    local g = math.floor(tg + (bg - tg) * t + 0.5)
+    local b = math.floor(tb + (bb - tb) * t + 0.5)
+    fb.hline(0, y, w, bit.bor(bit.lshift(r, 16), bit.lshift(g, 8), b))
+end
+
+-- 柔光：左上冷蓝、右下暖紫
+fb.glow(math.floor(0.22 * w), math.floor(0.24 * h), math.floor(0.55 * w), 0x3C7BFF, 34)
+fb.glow(math.floor(0.82 * w), math.floor(0.74 * h), math.floor(0.50 * w), 0xFF5AA0, 24)
+
+-- 山脊剪影：底部几道深色弧形条带
+for i = 0, 3 do
+    local base = h - 150 + i * 26
+    local shade = 0x10162C + i * 0x040810
+    if base > 0 then
+        fb.rect(0, base, w, 26, shade)
+    end
+end
+
+sky.log("theme: macos wallpaper painted (top=0x141B33 bottom=0x4A2A5C)")
+sky.set_desktop_policy{ shell = "macos" }
+sky.set_window_style{
+    corner_radius = 12,
+    title_color = 0x2B2B33,
+    border_color = 0x6A6A78,
+    separator_color = 0x3A3A44,
+    paper_color = 0x1B1B20,
+    ink_color = 0xF2F2F7,
+    close_color = 0xDCDCE4,
+    shadow_alpha = 70,
+}
+sky.log("theme: macos window style applied")
+)LUA_MACOS";
+
+/* Windows 形态：Fluent 蓝渐变壁纸 + 底部任务栏/右侧字符控制键策略。 */
+static const char kThemeWindows[] = R"LUA_WINDOWS(
+-- SkylineSystem theme "Windows" (installed by /mp/installer.elf)
+-- 桌面策略由 Lua 脚本配置：底部任务栏 + 右侧字符控制键。
+local fb = wallpaper
+local w, h = fb.width, fb.height
+local top, bottom = 0x0B2A5E, 0x2D7BD0
+local tr, tg, tb = bit.band(bit.rshift(top, 16), 0xFF), bit.band(bit.rshift(top, 8), 0xFF), bit.band(top, 0xFF)
+local br, bg, bb = bit.band(bit.rshift(bottom, 16), 0xFF), bit.band(bit.rshift(bottom, 8), 0xFF), bit.band(bottom, 0xFF)
+local den = (h > 1) and (h - 1) or 1
+for y = 0, h - 1 do
+    local t = y / den
+    local r = math.floor(tr + (br - tr) * t + 0.5)
+    local g = math.floor(tg + (bg - tg) * t + 0.5)
+    local b = math.floor(tb + (bb - tb) * t + 0.5)
+    fb.hline(0, y, w, bit.bor(bit.lshift(r, 16), bit.lshift(g, 8), b))
+end
+
+-- Fluent 花瓣：中心偏左的对称弧面块 + 柔光
+fb.glow(math.floor(0.50 * w), math.floor(0.48 * h), math.floor(0.52 * w), 0x7CC4FF, 24)
+for i = 0, 3 do
+    local bw = math.floor(w * 0.16)
+    local bh = math.floor(h * 0.34)
+    local cx = math.floor(w * 0.5) - bw
+    local cy = math.floor(h * 0.30) + i * 18
+    if cy + bh < h then
+        fb.rect(cx + i * 10, cy, bw, bh, 0x2C6BB8)
+        fb.rect(cx + bw + 20 - i * 10, cy, bw, bh, 0x4A8FDB)
+    end
+end
+
+sky.log("theme: windows wallpaper painted (top=0x0B2A5E bottom=0x2D7BD0)")
+sky.set_desktop_policy{ shell = "windows" }
+sky.set_window_style{
+    corner_radius = 12,
+    title_color = 0x1F1F27,
+    border_color = 0x5A5A68,
+    separator_color = 0x35353F,
+    paper_color = 0x0F0F12,
+    ink_color = 0xECECF2,
+    close_color = 0xDCDCE6,
+    shadow_alpha = 80,
+}
+sky.log("theme: windows window style applied")
+)LUA_WINDOWS";
+
 /* Notepad 的 Open 对话框文件索引：显示名|/mp/路径。 */
 static const char kFilesIndex[] =
     "desktop.lua|/mp/desktop.lua\n"
     "Aurora theme|/mp/theme_aurora.lua\n"
     "Ember theme|/mp/theme_ember.lua\n"
     "Mint theme|/mp/theme_mint.lua\n"
-    "notes.txt|/mp/notes.txt\n";
+    "notes.txt|/mp/notes.txt\n"
+    "macOS theme|/mp/theme_macos.lua\n"
+    "Windows theme|/mp/theme_windows.lua\n";
 
 static const char kNotes[] =
     "SkylineSystem notes\n"
@@ -224,6 +320,8 @@ static const Resource kResources[] = {
     { "/mp/theme_aurora.lua", kThemeAurora },
     { "/mp/theme_ember.lua", kThemeEmber },
     { "/mp/theme_mint.lua", kThemeMint },
+    { "/mp/theme_macos.lua", kThemeMacos },
+    { "/mp/theme_windows.lua", kThemeWindows },
     { "/mp/files.index", kFilesIndex },
     { "/mp/notes.txt", kNotes },
 };

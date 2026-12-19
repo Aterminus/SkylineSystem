@@ -67,6 +67,9 @@ public:
     /* 永远要重画的屏幕行带 (任务栏): 壁纸缓冲被 wm_draw_taskbar 就地改写的
        区域。其它行在"没有内容窗口覆盖"时可以被跳过 —— 见 ComposeRangeToBack。 */
     void SetDynamicRows(int32_t y0, int32_t y1);
+    /* 第二条动态行带 (macOS 形态: 顶栏与底部程序坞带分处屏幕两端，
+       单一连续带覆盖不到两处，需要两段独立行带)。 */
+    void SetDynamicRows2(int32_t y0, int32_t y1);
 
     /* 扫描出锁: 光标线程与主线程(合成/注册表变更) 互斥。
        只有"会写扫描出缓冲或遍历图层/窗口链表"的入口需要拿它。 */
@@ -167,6 +170,7 @@ private:
        以及"必须整帧重画"的一次性标志 (初始化 / 换壁纸 / 降级)。 */
     uint32_t         cov_y0_, cov_y1_;
     int32_t          dyn_y0_, dyn_y1_;   /* 永远重画的行带 (任务栏) */
+    int32_t          dyn2_y0_, dyn2_y1_; /* 第二条动态行带 (macOS 顶栏/坞) */
     uint8_t          force_full_;
 
 };

@@ -9,6 +9,7 @@
 #include <graphic/basicdraw.hpp>
 #include <graphic/winstyle.h>
 #include "sky_style.h"
+#include "sky_policy.h"
 #include "lua_glue.h"
 #include <graphic/flanterm.h>
 #include <graphic/kbdshare.h>
@@ -38,6 +39,12 @@ void SkyPaintCaptionIcons(FrameBuffer* s, int32_t bx0, int32_t by0,
 void SkyPaintChromeSized(FrameBuffer* s, int32_t surfW, int32_t surfH,
                          int32_t bodyW, int32_t bodyH, int restoreGlyph,
                          const char* title, uint32_t paperRGB);
+/* Dialog chrome (single close control) + opaque maximized chrome, loader.cpp */
+void SkyPaintDialogChrome(FrameBuffer* s, int32_t surfW, int32_t surfH,
+                          int32_t bodyW, int32_t bodyH,
+                          const char* title, uint32_t paperRGB);
+void SkyPaintMaximizedChrome(FrameBuffer* s, int32_t w, int32_t h,
+                             const char* title);
 
 /* Pointer shape for an edge-resize direction bitmask (bit0 L,1 R,2 T,3 B):
    corners get the diagonal double-arrow, pure edges the axis-aligned one. */
@@ -170,19 +177,29 @@ static void wm_console_release(SkyWinPlacement* pl) {
     pl->proto     = 0;
 }
 
-struct WmDateTime { int year, month, day, hh, mm; };
+struct WmDateTime { int year, month, day, hh, mm, wday; };
 
 /* Integer source-over used for the taskbar's acrylic darkening. */
-static inline uint32_t wm_acrylic_pixel(uint32_t wallpaper) {
-    const uint32_t k  = SKY_ACRYLIC_KEEP;
+static inline uint32_t wm_acrylic_mix(uint32_t wallpaper, uint32_t base_rgb,
+                                      uint32_t k) {
     const uint32_t ik = 255u - k;
     uint32_t wr = (wallpaper >> 16) & 0xFF, wg = (wallpaper >> 8) & 0xFF, wb = wallpaper & 0xFF;
-    uint32_t br = (SKY_ACRYLIC_BASE >> 16) & 0xFF,
-             bg = (SKY_ACRYLIC_BASE >> 8)  & 0xFF, bb = SKY_ACRYLIC_BASE & 0xFF;
+    uint32_t br = (base_rgb >> 16) & 0xFF,
+             bg = (base_rgb >> 8)  & 0xFF, bb = base_rgb & 0xFF;
     uint32_t r = (wr * k + br * ik) / 255u;
     uint32_t g = (wg * k + bg * ik) / 255u;
     uint32_t b = (wb * k + bb * ik) / 255u;
     return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static inline uint32_t wm_acrylic_pixel(uint32_t wallpaper) {
+    return wm_acrylic_mix(wallpaper, SKY_ACRYLIC_BASE, SKY_ACRYLIC_KEEP);
+}
+
+/* 按当前外壳策略取亚克力像素（Windows 用固定 Win11 基色，macOS 用策略里
+   的栏色/保留率）。 */
+static inline uint32_t wm_shell_acrylic_pixel(uint32_t wallpaper) {
+    return wm_acrylic_mix(wallpaper, g_sky_policy.bar_rgb, g_sky_policy.bar_keep);
 }
 
 /* Paint the bottom taskbar straight into the wallpaper bitmap (bottom-most
@@ -261,17 +278,31 @@ static Window     g_startWin;                 /* 全局零初始化 */
 static CompLayer* g_startLayer   = nullptr;
 static uint32_t*  g_startSurf    = nullptr;
 
+/* 开始菜单的锚点由外壳策略决定：Windows 任务栏在底部 -> 菜单从开始按钮上方
+   弹出；macOS 菜单栏在顶部 -> 菜单从 "Skyline" 菜单项下方展开。 */
 static inline void start_menu_geom(uint32_t H, uint32_t barH,
                                    int32_t* x, int32_t* y) {
+    (void)barH;
     *x = SKY_START_MENU_X;
-    *y = (int32_t)H - (int32_t)barH - SKY_START_MENU_H - 8;
+    if (g_sky_policy.bar_pos == SKY_BAR_TOP) {
+        *y = g_sky_policy.bar_h + 6;
+    } else {
+        *y = (int32_t)H - g_sky_policy.bar_h - SKY_START_MENU_H - 8;
+    }
     if (*y < 8) *y = 8;
+    if (*y + (int32_t)SKY_START_MENU_H > (int32_t)H - 8)
+        *y = (int32_t)H - SKY_START_MENU_H - 8;
 }
 
 static inline bool start_btn_hit(int32_t mx, int32_t my,
                                  uint32_t H, uint32_t barH) {
+    (void)barH;
+    if (g_sky_policy.bar_pos == SKY_BAR_TOP) {
+        return mx >= 8 && mx < 96 &&
+               my >= 0 && my < g_sky_policy.bar_h;
+    }
     return mx >= SKY_START_BTN_X && mx < SKY_START_BTN_X + SKY_START_BTN_W &&
-           my >= (int32_t)H - (int32_t)barH && my < (int32_t)H;
+           my >= (int32_t)H - g_sky_policy.bar_h && my < (int32_t)H;
 }
 
 /* 命中菜单项返回下标 [0, SKY_START_ITEMS)，否则 -1。About 页面没有条目。 */
@@ -402,6 +433,23 @@ static int tb_layout(TBRect* r, int cap, int consoleHidden, int consoleMinimized
 /* 任务栏最左侧的开始按钮。四格窗口标记用方块画，不依赖字体（缺字体时
    按钮仍可点、状态仍可辨）。打开时边框用 accent 高亮。 */
 static void wm_draw_start_button(FrameBuffer* lb, uint32_t H, uint32_t barH) {
+    if (g_sky_policy.bar_pos == SKY_BAR_TOP) {
+        /* macOS 菜单栏最左：强调色小圆点 + "Skyline" 菜单标题；打开时高亮。 */
+        const int32_t bh = g_sky_policy.bar_h;
+        const int32_t x = 8, y = 2, w = 88, h = bh - 4;
+        if (g_startOpen) {
+            BasicDraw b(lb);
+            b.DrawRoundedRect(x, y, w, h, 6, 0x403F3F52u, true);
+        }
+        BasicDraw b(lb);
+        const uint32_t acc = 0xFF000000u | (g_sky_policy.accent_rgb & 0xFFFFFFu);
+        b.DrawRoundedRect((uint64_t)(x + 10), (uint64_t)(bh / 2 - 4),
+                          8, 8, 4, acc, true);
+        TTF_Font* f = console_font();
+        if (f) TTF_DrawText(lb, f, x + 24, (bh - 22) / 2, "Skyline", 0xFFF2F2F7u);
+        return;
+    }
+    (void)H;
     const int32_t x = SKY_START_BTN_X;
     const int32_t y = (int32_t)H - (int32_t)barH + 7;
     const int32_t h = (int32_t)barH - 14;
@@ -445,7 +493,7 @@ static void wm_paint_start_menu(uint32_t H, uint32_t barH) {
     TTF_Font* f = console_font();
     const uint32_t INK    = 0xFFE9E9EFu;
     const uint32_t DIM    = 0xFF9AA0A8u;
-    const uint32_t ACCENT = 0xFF60CDFFu;
+    const uint32_t ACCENT = 0xFF000000u | (g_sky_policy.accent_rgb & 0xFFFFFFu);
     const uint32_t SEP    = 0xFF343A45u;
     const uint32_t HILITE = 0xFF2B3644u;
     const uint32_t WARN   = 0xFFF0C674u;
@@ -517,9 +565,9 @@ static uint32_t tb_app_color(int32_t id) {
     return kPal[(uint32_t)id % (sizeof(kPal) / sizeof(kPal[0]))];
 }
 
-static void wm_draw_taskbar(uint32_t* wall, const uint32_t* cleanBar,
-                            uint32_t W, uint32_t H, int appState,
-                            const WmDateTime* dt, bool haveClock) {
+static void wm_draw_windows_taskbar(uint32_t* wall, const uint32_t* cleanBar,
+                                    uint32_t W, uint32_t H, int appState,
+                                    const WmDateTime* dt, bool haveClock) {
     if (!wall || !cleanBar) return;   /* cleanBar malloc failure guard */
     FrameBuffer lb;
     lb.BaseAddress       = wall;
@@ -527,7 +575,7 @@ static void wm_draw_taskbar(uint32_t* wall, const uint32_t* cleanBar,
     lb.Width = lb.PixelsPerScanLine = W;
     lb.Height            = H;
 
-    const uint32_t barH = SKYWIN_TASKBAR_H;
+    const uint32_t barH = (uint32_t)g_sky_policy.bar_h;
     const uint32_t y0   = H - barH;
 
     /* 1) restore the pristine wallpaper strip, then darken it in place so the
@@ -649,6 +697,187 @@ static void wm_draw_taskbar(uint32_t* wall, const uint32_t* cleanBar,
     }
 }
 
+/* ==========================================================================
+   macOS 形态的外壳：顶部菜单栏（Skyline / File / Edit / View / Window /
+   Help + 右侧时钟）+ 底部悬浮程序坞（Dock，图标色块 + 运行指示点）。
+   全部由 sky_policy 驱动；Windows 形态走 wm_draw_windows_taskbar（原实现）。
+   ========================================================================== */
+#define DOCK_ICON        42
+#define DOCK_GAP         10
+#define DOCK_PAD         12
+#define DOCK_PILL_H      56
+#define DOCK_MAX_ITEMS   12
+
+struct DockItem { int id; int state; const char* title; };
+
+static int dock_collect(DockItem* out, int cap, int appState) {
+    int ns = 0;
+    if (appState != 2 && ns < cap) {
+        out[ns].id = 0;
+        out[ns].state = (appState == 1) ? 1 : 0;
+        out[ns].title = "Skyline Console";
+        ns++;
+    }
+    const int cc = wm_client_count();
+    for (int i = 0; i < cc && ns < cap; i++) {
+        WmClient* c = wm_client_by_order(i);
+        if (!c) continue;
+        out[ns].id = i + 1;
+        out[ns].state = c->minimized ? 1 : 0;
+        out[ns].title = c->title ? c->title : "";
+        ns++;
+    }
+    return ns;
+}
+
+static inline void dock_geom(uint32_t W, uint32_t H, int n,
+                             int32_t* px, int32_t* py, int32_t* pw) {
+    int icons = n > 0 ? n : 1;
+    *pw = DOCK_PAD * 2 + icons * DOCK_ICON + (icons > 1 ? (icons - 1) * DOCK_GAP : 0);
+    if (*pw > (int32_t)W - 24) *pw = (int32_t)W - 24;
+    *px = ((int32_t)W - *pw) / 2;
+    if (*px < 8) *px = 8;
+    int32_t band = g_sky_policy.dock_h;
+    if (band < DOCK_PILL_H + 8) band = DOCK_PILL_H + 8;
+    *py = (int32_t)H - band + (band - DOCK_PILL_H) / 2;
+    if (*py < g_sky_policy.bar_h + 4) *py = g_sky_policy.bar_h + 4;
+}
+
+/* 命中程序坞条目：返回 id（0=控制台，>0=客户端序号），未命中返回 -1。 */
+static int dock_item_at(int32_t mx, int32_t my, uint32_t W, uint32_t H,
+                        int appState) {
+    if (g_sky_policy.shell != SKY_SHELL_MACOS) return -1;
+    DockItem items[DOCK_MAX_ITEMS];
+    const int n = dock_collect(items, DOCK_MAX_ITEMS, appState);
+    if (n <= 0) return -1;
+    int32_t px = 0, py = 0, pw = 0;
+    dock_geom(W, H, n, &px, &py, &pw);
+    if (my < py || my >= py + DOCK_PILL_H) return -1;
+    for (int i = 0; i < n; i++) {
+        const int32_t ix = px + DOCK_PAD + i * (DOCK_ICON + DOCK_GAP);
+        if (mx >= ix && mx < ix + DOCK_ICON && mx < px + pw) return items[i].id;
+    }
+    return -1;
+}
+
+static void wm_draw_macos_shell(uint32_t* wall, const uint32_t* cleanTop,
+                                const uint32_t* cleanBottom,
+                                uint32_t W, uint32_t H, int appState,
+                                const WmDateTime* dt, bool haveClock) {
+    if (!wall || !cleanTop || !cleanBottom) return;
+    FrameBuffer lb;
+    lb.BaseAddress       = wall;
+    lb.BufferSize        = (uint64_t)W * H * sizeof(uint32_t);
+    lb.Width = lb.PixelsPerScanLine = W;
+    lb.Height            = H;
+
+    const int32_t topH = g_sky_policy.bar_h;
+    /* 1) 顶部菜单栏：先还原干净壁纸条带，再按策略做亚克力压暗 */
+    memcpy(wall, cleanTop, (size_t)W * (size_t)topH * sizeof(uint32_t));
+    for (uint32_t i = 0; i < W * (uint32_t)topH; i++)
+        wall[i] = wm_shell_acrylic_pixel(wall[i]);
+    DrawFillRect(&lb, 0, (uint32_t)(topH - 1), W, 1u, 0xFF3C3C48u);
+
+    TTF_Font* f = console_font();
+    wm_draw_start_button(&lb, H, (uint32_t)topH);
+
+    /* 菜单标题：File / Edit / View / Window / Help（点击不绑定动作，纯策略外观） */
+    {
+        static const char* kMenus[] = { "File", "Edit", "View", "Window", "Help" };
+        int32_t mx = 108;
+        for (int i = 0; i < 5; i++) {
+            int32_t len = (int32_t)strlen(kMenus[i]);
+            if (f) TTF_DrawText(&lb, f, mx, (topH - 22) / 2, kMenus[i], 0xFFE9E9F0u);
+            mx += len * 9 + 18;
+            if (mx > (int32_t)W - 260) break;
+        }
+    }
+
+    /* 右上角时钟：Sat Dec 19  13:05 */
+    if (haveClock && dt && f) {
+        static const char* kWeek[] = { "Sun","Mon","Tue","Wed","Thu","Fri","Sat" };
+        static const char* kMon[]  = { "Jan","Feb","Mar","Apr","May","Jun",
+                                       "Jul","Aug","Sep","Oct","Nov","Dec" };
+        const char* wk = kWeek[dt->wday >= 0 && dt->wday < 7 ? dt->wday : 0];
+        const char* mo = kMon[dt->month >= 1 && dt->month <= 12 ? dt->month - 1 : 0];
+        char buf[40];
+        int n = snprintf(buf, sizeof(buf), "%s %s %d  %02d:%02d",
+                         wk, mo, dt->day, dt->hh, dt->mm);
+        if (n > 0) {
+            int32_t tw = n * 9;
+            TTF_DrawText(&lb, f, (int32_t)W - 14 - tw, (topH - 22) / 2,
+                         buf, 0xFFE9E9F0u);
+        }
+    }
+
+    /* 2) 底部程序坞带：还原干净壁纸（不整带压暗，只有胶囊本身有底色） */
+    const int32_t dockBand = g_sky_policy.dock_h;
+    if (dockBand <= 0) return;
+    memcpy(wall + (uint64_t)((int32_t)H - dockBand) * W, cleanBottom,
+           (size_t)W * (size_t)dockBand * sizeof(uint32_t));
+
+    DockItem items[DOCK_MAX_ITEMS];
+    const int n = dock_collect(items, DOCK_MAX_ITEMS, appState);
+    if (n <= 0) return;
+
+    int32_t px = 0, py = 0, pw = 0;
+    dock_geom(W, H, n, &px, &py, &pw);
+    BasicDraw d(&lb);
+    d.DrawRoundedRect((uint64_t)px, (uint64_t)py, (uint64_t)pw,
+                      (uint64_t)DOCK_PILL_H, 16,
+                      0xF0000000u | (g_sky_policy.dock_rgb & 0x00FFFFFFu), true);
+    d.DrawRoundedRect((uint64_t)px, (uint64_t)py, (uint64_t)pw,
+                      (uint64_t)DOCK_PILL_H, 16, 0xFF4C4C5Au, false);
+    DrawFillRect(&lb, (uint32_t)(px + 18), (uint32_t)(py + 1),
+                 (uint32_t)(pw - 36), 1u, 0xFF3C3C4Au);
+
+    const int32_t iy = py + (DOCK_PILL_H - DOCK_ICON) / 2 - 2;
+    for (int i = 0; i < n; i++) {
+        const int32_t ix = px + DOCK_PAD + i * (DOCK_ICON + DOCK_GAP);
+        uint32_t col = tb_app_color(items[i].id);
+        if (items[i].state == 1) {
+            /* 最小化：图标略暗，运行点变空心感（用暗灰点） */
+            col = 0xFF000000u |
+                  ((((col >> 16) & 0xFF) * 2 / 3) << 16) |
+                  ((((col >> 8) & 0xFF) * 2 / 3) << 8) |
+                  ((col & 0xFF) * 2 / 3);
+        }
+        d.DrawRoundedRect((uint64_t)ix, (uint64_t)iy, DOCK_ICON, DOCK_ICON,
+                          10, col, true);
+        char glyph[2] = { '?', 0 };
+        if (items[i].title && items[i].title[0]) {
+            char ch = items[i].title[0];
+            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+            glyph[0] = ch;
+        }
+        if (f) TTF_DrawText(&lb, f, ix + 15, iy + 10, glyph, 0xFFFFFFFFu);
+        /* 运行指示点：可见 = 强调色实心；最小化 = 暗灰 */
+        if (items[i].state == 0) {
+            d.DrawRoundedRect((uint64_t)(ix + DOCK_ICON / 2 - 2),
+                              (uint64_t)(iy + DOCK_ICON + 5), 4, 4, 2,
+                              0xFF000000u | (g_sky_policy.accent_rgb & 0xFFFFFFu),
+                              true);
+        } else {
+            d.DrawRoundedRect((uint64_t)(ix + DOCK_ICON / 2 - 2),
+                              (uint64_t)(iy + DOCK_ICON + 5), 4, 4, 2,
+                              0xFF6A6A78u, true);
+        }
+    }
+}
+
+/* 外壳绘制入口：按当前策略派发到 Windows 任务栏或 macOS 菜单栏+程序坞。 */
+static void wm_draw_shell(uint32_t* wall, const uint32_t* cleanTop,
+                          const uint32_t* cleanBottom,
+                          uint32_t W, uint32_t H, int appState,
+                          const WmDateTime* dt, bool haveClock) {
+    if (g_sky_policy.shell == SKY_SHELL_MACOS)
+        wm_draw_macos_shell(wall, cleanTop, cleanBottom, W, H, appState,
+                            dt, haveClock);
+    else
+        wm_draw_windows_taskbar(wall, cleanBottom, W, H, appState, dt,
+                                haveClock);
+}
+
 /* Convert the UTC epoch seconds from SYSCALL_TIME into local civil date/time,
    applying the fixed timezone offset. Day conversion is the Howard Hinnant
    civil-from-days algorithm (era/400-year cycle, no per-year loop). */
@@ -671,6 +900,10 @@ static bool wm_read_datetime(WmDateTime* dt) {
     dt->day   = (int)(doy - (153 * mp + 2) / 5 + 1);
     dt->month = (int)(mp < 10 ? mp + 3 : mp - 9);
     dt->year  = (int)(y + era * 400 + (dt->month <= 2 ? 1 : 0));
+    /* weekday: 1970-01-01 was a Thursday (4 with Sunday = 0) */
+    int64_t wd = (days + 4) % 7;
+    if (wd < 0) wd += 7;
+    dt->wday  = (int)wd;
     return true;
 }
 
@@ -697,8 +930,8 @@ static void wm_apply_normal(Window* w, const SkyWinPlacement* pl,
 
 /* Switch the console window to the opaque, full-work-area MAXIMIZED surface. */
 static void wm_apply_max(Window* w, const uint32_t* maxSurf,
-                        uint32_t mw, uint32_t mh) {
-    w->PosX = 0;  w->PosY = 0;
+                        uint32_t mw, uint32_t mh, int32_t top) {
+    w->PosX = 0;  w->PosY = top;
     w->SizeX = mw;  w->SizeY = mh;
     w->FbAddr = (uint64_t)maxSurf;
     w->HasAlpha = 0;
@@ -917,6 +1150,363 @@ extern "C" void CursorThreadEntry() {
     }
 }
 
+/* ==========================================================================
+   WM 管理的真实对话框窗口（策略无关的机制）
+   --------------------------------------------------------------------------
+   对话框不是画在客户端画布里的浮层，而是一个独立的顶层窗口：
+     - 有自己的标题栏 / 圆角 / 软阴影 / 关闭按钮（SkyPaintDialogChrome）；
+     - 居中盖在父窗口上，可拖动标题栏移动，X 或 Esc 取消，Enter 确认；
+     - 模态：打开期间键盘焦点钉在 WM 自己的 reader slot，鼠标点击只落在
+       对话框内，其它窗口完全收不到输入；
+     - 收尾时把结果写回父客户端协议页 [24..26] 并 ++DLG_RSEQ。
+   Notepad 的 Open / Close 对话框都走这里；任何窗口化应用以后都可以复用
+   SKYWIN_CMD_DIALOG_OPEN 这套通用机制。
+   ========================================================================== */
+#define DLG_SURF_W      560
+#define DLG_SURF_H      480
+#define DLG_BODY_W      460
+#define DLG_MAX_ROWS      9
+#define DLG_ROW_H        30
+
+struct WmDialogState {
+    bool       open;
+    WmClient*  owner;
+    volatile uint64_t* proto;
+    uint32_t   kind;
+    uint32_t   item_count;
+    char       title[SKYWIN_DLG_TITLE_LEN];
+    char       message[SKYWIN_DLG_MSG_LEN];
+    char       items[SKYWIN_DLG_MAX_ITEMS][SKYWIN_DLG_ITEM_LEN];
+    int32_t    sel, scroll;
+    int32_t    rows, msg_h;
+    int32_t    body_x, body_y, body_w, body_h;
+    bool       pressed_item, press_close, dragging;
+    int32_t    press_item;
+    int32_t    grab_x, grab_y;
+    Window     win;
+    CompLayer* layer;
+    uint32_t*  surf;
+};
+
+static WmDialogState g_dlg;
+static KbdShared* g_wmKbd = nullptr;
+static int        g_wmKbdSlot = -1;
+
+static void dlg_visible_sel(void) {
+    if (!g_dlg.open) return;
+    if (g_dlg.sel < 0) g_dlg.sel = 0;
+    if (g_dlg.sel >= (int32_t)g_dlg.item_count)
+        g_dlg.sel = (int32_t)g_dlg.item_count - 1;
+    if (g_dlg.sel < g_dlg.scroll) g_dlg.scroll = g_dlg.sel;
+    if (g_dlg.sel >= g_dlg.scroll + g_dlg.rows)
+        g_dlg.scroll = g_dlg.sel - g_dlg.rows + 1;
+    if (g_dlg.scroll < 0) g_dlg.scroll = 0;
+    if (g_dlg.scroll > (int32_t)g_dlg.item_count - g_dlg.rows)
+        g_dlg.scroll = (int32_t)g_dlg.item_count - g_dlg.rows;
+    if (g_dlg.scroll < 0) g_dlg.scroll = 0;
+}
+
+static void dlg_layout(int32_t scrW, int32_t scrH) {
+    int32_t rows = (int32_t)g_dlg.item_count;
+    if (rows > DLG_MAX_ROWS) rows = DLG_MAX_ROWS;
+    if (rows < 1) rows = 1;
+    g_dlg.rows = rows;
+    g_dlg.msg_h = g_dlg.message[0] ? 26 : 0;
+    g_dlg.body_w = DLG_BODY_W;
+    g_dlg.body_h = (int32_t)SKYWIN_TITLE_H + 10 + g_dlg.msg_h +
+                   rows * DLG_ROW_H + 40;
+    int32_t cx = g_dlg.body_x, cy = g_dlg.body_y;
+    if (g_dlg.owner) {
+        cx = g_dlg.owner->bodyX + (int32_t)g_dlg.owner->bodyW / 2;
+        cy = g_dlg.owner->bodyY + (int32_t)g_dlg.owner->bodyH / 2;
+    }
+    g_dlg.body_x = cx - g_dlg.body_w / 2;
+    g_dlg.body_y = cy - g_dlg.body_h / 2;
+    const int32_t top = SkyPolicyWorkTop();
+    const int32_t bottom = scrH - SkyPolicyWorkBottom(scrH);
+    if (g_dlg.body_x < 8) g_dlg.body_x = 8;
+    if (g_dlg.body_x + g_dlg.body_w > scrW - 8)
+        g_dlg.body_x = scrW - 8 - g_dlg.body_w;
+    if (g_dlg.body_x < 0) g_dlg.body_x = 0;
+    if (g_dlg.body_y < top + 6) g_dlg.body_y = top + 6;
+    if (g_dlg.body_y + g_dlg.body_h > bottom - 6)
+        g_dlg.body_y = bottom - 6 - g_dlg.body_h;
+    if (g_dlg.body_y < top + 6) g_dlg.body_y = top + 6;
+}
+
+static void dlg_text_fit(FrameBuffer* fb, int32_t x, int32_t y,
+                         int32_t maxPx, const char* s, uint32_t color) {
+    TTF_Font* f = console_font();
+    if (!fb || !f || !s) return;
+    int32_t maxChars = maxPx / 9;
+    if (maxChars < 1) maxChars = 1;
+    if (maxChars > 60) maxChars = 60;
+    char buf[68];
+    int32_t n = 0;
+    while (s[n] && n < maxChars && n < 60) { buf[n] = s[n]; n++; }
+    if (s[n]) {
+        if (n > maxChars - 3) n = maxChars - 3;
+        if (n < 0) n = 0;
+        buf[n++] = '.'; buf[n++] = '.'; buf[n++] = '.';
+    }
+    buf[n] = '\0';
+    TTF_DrawText(fb, f, x, y, buf, color);
+}
+
+static void dlg_paint(void) {
+    if (!g_dlg.open || !g_dlg.surf) return;
+    const int32_t M  = (int32_t)SKYWIN_SHADOW;
+    const int32_t TH = (int32_t)SKYWIN_TITLE_H;
+    FrameBuffer fb;
+    fb.BaseAddress       = g_dlg.surf;
+    fb.BufferSize        = (uint64_t)DLG_SURF_W * DLG_SURF_H * sizeof(uint32_t);
+    fb.Width = fb.PixelsPerScanLine = DLG_SURF_W;
+    fb.Height            = DLG_SURF_H;
+
+    memset(g_dlg.surf, 0, (size_t)DLG_SURF_W * DLG_SURF_H * sizeof(uint32_t));
+    SkyPaintDialogChrome(&fb, DLG_SURF_W, DLG_SURF_H, g_dlg.body_w,
+                         g_dlg.body_h, g_dlg.title, SkyRGBPaper());
+
+    /* 内容面板：标题栏下方略亮的深色底，底部圆角行留给 chrome。 */
+    const int32_t panel_h = g_dlg.body_h - TH - SkyWinRadius();
+    if (panel_h > 0)
+        DrawFillRect(&fb, (uint64_t)(M + 1), (uint64_t)(M + TH),
+                     (uint64_t)(g_dlg.body_w - 2), (uint64_t)panel_h,
+                     0xFF17171Du);
+
+    int32_t y = M + TH + 10;
+    if (g_dlg.msg_h > 0) {
+        dlg_text_fit(&fb, M + 16, y, g_dlg.body_w - 32, g_dlg.message,
+                     0xFFFF9090u);
+        y += 26;
+    }
+
+    const uint32_t acc = 0xFF000000u | (g_sky_policy.accent_rgb & 0xFFFFFFu);
+    for (int32_t r = 0; r < g_dlg.rows; r++) {
+        const int32_t idx = g_dlg.scroll + r;
+        if (idx >= (int32_t)g_dlg.item_count) break;
+        const int32_t ry = y + r * DLG_ROW_H;
+        const bool sel = (idx == g_dlg.sel);
+        if (sel) {
+            BasicDraw d(&fb);
+            d.DrawRoundedRect((uint64_t)(M + 12), (uint64_t)ry,
+                              (uint64_t)(g_dlg.body_w - 24),
+                              (uint64_t)(DLG_ROW_H - 4), 6, 0xFF30303Cu, true);
+            d.DrawRoundedRect((uint64_t)(M + 14), (uint64_t)(ry + 6), 3,
+                              (uint64_t)(DLG_ROW_H - 16), 1, acc, true);
+        }
+        dlg_text_fit(&fb, M + 26, ry + 3, g_dlg.body_w - 50,
+                     g_dlg.items[idx],
+                     sel ? 0xFFFFFFFFu : 0xFFDCDCE4u);
+    }
+
+    const int32_t fy = y + g_dlg.rows * DLG_ROW_H + 6;
+    DrawFillRect(&fb, (uint64_t)(M + 16), (uint64_t)fy,
+                 (uint64_t)(g_dlg.body_w - 32), 1u, 0xFF30303Au);
+    dlg_text_fit(&fb, M + 16, fy + 3, g_dlg.body_w - 32,
+                 "Up/Down  Enter  Esc", 0xFF8E939Eu);
+    if ((int32_t)g_dlg.item_count > g_dlg.rows) {
+        char sc[24];
+        int n = snprintf(sc, sizeof(sc), "%d-%d/%u",
+                         (int)(g_dlg.scroll + 1),
+                         (int)(g_dlg.scroll + g_dlg.rows),
+                         (unsigned)g_dlg.item_count);
+        if (n > 0) {
+            const int32_t sw = n * 9;
+            dlg_text_fit(&fb, M + g_dlg.body_w - 16 - sw, fy + 3, sw + 4,
+                         sc, 0xFF8E939Eu);
+        }
+    }
+}
+
+static int dlg_close_hit(int32_t mx, int32_t my) {
+    if (!g_dlg.open) return 0;
+    int32_t rx = 0, rw = 0;
+    SkyCtrlRect(g_dlg.body_w, 2, &rx, &rw);
+    return mx >= g_dlg.body_x + rx && mx < g_dlg.body_x + rx + rw &&
+           my >= g_dlg.body_y &&
+           my < g_dlg.body_y + (int32_t)SKYWIN_TITLE_H;
+}
+
+static int dlg_item_at(int32_t mx, int32_t my) {
+    if (!g_dlg.open) return -1;
+    const int32_t x0 = g_dlg.body_x + 12;
+    const int32_t x1 = g_dlg.body_x + g_dlg.body_w - 12;
+    if (mx < x0 || mx >= x1) return -1;
+    const int32_t rows_top = g_dlg.body_y + (int32_t)SKYWIN_TITLE_H + 10 +
+                             g_dlg.msg_h;
+    if (my < rows_top) return -1;
+    const int32_t r = (my - rows_top) / DLG_ROW_H;
+    if (r < 0 || r >= g_dlg.rows) return -1;
+    const int32_t idx = g_dlg.scroll + r;
+    if (idx < 0 || idx >= (int32_t)g_dlg.item_count) return -1;
+    return idx;
+}
+
+/* 关闭对话框并把结果写回请求方；reason 仅用于串口审计。 */
+static void dlg_close(Compositor& comp, int result, const char* reason) {
+    if (!g_dlg.open) return;
+    char owner_name[48];
+    owner_name[0] = '\0';
+    if (g_dlg.owner && g_dlg.owner->title) {
+        size_t i = 0;
+        while (g_dlg.owner->title[i] && i + 1 < sizeof(owner_name)) {
+            owner_name[i] = g_dlg.owner->title[i];
+            i++;
+        }
+        owner_name[i] = '\0';
+    }
+    if (g_dlg.layer) {
+        comp.UnregisterWindow(&g_dlg.win);
+        g_dlg.layer = nullptr;
+    }
+    if (g_dlg.proto) {
+        g_dlg.proto[SKYWIN_PROTO_DLG_RESULT] = (uint64_t)(int64_t)result;
+        g_dlg.proto[SKYWIN_PROTO_DLG_STATE]  = 0u;
+        __atomic_add_fetch(&g_dlg.proto[SKYWIN_PROTO_DLG_RSEQ], 1u,
+                           __ATOMIC_RELEASE);
+    }
+    /* 模态期间堆积的按键全部丢弃：把其它 reader 的消费游标推到 head，
+       否则父客户端会补读 Up/Down/Enter/Esc（例如把 Esc 当成退出键）。 */
+    if (g_wmKbd) {
+        const uint64_t kh = __atomic_load_n(&g_wmKbd->head, __ATOMIC_ACQUIRE);
+        for (int s = 0; s < (int)KBD_MAX_READERS; s++) {
+            if (s == g_wmKbdSlot) continue;
+            if (__atomic_load_n(&g_wmKbd->consumer[s], __ATOMIC_ACQUIRE) != 0)
+                kbd_reader_setpos(g_wmKbd, s, kh);
+        }
+    }
+    char m[192];
+    int n = snprintf(m, sizeof(m),
+                     "[wm] dialog: close owner=%s result=%d reason=%s\n",
+                     owner_name, result, reason ? reason : "done");
+    if (n > 0) syscall(SYS_DBGSOUT, (uint64_t)m, (uint64_t)n, 0, 0, 0, 0);
+    g_dlg.open = false;
+    g_dlg.owner = nullptr;
+    g_dlg.proto = nullptr;
+    g_dlg.pressed_item = false;
+    g_dlg.press_close = false;
+    g_dlg.dragging = false;
+    comp.ForceFullCompose();
+}
+
+static bool dlg_open(Compositor& comp, WmClient* owner,
+                     const SkyWinDialogRequest* req,
+                     int32_t scrW, int32_t scrH) {
+    if (!owner || !req || !owner->place.proto) return false;
+    if (g_dlg.open) dlg_close(comp, -1, "replaced");
+    memset(&g_dlg, 0, sizeof(g_dlg));
+    g_dlg.owner = owner;
+    g_dlg.proto = (volatile uint64_t*)(uintptr_t)owner->place.proto;
+    g_dlg.kind = req->kind;
+    uint32_t cnt = req->item_count;
+    if (cnt < 1) cnt = 1;
+    if (cnt > SKYWIN_DLG_MAX_ITEMS) cnt = SKYWIN_DLG_MAX_ITEMS;
+    g_dlg.item_count = cnt;
+    memcpy(g_dlg.title, req->title, sizeof(g_dlg.title));
+    g_dlg.title[sizeof(g_dlg.title) - 1] = '\0';
+    memcpy(g_dlg.message, req->message, sizeof(g_dlg.message));
+    g_dlg.message[sizeof(g_dlg.message) - 1] = '\0';
+    for (uint32_t i = 0; i < cnt; i++) {
+        memcpy(g_dlg.items[i], req->items[i], SKYWIN_DLG_ITEM_LEN);
+        g_dlg.items[i][SKYWIN_DLG_ITEM_LEN - 1] = '\0';
+    }
+    g_dlg.sel = req->selected;
+    g_dlg.body_x = 0; g_dlg.body_y = 0;
+    dlg_layout(scrW, scrH);
+    dlg_visible_sel();
+
+    if (!g_dlg.surf) {
+        g_dlg.surf = (uint32_t*)malloc((size_t)DLG_SURF_W * DLG_SURF_H *
+                                       sizeof(uint32_t));
+        if (!g_dlg.surf) return false;
+    }
+    dlg_paint();
+
+    g_dlg.win.PosX = (uint32_t)(g_dlg.body_x - (int32_t)SKYWIN_SHADOW);
+    g_dlg.win.PosY = (uint32_t)(g_dlg.body_y - (int32_t)SKYWIN_SHADOW);
+    g_dlg.win.SizeX = DLG_SURF_W;
+    g_dlg.win.SizeY = DLG_SURF_H;
+    g_dlg.win.FrameStartX = 0;
+    g_dlg.win.FrameStartY = 0;
+    g_dlg.win.FrameEndX = DLG_SURF_W;
+    g_dlg.win.FrameEndY = DLG_SURF_H;
+    g_dlg.win.FbAddr = (uint64_t)(uintptr_t)g_dlg.surf;
+    g_dlg.win.HasAlpha = 1;
+    g_dlg.open = true;
+    g_dlg.layer = comp.RegisterWindowAuto(&g_dlg.win);
+    if (!g_dlg.layer) {
+        g_dlg.open = false;
+        g_dlg.owner = nullptr;
+        g_dlg.proto = nullptr;
+        return false;
+    }
+    if (g_dlg.proto) g_dlg.proto[SKYWIN_PROTO_DLG_STATE] = 1u;
+    comp.ForceFullCompose();
+
+    char m[192];
+    int n = snprintf(m, sizeof(m),
+                     "[wm] dialog: open owner=%s kind=%s items=%u title=%s\n",
+                     owner->title ? owner->title : "?",
+                     g_dlg.kind == SKYWIN_DLG_KIND_CHOICE ? "choice" : "list",
+                     (unsigned)g_dlg.item_count, g_dlg.title);
+    if (n > 0) syscall(SYS_DBGSOUT, (uint64_t)m, (uint64_t)n, 0, 0, 0, 0);
+    return true;
+}
+
+static void dlg_move_to(Compositor& comp, int32_t nx, int32_t ny,
+                        int32_t scrW, int32_t scrH) {
+    const int32_t top = SkyPolicyWorkTop();
+    const int32_t bottom = scrH - SkyPolicyWorkBottom(scrH);
+    if (nx < 4) nx = 4;
+    if (nx + g_dlg.body_w > scrW - 4) nx = scrW - 4 - g_dlg.body_w;
+    if (nx < 4) nx = 4;
+    if (ny < top + 2) ny = top + 2;
+    if (ny + g_dlg.body_h > bottom - 2) ny = bottom - 2 - g_dlg.body_h;
+    if (ny < top + 2) ny = top + 2;
+    g_dlg.body_x = nx;
+    g_dlg.body_y = ny;
+    comp.MoveWindow(&g_dlg.win, (int32_t)(nx - (int32_t)SKYWIN_SHADOW),
+                    (int32_t)(ny - (int32_t)SKYWIN_SHADOW));
+}
+
+/* 对话框内的键盘处理（模态：调用方只在 g_dlg.open 时调用）。 */
+static void dlg_handle_key(Compositor& comp, uint64_t key) {
+    if (!g_dlg.open) return;
+    switch (key) {
+    case KBD_KEY_UP:
+        g_dlg.sel--; dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
+        break;
+    case KBD_KEY_DOWN:
+        g_dlg.sel++; dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
+        break;
+    case KBD_KEY_PGUP:
+        g_dlg.sel -= g_dlg.rows; dlg_visible_sel(); dlg_paint();
+        comp.ForceFullCompose();
+        break;
+    case KBD_KEY_PGDN:
+        g_dlg.sel += g_dlg.rows; dlg_visible_sel(); dlg_paint();
+        comp.ForceFullCompose();
+        break;
+    case KBD_KEY_HOME:
+        g_dlg.sel = 0; dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
+        break;
+    case KBD_KEY_END:
+        g_dlg.sel = (int32_t)g_dlg.item_count - 1;
+        dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
+        break;
+    case '\n':
+    case '\r':
+        dlg_close(comp, g_dlg.sel, "enter");
+        break;
+    case 0x1B:
+        dlg_close(comp, -1, "esc");
+        break;
+    default:
+        break;
+    }
+}
+
 int main(){
     const uint64_t boot_t0 = rdtsc64();
     /* 第一件事: 打开串口自检通道。用固定字符串 (不经过 snprintf), 排除
@@ -986,18 +1576,35 @@ int main(){
             return boot_fatal("wallpaper malloc", (unsigned long long)wallBytes);
     }
 
-    const uint32_t barH = SKYWIN_TASKBAR_H;
+    /* 外壳几何由当前策略决定（Windows: 底栏 44px；macOS: 顶栏 28px + 底部
+       程序坞带 84px）。barH 是**底部内缩**，策略重载后会刷新。 */
+    int32_t barH = SkyPolicyWorkBottom((int32_t)scrH);
 
     /* 桌面内嵌 Lua：把壁纸 framebuffer 交给脚本绘制（sky.wallpaper_*），
        C++ 不解析渐变/颜色配置；脚本在创建窗口之前完成绘制。 */
     SkyLuaInit(wallBuf, scrW, scrH);
+    barH = SkyPolicyWorkBottom((int32_t)scrH);
 
-    /* Pristine copy of just the taskbar strip, so the acrylic layer can be
-       repainted every minute without darkening on top of itself. */
-    uint32_t* cleanBar = (uint32_t*)malloc((size_t)scrW * barH * sizeof(uint32_t));
-    if (cleanBar)
-        memcpy(cleanBar, wallBuf + (uint64_t)(scrH - barH) * scrW,
-               (size_t)scrW * barH * sizeof(uint32_t));
+    /* 外壳条带的干净壁纸副本：Windows 只有底栏一条；macOS 顶栏与底部坞带
+       各一份（每条最多 160px，按策略带高使用前若干行）。 */
+    const int32_t SHELL_BAND_CAP = 160;
+    uint32_t* cleanTop = (uint32_t*)malloc((size_t)scrW * SHELL_BAND_CAP * sizeof(uint32_t));
+    uint32_t* cleanBottom = (uint32_t*)malloc((size_t)scrW * SHELL_BAND_CAP * sizeof(uint32_t));
+    auto shell_sync_clean = [&]() {
+        const int32_t tb = (g_sky_policy.bar_pos == SKY_BAR_TOP) ? g_sky_policy.bar_h : 0;
+        const int32_t bb = (g_sky_policy.bar_pos == SKY_BAR_BOTTOM)
+                               ? g_sky_policy.bar_h : g_sky_policy.dock_h;
+        if (cleanTop && tb > 0 && tb <= SHELL_BAND_CAP)
+            memcpy(cleanTop, wallBuf, (size_t)scrW * (size_t)tb * sizeof(uint32_t));
+        if (cleanBottom && bb > 0 && bb <= SHELL_BAND_CAP)
+            memcpy(cleanBottom, wallBuf + (uint64_t)((int32_t)scrH - bb) * scrW,
+                   (size_t)scrW * (size_t)bb * sizeof(uint32_t));
+    };
+    auto shell_redraw = [&](int st, const WmDateTime* d, bool have) {
+        if (!cleanTop || !cleanBottom) return;
+        wm_draw_shell(wallBuf, cleanTop, cleanBottom, scrW, scrH, st, d, have);
+    };
+    shell_sync_clean();
 
     Compositor& comp = Compositor::Get();
     if (!comp.Init((FrameBuffer*)&fb)) {
@@ -1012,9 +1619,18 @@ int main(){
        (1280x800x4 ≈ 4 MB) 的黑写 + 一次多余拷贝。 */
     comp.SetBackground(wallBuf);
 
-    /* 任务栏行带永远重画: wm_draw_taskbar 是就地改写壁纸缓冲, 增量合成
-       必须知道这块区域每帧都可能变 (否则时钟停在旧时间)。 */
-    comp.SetDynamicRows((int32_t)(scrH - barH), (int32_t)scrH);
+    /* 外壳条带永远重画: 外壳绘制就地改写壁纸缓冲，增量合成必须知道这些
+       行每帧都可能变 (否则时钟停在旧时间)。Windows 一条底带；macOS 顶栏 +
+       底部程序坞带两条。 */
+    auto apply_dyn_rows = [&]() {
+        const int32_t topBand = (g_sky_policy.bar_pos == SKY_BAR_TOP)
+                                    ? g_sky_policy.bar_h : 0;
+        const int32_t botBand = (g_sky_policy.bar_pos == SKY_BAR_BOTTOM)
+                                    ? g_sky_policy.bar_h : g_sky_policy.dock_h;
+        comp.SetDynamicRows(0, topBand);
+        comp.SetDynamicRows2((int32_t)scrH - botBand, (int32_t)scrH);
+    };
+    apply_dyn_rows();
 
     /* Start compositor workers BEFORE spawning any client app: the other
        cores are idle now, so the pinned workers execute their entry ack
@@ -1044,8 +1660,7 @@ int main(){
 
     WmDateTime bootDT;
     bool haveClock = wm_read_datetime(&bootDT);
-    if (cleanBar)
-        wm_draw_taskbar(wallBuf, cleanBar, scrW, scrH, 0, &bootDT, haveClock);
+    shell_redraw(0, &bootDT, haveClock);
 
     static Window wallpaperWin;
     wallpaperWin.PosX = wallpaperWin.PosY = 0;
@@ -1186,26 +1801,30 @@ int main(){
        2026-10 内存: 原来在启动时就 malloc 整块 (~4MiB), 但绝大多数会话从不
        最大化。改成**第一次最大化时才分配** —— 64MiB 目标下这 4MiB 是硬开销。 */
     const uint32_t maxW = scrW;
-    const uint32_t maxH = scrH - barH;
+    uint32_t maxH = scrH - (uint32_t)barH - (uint32_t)SkyPolicyWorkTop();
+    int32_t  maxTop = SkyPolicyWorkTop();
     uint32_t* maxSurf = nullptr;
-    auto ensure_max_surf = [&]() -> uint32_t* {
-        if (maxSurf) return maxSurf;
-        maxSurf = (uint32_t*)malloc((size_t)maxW * maxH * sizeof(uint32_t));
-        if (!maxSurf) return nullptr;
+    uint32_t maxSurfRows = 0;
+    auto max_paint = [&]() {
+        if (!maxSurf) return;
         FrameBuffer mb;
         mb.BaseAddress       = maxSurf;
         mb.BufferSize        = (uint64_t)maxW * maxH * sizeof(uint32_t);
         mb.Width = mb.PixelsPerScanLine = maxW;
         mb.Height            = maxH;
-        DrawFillRect(&mb, 0, 0, maxW, SKYWIN_TITLE_H, SkyRGBTitle());
-        DrawFillRect(&mb, 0, SKYWIN_TITLE_H, maxW, maxH - SKYWIN_TITLE_H, SkyRGBPaper());
-        DrawFillRect(&mb, 0, SKYWIN_TITLE_H - 1, maxW, 1, SkyRGBSeparator());
-        TTF_Font* mf = console_font();
-        if (mf)
-            TTF_DrawText(&mb, mf, 14, (SKYWIN_TITLE_H - 22) / 2,
-                         "Skyline Console", SkyRGBInk());
-        SkyPaintCaptionIcons(&mb, 0, 0, (int32_t)maxW,
-                             (int32_t)SKYWIN_TITLE_H, 1);
+        SkyPaintMaximizedChrome(&mb, (int32_t)maxW, (int32_t)maxH,
+                                "Skyline Console");
+    };
+    auto ensure_max_surf = [&]() -> uint32_t* {
+        if (maxSurf && maxSurfRows == maxH) {
+            max_paint();                 /* 策略/主题可能刚变: 重画 chrome */
+            return maxSurf;
+        }
+        free(maxSurf);
+        maxSurf = (uint32_t*)malloc((size_t)maxW * maxH * sizeof(uint32_t));
+        if (!maxSurf) { maxSurfRows = 0; return nullptr; }
+        maxSurfRows = maxH;
+        max_paint();
         return maxSurf;
     };
 
@@ -1215,7 +1834,7 @@ int main(){
        and are skipped by the alpha blender. */
     const int32_t M  = (int32_t)SKYWIN_SHADOW;
     const int32_t rzPitch = (int32_t)maxW + 2 * M;
-    const int32_t rzCapRows = (int32_t)maxH + 2 * M;
+    const int32_t rzCapRows = (int32_t)scrH + 2 * M;
     uint32_t* rzSurf = nullptr;
 
     for (int warm = 0; warm < 8; warm++) {
@@ -1233,6 +1852,8 @@ int main(){
     if ((int64_t)kbdAddr > 0) wmKbd = (KbdShared*)kbdAddr;
     int wmKbdSlot = wmKbd ? kbd_reader_register(wmKbd, (int32_t)sys_getpid()) : -1;
     uint64_t wmKbdCursor = wmKbdSlot >= 0 ? kbd_reader_pos(wmKbd, wmKbdSlot) : 0;
+    g_wmKbd = wmKbd;
+    g_wmKbdSlot = wmKbdSlot;
 
     const uint64_t tsc_per_ms = probe_tsc_per_ms();
     g_cursor_tsc_per_ms = tsc_per_ms;   /* 光标线程的 2 ms 节拍基准 */
@@ -1343,7 +1964,7 @@ int main(){
            （含 console）都收不到键，菜单独占 Up/Down/Enter/Esc，按 Esc 不会
            把当前应用关掉、Enter 不会误触发设置项。关闭菜单后 wm_refocus()
            自动回到"显式焦点 -> 最高可见窗口"的正常路径。 */
-        if (g_startOpen) {
+        if (g_startOpen || g_dlg.open) {
             if (wmKbdSlot >= 0) kbd_focus_set_slot(wmKbd, wmKbdSlot);
             return;
         }
@@ -1414,11 +2035,10 @@ int main(){
        只捕获 main 作用域的 comp / wallBuf / cleanBar / scrW / scrH / barH 等；
        wmDirty 是每帧局部变量，统一由调用点置位（快捷键走 shortcutDirty）。 */
     auto start_menu_taskbar = [&]() {
-        if (!wallBuf || !cleanBar) return;
         WmDateTime sdt;
         const bool have = wm_read_datetime(&sdt);
         const int st = (wmMode == WM_MIN) ? 1 : (wmMode == WM_CLOSED ? 2 : 0);
-        wm_draw_taskbar(wallBuf, cleanBar, scrW, scrH, st, &sdt, have);
+        shell_redraw(st, &sdt, have);
     };
     auto start_menu_open = [&]() {
         if (g_startOpen) return;
@@ -1526,7 +2146,7 @@ int main(){
                 if (wmMode == WM_MIN) {
                     wmMode = (decltype(wmMode))wm_prior;
                     if (wmMode == WM_MAX && ensure_max_surf())
-                        wm_apply_max(&consoleWin, maxSurf, maxW, maxH);
+                        wm_apply_max(&consoleWin, maxSurf, maxW, maxH, maxTop);
                     else {
                         wmMode = WM_NORMAL;
                         wm_apply_normal(&consoleWin, &place, normX, normY,
@@ -1601,6 +2221,11 @@ int main(){
             memcpy(dp, tmp + (uint64_t)r * cw, (size_t)cw * sizeof(uint32_t));
         }
         free(tmp);
+        /* 缩放态/最大化态各自呈现的是 WM 自己的 surface，也要重绘 chrome。 */
+        if (maxSurf) max_paint();
+        if (rzSurf && (normW != SKYWIN_W || normH != SKYWIN_H))
+            wm_rebuild_resize(rzSurf, rzPitch, (int32_t)normW, (int32_t)normH,
+                              base);
     };
 
     /* 光标线程: 见 CursorThreadEntry 的说明。必须在 SetCursor 之后启动,
@@ -1675,6 +2300,14 @@ int main(){
             while (wmKbdCursor < kh) {
                 KbdEvent ke = wmKbd->ring[wmKbdCursor & (KBD_RING_CAP - 1u)];
                 if (ke.action == KBD_ACTION_DOWN) {
+                    /* 对话框模态独占键盘：任何键都先交给对话框，不落到
+                       开始菜单/全局快捷键/客户端。 */
+                    if (g_dlg.open) {
+                        dlg_handle_key(comp, ke.key);
+                        shortcutDirty = true;
+                        wmKbdCursor++;
+                        continue;
+                    }
                     const bool ctrl = (ke.mods & (KBD_MOD_LCTRL | KBD_MOD_RCTRL)) != 0;
                     const bool alt  = (ke.mods & (KBD_MOD_LALT | KBD_MOD_RALT)) != 0;
 
@@ -1752,7 +2385,7 @@ int main(){
                                 if (wmMode == WM_MIN) {
                                     wmMode = (decltype(wmMode))wm_prior;
                                     if (wmMode == WM_MAX && ensure_max_surf()) {
-                                        wm_apply_max(&consoleWin, maxSurf, maxW, maxH);
+                                        wm_apply_max(&consoleWin, maxSurf, maxW, maxH, maxTop);
                                     } else {
                                         wmMode = WM_NORMAL;
                                         wm_apply_normal(&consoleWin, &place,
@@ -1772,7 +2405,7 @@ int main(){
                                 (wmMode == WM_NORMAL || wmMode == WM_MAX)) {
                                 if (wmMode == WM_NORMAL && ensure_max_surf()) {
                                     wmMode = WM_MAX;
-                                    wm_apply_max(&consoleWin, maxSurf, maxW, maxH);
+                                    wm_apply_max(&consoleWin, maxSurf, maxW, maxH, maxTop);
                                 } else if (wmMode == WM_MAX) {
                                     wmMode = WM_NORMAL;
                                     wm_apply_normal(&consoleWin, &place,
@@ -2027,6 +2660,17 @@ int main(){
                 wmShortcutDirty = true;
             }
         }
+        /* 对话框列表 hover 高亮：指针停在条目上就移动选中项（键盘仍可改）。 */
+        if (g_dlg.open && !g_dlg.dragging && !g_dlg.pressed_item && ml == 0) {
+            const int hover = dlg_item_at(mx, my);
+            if (hover >= 0 && hover != g_dlg.sel) {
+                g_dlg.sel = hover;
+                dlg_visible_sel();
+                dlg_paint();
+                comp.ForceFullCompose();
+                wmShortcutDirty = true;
+            }
+        }
 
 
         /* ==================== Window-manager interaction ==================== */
@@ -2035,7 +2679,7 @@ int main(){
 
         /* Current BODY rectangle on screen (the visible rect). */
         int32_t bx, by, bw, bh;
-        if (wmMode == WM_MAX) { bx = 0; by = 0; bw = (int32_t)maxW; bh = (int32_t)maxH; }
+        if (wmMode == WM_MAX) { bx = 0; by = maxTop; bw = (int32_t)maxW; bh = (int32_t)maxH; }
         else { bx = (int32_t)normX + M; by = (int32_t)normY + M;
                bw = (int32_t)normW;   bh = (int32_t)normH; }
 
@@ -2079,10 +2723,44 @@ int main(){
         if (leftDown && !prevLeft) {                 /* press edge: classify  */
             pressHit = 0; rzDir = 0;
 
+            /* 模态对话框最优先：打开期间任何点击都由它独占，外面的点击
+               直接吞掉，不穿透到开始菜单/任务栏/其它窗口。 */
+            bool dlgClaim = false;
+            if (g_dlg.open) {
+                dlgClaim = true;
+                pressHit = 11;
+                g_dlg.pressed_item = false;
+                g_dlg.press_close = false;
+                g_dlg.dragging = false;
+                if (dlg_close_hit(mx, my)) {
+                    g_dlg.press_close = true;
+                } else {
+                    const int idx = dlg_item_at(mx, my);
+                    if (idx >= 0) {
+                        g_dlg.pressed_item = true;
+                        g_dlg.press_item = idx;
+                        g_dlg.sel = idx;
+                        dlg_visible_sel();
+                        dlg_paint();
+                        comp.ForceFullCompose();
+                        wmDirty = true;
+                    } else if (my >= g_dlg.body_y &&
+                               my < g_dlg.body_y + th &&
+                               mx >= g_dlg.body_x &&
+                               mx < g_dlg.body_x + g_dlg.body_w) {
+                        g_dlg.dragging = true;
+                        g_dlg.grab_x = mx - g_dlg.body_x;
+                        g_dlg.grab_y = my - g_dlg.body_y;
+                    }
+                }
+            }
+
             /* 开始按钮 / 开始菜单优先于一切窗口命中测试：菜单是最高 z 的
                overlay，点菜单外部只用于关闭，不穿透到下层窗口。 */
             bool startClaim = false;
-            if (start_btn_hit(mx, my, scrH, (uint32_t)barH)) {
+            if (dlgClaim) {
+                startClaim = true;           /* 吞掉，不进入其它分支 */
+            } else if (start_btn_hit(mx, my, scrH, (uint32_t)barH)) {
                 pressHit = 10;                   /* release 时 toggle */
                 startClaim = true;
             } else if (g_startOpen) {
@@ -2123,12 +2801,13 @@ int main(){
                    border band or content) raises it above every other window. */
                 comp.RaiseWindow(&consoleWin);
 
-                int32_t minL   = bx + bw - 3 * (int32_t)SKYWIN_BTN_W;
-                int32_t maxL   = bx + bw - 2 * (int32_t)SKYWIN_BTN_W;
-                int32_t closeL = bx + bw - 1 * (int32_t)SKYWIN_BTN_W;
-                if      (inBox(closeL, by, (int32_t)SKYWIN_BTN_W, th)) pressHit = 4;
-                else if (inBox(maxL,   by, (int32_t)SKYWIN_BTN_W, th)) pressHit = 3;
-                else if (inBox(minL,   by, (int32_t)SKYWIN_BTN_W, th)) pressHit = 2;
+                int32_t minL, minW, maxL, maxW2, closeL, closeW;
+                SkyCtrlRect(bw, 0, &minL, &minW);
+                SkyCtrlRect(bw, 1, &maxL, &maxW2);
+                SkyCtrlRect(bw, 2, &closeL, &closeW);
+                if      (inBox(bx + closeL, by, closeW, th)) pressHit = 4;
+                else if (inBox(bx + maxL,   by, maxW2, th))  pressHit = 3;
+                else if (inBox(bx + minL,   by, minW, th))   pressHit = 2;
                 else if (wmMode == WM_NORMAL) {
                     /* edge/corner resize band takes precedence over caption  */
                     int32_t dL = mx - bx, dR = bx + bw - 1 - mx;
@@ -2192,18 +2871,26 @@ int main(){
                 }
             }
 
-            if (pressHit == 0 && !wm_client_pressed() && my >= tbY0 &&
-                my < tbY0 + tbH) {
-        /* Hit whichever taskbar pill (console + generic clients) is
-                   under the pointer; record its window id for the release. */
-                TBRect tr[12];
-                int nt = tb_layout(tr, 12, wmMode == WM_CLOSED, wmMode == WM_MIN,
-                                   console_font(),
-                                   (int32_t)scrW - TB_LEFT_MARGIN - SKY_TRAY_RESERVE);
-                for (int i = 0; i < nt; i++)
-                    if (mx >= tr[i].x && mx < tr[i].x + tr[i].w) {
-                        pressHit = 5; tbPressId = tr[i].id; break;
-                    }
+            if (pressHit == 0 && !wm_client_pressed()) {
+                if (g_sky_policy.shell == SKY_SHELL_MACOS) {
+                    /* macOS 形态：命中底部 Dock 的图标（id 语义与
+                       Windows 任务栏 pill 一致：0=Console，>0=客户端顺序）。 */
+                    const int appState = (wmMode == WM_CLOSED) ? 2
+                                       : ((wmMode == WM_MIN) ? 1 : 0);
+                    const int did = dock_item_at(mx, my, scrW, scrH, appState);
+                    if (did >= 0) { pressHit = 5; tbPressId = did; }
+                } else if (my >= tbY0 && my < tbY0 + tbH) {
+                    /* Hit whichever taskbar pill (console + generic clients)
+                       is under the pointer; record its window id for release. */
+                    TBRect tr[12];
+                    int nt = tb_layout(tr, 12, wmMode == WM_CLOSED, wmMode == WM_MIN,
+                                       console_font(),
+                                       (int32_t)scrW - TB_LEFT_MARGIN - SKY_TRAY_RESERVE);
+                    for (int i = 0; i < nt; i++)
+                        if (mx >= tr[i].x && mx < tr[i].x + tr[i].w) {
+                            pressHit = 5; tbPressId = tr[i].id; break;
+                        }
+                }
             }
         }
 
@@ -2221,9 +2908,13 @@ int main(){
             comp.MoveWindow(&consoleWin, normX, normY);
         }
 
+        if (leftDown && g_dlg.open && g_dlg.dragging)
+            dlg_move_to(comp, mx - g_dlg.grab_x, my - g_dlg.grab_y,
+                        fb_width, fb_height);
+
         /* Generic client caption drags — one shared path for every spawned
            app (replaces the notepad-only noteDrag block). */
-        if (leftDown)
+        if (leftDown && !g_dlg.open)
             wm_client_drag_all(comp, mx, my, fb_width, fb_height, (int32_t)barH);
 
         /* Generic-client edge/corner resize (same 8 directions as the
@@ -2270,7 +2961,24 @@ int main(){
 
         if (!leftDown && prevLeft) {                 /* release edge: action  */
             bool fire = false;
-            if (pressHit == 10) {
+            if (pressHit == 11 && g_dlg.open) {
+                /* 对话框点击收尾：关闭按钮 / 列表项都要求按下与释放落在
+                   同一目标上；拖过标题栏松手不算点击。 */
+                if (g_dlg.press_close && dlg_close_hit(mx, my)) {
+                    g_dlg.press_close = false;
+                    dlg_close(comp, -1, "close-button");
+                    wmDirty = true;
+                } else if (g_dlg.pressed_item) {
+                    const int idx = dlg_item_at(mx, my);
+                    g_dlg.pressed_item = false;
+                    if (idx >= 0 && idx == g_dlg.press_item) {
+                        dlg_close(comp, idx, "click");
+                        wmDirty = true;
+                    }
+                }
+                g_dlg.dragging = false;
+                pressHit = 0;
+            } else if (pressHit == 10) {
                 /* 开始按钮：释放仍在同一按钮上才 toggle。 */
                 fire = start_btn_hit(mx, my, scrH, (uint32_t)barH);
             } else if (pressHit == 9) {
@@ -2279,18 +2987,26 @@ int main(){
                 fire = (idx >= 0 && idx == g_startPressIdx);
             } else if (pressHit >= 2 && pressHit <= 4 &&
                 (wmMode == WM_NORMAL || wmMode == WM_MAX)) {
-                int32_t lx = bx + bw - (5 - pressHit) * (int32_t)SKYWIN_BTN_W;
-                fire = inBox(lx, by, (int32_t)SKYWIN_BTN_W, th);
+                int32_t lx = 0, lw = 0;
+                SkyCtrlRect(bw, pressHit - 2, &lx, &lw);
+                fire = inBox(bx + lx, by, lw, th);
             } else if (pressHit == 5) {
-                /* fire only if the release stays inside the same pill. */
-                TBRect tr[12];
-                int nt = tb_layout(tr, 12, wmMode == WM_CLOSED, wmMode == WM_MIN,
-                                   console_font(),
-                                   (int32_t)scrW - TB_LEFT_MARGIN - SKY_TRAY_RESERVE);
-                for (int i = 0; i < nt; i++)
-                    if (tr[i].id == tbPressId && mx >= tr[i].x &&
-                        mx < tr[i].x + tr[i].w && my >= tbY0 && my < tbY0 + tbH)
-                        fire = true;
+                /* fire only if the release stays inside the same pill/icon. */
+                if (g_sky_policy.shell == SKY_SHELL_MACOS) {
+                    const int appState = (wmMode == WM_CLOSED) ? 2
+                                       : ((wmMode == WM_MIN) ? 1 : 0);
+                    const int did = dock_item_at(mx, my, scrW, scrH, appState);
+                    fire = (did >= 0 && did == tbPressId);
+                } else {
+                    TBRect tr[12];
+                    int nt = tb_layout(tr, 12, wmMode == WM_CLOSED, wmMode == WM_MIN,
+                                       console_font(),
+                                       (int32_t)scrW - TB_LEFT_MARGIN - SKY_TRAY_RESERVE);
+                    for (int i = 0; i < nt; i++)
+                        if (tr[i].id == tbPressId && mx >= tr[i].x &&
+                            mx < tr[i].x + tr[i].w && my >= tbY0 && my < tbY0 + tbH)
+                            fire = true;
+                }
             }
 
             /* Generic-client release (old pressHit 7/9): fire an armed close
@@ -2354,7 +3070,7 @@ int main(){
                     if (press_focus_pid == place.client_pid)
                         press_focus_pid = 0;
                     wm_refocus();   /* 焦点立即转移到下一个可见窗口 */
-                    wm_draw_taskbar(wallBuf, cleanBar, scrW, scrH, 1, &fireDT, haveDT);
+                    shell_redraw(1, &fireDT, haveDT);
                     wmDirty = true;
                 } else if (pressHit == 4) {                 /* close: kill + unregister */
                     wmMode = WM_CLOSED;
@@ -2370,13 +3086,13 @@ int main(){
                     if (press_focus_pid == place.client_pid)
                         press_focus_pid = 0;
                     wm_refocus();   /* 焦点立即转移 (console 已关闭) */
-                    wm_draw_taskbar(wallBuf, cleanBar, scrW, scrH, 2, &fireDT, haveDT);
+                    shell_redraw(2, &fireDT, haveDT);
                     wmDirty = true;
                 } else if (pressHit == 3 && wmMode != WM_MIN &&
                            (ensure_max_surf())) {    /* maximize toggle  */
                     if (wmMode == WM_NORMAL) {
                         wmMode = WM_MAX;
-                        wm_apply_max(&consoleWin, maxSurf, maxW, maxH);
+                        wm_apply_max(&consoleWin, maxSurf, maxW, maxH, maxTop);
                     } else if (wmMode == WM_MAX) {
                         wmMode = WM_NORMAL;
                         wm_apply_normal(&consoleWin, &place, normX, normY,
@@ -2394,7 +3110,7 @@ int main(){
                             /* restore the pre-minimize mode */
                             if (wm_prior == WM_MAX && maxSurf) {
                                 wmMode = WM_MAX;
-                                wm_apply_max(&consoleWin, maxSurf, maxW, maxH);
+                                wm_apply_max(&consoleWin, maxSurf, maxW, maxH, maxTop);
                             } else {
                                 wmMode = WM_NORMAL;
                                 wm_prior = WM_NORMAL;
@@ -2422,8 +3138,7 @@ int main(){
                                 tbState = 0;
                             }
                         }
-                        wm_draw_taskbar(wallBuf, cleanBar, scrW, scrH, tbState,
-                                        &fireDT, haveDT);
+                        shell_redraw(tbState, &fireDT, haveDT);
                         wmDirty = true;
                     } else if (tbPressId >= 1) {
                         /* Generic-client pill:
@@ -2452,8 +3167,7 @@ int main(){
                         }
                         const int cs = (wmMode == WM_CLOSED) ? 2
                                        : ((wmMode == WM_MIN) ? 1 : 0);
-                        wm_draw_taskbar(wallBuf, cleanBar, scrW, scrH, cs,
-                                        &fireDT, haveDT);
+                        shell_redraw(cs, &fireDT, haveDT);
                         wmDirty = true;
                     }
                 }
@@ -2508,17 +3222,16 @@ int main(){
         }
 
         /* 审计卫生: 实际为 2 Hz (clock_gap = 500ms) */
-        if (cleanBar && now - last_clock >= clock_gap) {
+        if (cleanTop && cleanBottom && now - last_clock >= clock_gap) {
             last_clock = now;
             WmDateTime ndt;
             if (wm_read_datetime(&ndt)) {
                 int tstate = (wmMode == WM_MIN) ? 1 : (wmMode == WM_CLOSED ? 2 : 0);
-                wm_draw_taskbar(wallBuf, cleanBar, scrW, scrH, tstate,
-                                &ndt, true);
-                /* 只有任务栏条带变了 -> 局部合成即可 */
+                shell_redraw(tstate, &ndt, true);
+                /* 只有时钟所在的外壳条带变了 -> 局部合成即可 */
                 {
-                    const int32_t ty0 = (int32_t)scrH - (int32_t)barH;
-                    const int32_t ty1 = (int32_t)scrH;
+                    const int32_t ty0 = SkyPolicyClockBarTop((int32_t)scrH);
+                    const int32_t ty1 = ty0 + SkyPolicyClockBarH();
                     if (ty0 < dmg_y0) dmg_y0 = ty0;
                     if (ty1 > dmg_y1) dmg_y1 = ty1;
                 }
@@ -2571,6 +3284,13 @@ int main(){
                 if (cn > 0)
                     syscall(SYS_DBGSOUT, (uint64_t)cm, (uint64_t)cn, 0, 0, 0, 0);
 
+                /* 对话框主人退出：先静默关掉对话框（此时 owner 槽还保留标题），
+                   再摘窗口，避免对话框变成没有主的空壳。 */
+                if (g_dlg.open && g_dlg.owner &&
+                    (int32_t)g_dlg.owner->place.client_pid == ev.pid) {
+                    dlg_close(comp, -1, "owner-exit");
+                    wmDirty = true;
+                }
                 if (!wm_client_reap_pid(comp, ev.pid, &wmDirty)) {
                     if (place.client_pid &&
                         (int32_t)place.client_pid == ev.pid) {
@@ -2596,6 +3316,12 @@ int main(){
                     wmDirty = true;
                 }
                 wm_clients_sweep(comp, &wmDirty);  /* 兜底：事件丢失/溢出 */
+                if (g_dlg.open && g_dlg.owner &&
+                    (!g_dlg.owner->used ||
+                     g_dlg.owner->place.client_pid == 0)) {
+                    dlg_close(comp, -1, "owner-gone");
+                    wmDirty = true;
+                }
             }
         }
 
@@ -2647,22 +3373,32 @@ int main(){
                     if (n > 0)
                         syscall(SYS_DBGSOUT, (uint64_t)log, (uint64_t)n, 0, 0, 0, 0);
 
-                    /* 壁纸/样式已更新：任务栏 acrylic 条带重新取壁纸像素，
-                       并重绘所有窗口 chrome（内容区像素保存/恢复）。 */
-                    if (cleanBar) {
-                        memcpy(cleanBar,
-                               wallBuf + (uint64_t)(scrH - barH) * scrW,
-                               (size_t)scrW * barH * sizeof(uint32_t));
+                    /* 壁纸/样式/桌面策略已更新：按新策略重算工作区底部内缩、外壳
+                       条带、动态行带与最大化几何，再重画所有窗口 chrome。 */
+                    barH = SkyPolicyWorkBottom((int32_t)scrH);
+                    maxH = scrH - (uint32_t)barH - (uint32_t)SkyPolicyWorkTop();
+                    maxTop = SkyPolicyWorkTop();
+                    if (g_startOpen) start_menu_close();
+                    if (g_dlg.open) dlg_close(comp, -1, "policy");
+                    shell_sync_clean();
+                    apply_dyn_rows();
+                    {
                         WmDateTime thDT;
                         bool thHave = wm_read_datetime(&thDT);
-                        wm_draw_taskbar(wallBuf, cleanBar, scrW, scrH, 0,
-                                        &thDT, thHave);
+                        shell_redraw(0, &thDT, thHave);
                     }
+                    if (consoleLayer && wmMode == WM_MAX && ensure_max_surf())
+                        wm_apply_max(&consoleWin, maxSurf, maxW, maxH, maxTop);
                     repaint_console_chrome();
                     const int nc = wm_client_count();
                     for (int ci = 0; ci < nc; ci++) {
                         WmClient* wc = wm_client_by_order(ci);
-                        if (wc) wm_client_repaint_chrome(wc, &wmDirty);
+                        if (!wc) continue;
+                        bool cd = false;
+                        wm_client_apply_policy(wc, fb_width, fb_height,
+                                               (int32_t)barH, &cd);
+                        if (cd) wmDirty = true;
+                        wm_client_repaint_chrome(wc, &wmDirty);
                     }
                     /* 壁纸内容是在原缓冲里就地改写的（指针不变），必须显式
                        要求整屏重组，否则增量合成会继续显示旧的壁纸行。 */
@@ -2672,6 +3408,44 @@ int main(){
                        bandH 判据自然退回 Compose()。 */
                     dmg_y0 = 0;
                     dmg_y1 = (int32_t)fb_height;
+                } else if (cmd == SKYWIN_CMD_DIALOG_OPEN) {
+                    /* 客户端在自己的协议页里放好 SkyWinDialogRequest，WM
+                       打开一个真正属于自己的顶层对话框窗口（独立标题栏、
+                       圆角阴影、关闭键、模态输入）。 */
+                    if (cmdClient && cmdClient->place.proto) {
+                        SkyWinDialogRequest req;
+                        const volatile uint64_t* q =
+                            (const volatile uint64_t*)(uintptr_t)cmdClient->place.proto;
+                        uint8_t* dstb = (uint8_t*)&req;
+                        const uint32_t nbytes = (uint32_t)sizeof(req);
+                        for (uint32_t bi = 0; bi < nbytes; bi++) {
+                            const uint64_t w =
+                                q[SKYWIN_PROTO_DLG_PAYLOAD + (bi >> 3)];
+                            dstb[bi] = (uint8_t)(w >> ((bi & 7u) * 8u));
+                        }
+                        if (g_startOpen) start_menu_close();
+                        if (dlg_open(comp, cmdClient, &req, fb_width,
+                                     fb_height)) {
+                            wm_refocus();
+                            wmDirty = true;
+                            dmg_y0 = 0;
+                            dmg_y1 = (int32_t)fb_height;
+                        } else {
+                            /* 打开失败也要回一个结果，不能让请求方死等。 */
+                            volatile uint64_t* pq =
+                                (volatile uint64_t*)(uintptr_t)cmdClient->place.proto;
+                            pq[SKYWIN_PROTO_DLG_RESULT] = (uint64_t)(int64_t)-1;
+                            pq[SKYWIN_PROTO_DLG_STATE] = 0u;
+                            __atomic_add_fetch(&pq[SKYWIN_PROTO_DLG_RSEQ], 1u,
+                                               __ATOMIC_RELEASE);
+                        }
+                    }
+                } else if (cmd == SKYWIN_CMD_DIALOG_CANCEL) {
+                    if (g_dlg.open && g_dlg.owner == cmdClient) {
+                        dlg_close(comp, -1, "client-cancel");
+                        wm_refocus();
+                        wmDirty = true;
+                    }
                 } else if (cmd == SKYWIN_CMD_SPAWN_INSTALLER) {
                     /* 打开 Installer: 已存在则 restore/raise/聚焦, 不存在则 spawn
                        后立即置顶+聚焦 (命令发起后焦点应落在新窗口上)。 */
@@ -2748,7 +3522,7 @@ int main(){
             prev_x = mx;
             prev_y = my;
             /* 只有**几何变化** (拖动/缩放) 才需要强制重组 (光标已在上方贴好)。 */
-            if (dragging || resizing || wm_client_any_drag()) {
+            if (dragging || resizing || g_dlg.dragging || wm_client_any_drag()) {
                 comp.Compose();
                 last_scene = now;
             }

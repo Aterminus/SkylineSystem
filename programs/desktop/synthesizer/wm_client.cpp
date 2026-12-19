@@ -5,6 +5,7 @@
 #include <synthesizer/wm_client.h>
 #include <graphic/fb.h>
 #include "sky_style.h"
+#include "sky_policy.h"
 #include <syscall.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,12 +42,13 @@ static bool rz_prepare(int32_t pitch, int32_t rows) {
 }
 
 static bool rz_client_surface(WmClient* c, int32_t pitch, int32_t rows) {
-    if (c->rzSurf && c->rzPitch >= pitch) return true;
+    if (c->rzSurf && c->rzPitch >= pitch && c->rzRows >= rows) return true;
     uint32_t* p = (uint32_t*)malloc((size_t)pitch * (size_t)rows * sizeof(uint32_t));
     if (!p) return false;
     free(c->rzSurf);
     c->rzSurf  = p;
     c->rzPitch = pitch;
+    c->rzRows  = rows;
     return true;
 }
 
@@ -215,6 +217,7 @@ static void wm_drop(Compositor& comp, WmClient* c) {
     free(c->rzSurf);
     c->rzSurf = nullptr;
     c->rzPitch = 0;
+    c->rzRows = 0;
     c->place.client_pid = 0;
     c->layer = nullptr;          /* retired/freed by the compositor */
     c->used = false;
@@ -271,21 +274,41 @@ void wm_client_toggle_max(WmClient* c, int32_t scrW, int32_t scrH,
     if (!c->maximized) {
         c->savedX = c->bodyX; c->savedY = c->bodyY;
         c->savedW = c->bodyW; c->savedH = c->bodyH;
+        const int32_t top   = SkyPolicyWorkTop();
+        const int32_t workH = scrH - taskbarH - top;
         int32_t nw = scrW - 2 * M;
-        int32_t nh = (scrH - taskbarH) - 2 * M;
+        int32_t nh = workH - 2 * M;
         if (nw < (int32_t)SKYWIN_MIN_W) nw = (int32_t)SKYWIN_MIN_W;
         if (nh < (int32_t)SKYWIN_MIN_H) nh = (int32_t)SKYWIN_MIN_H;
         const int32_t pitch = scrW + 2 * M;
-        const int32_t rows  = (scrH - taskbarH) + 2 * M;
+        const int32_t rows  = workH + 2 * M;
         if (!rz_client_surface(c, pitch, rows)) return;
         c->maximized = true;
         rz_paint_full(c, c->rzPitch, nw, nh);
-        rz_apply(c, M, M, nw, nh, c->rzSurf, c->rzPitch);
+        rz_apply(c, M, top + M, nw, nh, c->rzSurf, c->rzPitch);
     } else {
         c->maximized = false;
         rz_apply(c, c->savedX, c->savedY, (int32_t)c->savedW, (int32_t)c->savedH,
                  nullptr, 0);
     }
+    if (dirty) *dirty = true;
+}
+
+void wm_client_apply_policy(WmClient* c, int32_t scrW, int32_t scrH,
+                            int32_t taskbarH, bool* dirty) {
+    if (!c || !c->used || !c->layer || c->minimized || !c->maximized) return;
+    const int32_t M = (int32_t)SKYWIN_SHADOW;
+    const int32_t top = SkyPolicyWorkTop();
+    const int32_t workH = scrH - taskbarH - top;
+    int32_t nw = scrW - 2 * M;
+    int32_t nh = workH - 2 * M;
+    if (nw < (int32_t)SKYWIN_MIN_W) nw = (int32_t)SKYWIN_MIN_W;
+    if (nh < (int32_t)SKYWIN_MIN_H) nh = (int32_t)SKYWIN_MIN_H;
+    const int32_t pitch = scrW + 2 * M;
+    const int32_t rows  = workH + 2 * M;
+    if (!rz_client_surface(c, pitch, rows)) return;
+    rz_paint_full(c, c->rzPitch, nw, nh);
+    rz_apply(c, M, top + M, nw, nh, c->rzSurf, c->rzPitch);
     if (dirty) *dirty = true;
 }
 
@@ -382,19 +405,24 @@ void wm_client_press(Compositor& comp, WmClient* c, int32_t mx, int32_t my) {
     int32_t bx, by, bw, bh;
     wm_body(c, &bx, &by, &bw, &bh);
     const int32_t th = (int32_t)SKYWIN_TITLE_H;
-    int32_t btnStart = bx + bw - 3 * (int32_t)SKYWIN_BTN_W;
-    int32_t closeL   = bx + bw - (int32_t)SKYWIN_BTN_W;
-    int32_t maxL     = bx + bw - 2 * (int32_t)SKYWIN_BTN_W;
-    if (mx >= closeL && mx < closeL + (int32_t)SKYWIN_BTN_W &&
-        my >= by && my < by + th) {
+    int hitWhich = -1;
+    if (my >= by && my < by + th) {
+        for (int which = 2; which >= 0; which--) {
+            int32_t lx = 0, lw = 0;
+            SkyCtrlRect(bw, which, &lx, &lw);
+            if (mx >= bx + lx && mx < bx + lx + lw) {
+                hitWhich = which;
+                break;
+            }
+        }
+    }
+    if (hitWhich == 2) {
         c->pressClose = true;             /* close button armed            */
-    } else if (mx >= maxL && mx < maxL + (int32_t)SKYWIN_BTN_W &&
-               my >= by && my < by + th) {
+    } else if (hitWhich == 1) {
         c->pressMax = true;               /* maximize button armed         */
-    } else if (mx >= btnStart && mx < btnStart + (int32_t)SKYWIN_BTN_W &&
-               my >= by && my < by + th) {
+    } else if (hitWhich == 0) {
         c->pressMin = true;               /* minimize button armed         */
-    } else if (my < by + th && mx < btnStart) {
+    } else if (my < by + th) {
         c->dragging  = true;              /* caption drag armed            */
         c->grabX = mx - (int32_t)c->win.PosX;
         c->grabY = my - (int32_t)c->win.PosY;
@@ -449,8 +477,9 @@ void wm_client_resize_drag(WmClient* c, int32_t mx, int32_t my,
                            bool* dirty) {
     if (!c || !c->used || !c->resizing) return;
     const int32_t M     = (int32_t)SKYWIN_SHADOW;
+    const int32_t top   = SkyPolicyWorkTop();
     const int32_t maxW  = scrW;
-    const int32_t maxH  = scrH - taskbarH;
+    const int32_t maxH  = scrH - taskbarH - top;
     const int32_t minW  = (int32_t)SKYWIN_MIN_W;
     const int32_t minH  = (int32_t)SKYWIN_MIN_H;
 
@@ -464,8 +493,9 @@ void wm_client_resize_drag(WmClient* c, int32_t mx, int32_t my,
     if (nh < minH) { if (c->rzDir & 4) ny -= (minH - nh); nh = minH; }
     if (nw > maxW) nw = maxW;
     if (nh > maxH) nh = maxH;
+    const int32_t topLimit = top > 0 ? top : -M;
     if (nx < -M) { nw += (nx + M); nx = -M; if (nw < minW) nw = minW; }
-    if (ny < -M) { nh += (ny + M); ny = -M; if (nh < minH) nh = minH; }
+    if (ny < topLimit) { nh += (ny - topLimit); ny = topLimit; if (nh < minH) nh = minH; }
 
     /* back at the spawn size -> present the client's own surface again */
     if (nw == (int32_t)(c->place.w - 2u * M) &&
@@ -497,7 +527,7 @@ void wm_client_resize_end(WmClient* c, int32_t scrW, int32_t scrH,
     /* Full chrome (SDF + shadow) exactly once, at the final geometry. The
        buffer is sized for the whole work area so later drags never realloc. */
     const int32_t pitch = scrW + 2 * M;
-    const int32_t rows  = (scrH - taskbarH) + 2 * M;
+    const int32_t rows  = (scrH - taskbarH - SkyPolicyWorkTop()) + 2 * M;
     if (!rz_client_surface(c, pitch, rows)) return;
     rz_paint_full(c, c->rzPitch, (int32_t)c->bodyW, (int32_t)c->bodyH);
     rz_apply(c, c->bodyX, c->bodyY, (int32_t)c->bodyW, (int32_t)c->bodyH,
@@ -517,34 +547,30 @@ void wm_client_release(Compositor& comp, int32_t mx, int32_t my,
     WmClient* c = g_press;
     g_press = nullptr;
 
-    if (c && c->used && c->pressClose) {
-        /* fire only if the release is still inside the close button — the
-           same press-and-release-inside rule the console buttons use. */
+    if (c && c->used && (c->pressClose || c->pressMin || c->pressMax)) {
+        /* fire only if the release is still inside the armed control — the
+           same press-and-release-inside rule the console buttons use. The
+           control rectangles come from the shell policy, so left-side macOS
+           traffic lights work without any change here. */
         int32_t bx, by, bw, bh;
         wm_body(c, &bx, &by, &bw, &bh);
-        int32_t closeL = bx + bw - (int32_t)SKYWIN_BTN_W;
-        if (mx >= closeL && mx < closeL + (int32_t)SKYWIN_BTN_W &&
-            my >= by && my < by + (int32_t)SKYWIN_TITLE_H)
+        int hitWhich = -1;
+        if (my >= by && my < by + (int32_t)SKYWIN_TITLE_H) {
+            for (int which = 2; which >= 0; which--) {
+                int32_t lx = 0, lw = 0;
+                SkyCtrlRect(bw, which, &lx, &lw);
+                if (mx >= bx + lx && mx < bx + lx + lw) {
+                    hitWhich = which;
+                    break;
+                }
+            }
+        }
+        if (hitWhich == 2 && c->pressClose) {
             wm_client_close(comp, c);
-    }
-
-    if (c && c->used && c->pressMin) {
-        /* minimize fires with the same release-inside rule. */
-        int32_t bx, by, bw, bh;
-        wm_body(c, &bx, &by, &bw, &bh);
-        int32_t minL = bx + bw - 3 * (int32_t)SKYWIN_BTN_W;
-        if (mx >= minL && mx < minL + (int32_t)SKYWIN_BTN_W &&
-            my >= by && my < by + (int32_t)SKYWIN_TITLE_H)
+            c = nullptr;             /* slot freed: skip remaining arms */
+        } else if (hitWhich == 0 && c->pressMin) {
             wm_client_minimize(comp, c);
-    }
-
-    if (c && c->used && c->pressMax) {
-        /* maximize fires with the same release-inside rule. */
-        int32_t bx, by, bw, bh;
-        wm_body(c, &bx, &by, &bw, &bh);
-        int32_t maxL = bx + bw - 2 * (int32_t)SKYWIN_BTN_W;
-        if (mx >= maxL && mx < maxL + (int32_t)SKYWIN_BTN_W &&
-            my >= by && my < by + (int32_t)SKYWIN_TITLE_H) {
+        } else if (hitWhich == 1 && c->pressMax) {
             bool d = false;
             wm_client_toggle_max(c, scrW, scrH, taskbarH, &d);
             if (d && dirty) *dirty = true;
@@ -571,9 +597,10 @@ void wm_client_drag_all(Compositor& comp, int32_t mx, int32_t my,
         int32_t bodyW = (int32_t)c->bodyW;
         /* keep >=120px of the body on screen and above the taskbar (the
            same policy the console caption drag uses) */
+        const int32_t top = SkyPolicyWorkTop();
         const int32_t xLo = -(bodyW + 2 * m - 120);
         const int32_t xHi = scrW - 120;
-        const int32_t yLo = -m;
+        const int32_t yLo = top - m;
         const int32_t yHi = scrH - taskbarH - th - m;
         if (nx < xLo) nx = xLo;
         if (nx > xHi) nx = xHi;
@@ -780,7 +807,22 @@ int wm_client_push_mouse(WmClient* c, int32_t mx, int32_t my, uint32_t buttons) 
 /* 重绘一个客户端的 chrome（使用当前运行期 theme），只把内容区像素原位保存/
    恢复，避免破坏客户端绘制的内容。用于 Settings 加载新 .lua 后立即生效。 */
 void wm_client_repaint_chrome(WmClient* c, bool* dirty) {
-    if (!c || !c->used || !c->place.desk_surf) return;
+    if (!c || !c->used) return;
+    /* 最大化窗口当前呈现的是 WM 的 rzSurf（全工作区不透明面），不是客户端
+       共享表面：只给共享表面重绘 chrome 屏幕上看不到变化。先把最大/缩放面
+       按新策略重画，再走常规路径。 */
+    if (c->maximized && c->rzSurf) {
+        rz_paint_full(c, c->rzPitch, (int32_t)c->bodyW, (int32_t)c->bodyH);
+        if (dirty) *dirty = true;
+        return;
+    }
+    if (!c->place.desk_surf) return;
+    if (c->rzSurf && (c->bodyW != c->place.w - 2u * SKYWIN_SHADOW ||
+                      c->bodyH != c->place.h - 2u * SKYWIN_SHADOW)) {
+        rz_paint_full(c, c->rzPitch, (int32_t)c->bodyW, (int32_t)c->bodyH);
+        if (dirty) *dirty = true;
+        return;
+    }
     volatile uint64_t* q = (volatile uint64_t*)c->place.proto;
     uint32_t cw = q ? (uint32_t)q[SKYWIN_PROTO_CONTENT_W] : 0u;
     uint32_t ch = q ? (uint32_t)q[SKYWIN_PROTO_CONTENT_H] : 0u;
