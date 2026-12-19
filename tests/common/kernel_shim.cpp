@@ -76,19 +76,28 @@ extern "C" int32_t snprintf_(char *buf, size_t size, const char *fmt, ...) {
 // ---------------- VMM 页池（记账泄漏） ----------------
 pagemap_t *kernel_pagemap = nullptr;
 static std::mutex g_page_lock;
-static std::unordered_map<void*, uint64_t> g_live_pages;
-static std::unordered_map<void*, uintptr_t> g_live_ra;
+/* 映射表刻意不走静态对象析构: .fini_array 里的 shim_free_all_pages 晚于
+   __cxa_atexit 注册的 C++ 静态析构, 若表已被销毁, 退出遍历会踩到释放后的
+   节点 (glibc tcache 混淆指针 → SIGSEGV)。堆分配 + 静态指针让表活到进程最后。 */
+static std::unordered_map<void*, uint64_t> &live_pages() {
+    static auto *m = new std::unordered_map<void*, uint64_t>();
+    return *m;
+}
+static std::unordered_map<void*, uintptr_t> &live_ra() {
+    static auto *m = new std::unordered_map<void*, uintptr_t>();
+    return *m;
+}
 static uint64_t g_live_page_count = 0;
 static uintptr_t g_heap_lo = ~(uintptr_t)0, g_heap_hi = 0;
 static uint32_t g_fail_next = 0;
 static int g_fail_all = 0;
 
 /* LSAN 支持: 进程退出时归还全部 shim 页池 —— 之后 LSAN 报告的泄漏即真实泄漏。
-   注: 不要调用 g_live_pages.clear() —— ASAN 下 free 池页后对桶数组的 memset
+   注: 不要调用 live_pages().clear() —— ASAN 下 free 池页后对桶数组的 memset
    会误报 UAF; 进程即将退出, 无需清表。 */
 __attribute__((destructor)) static void shim_free_all_pages(void) {
     std::lock_guard<std::mutex> g(g_page_lock);
-    for (auto &kv : g_live_pages) free(kv.first);
+    for (auto &kv : live_pages()) free(kv.first);
     g_live_page_count = 0;
 }
 
@@ -97,10 +106,10 @@ extern "C" void vmm_set_fail_all(int on) { g_fail_all = on; }
 extern "C" void dump_live_pages(void) {
     std::lock_guard<std::mutex> g(g_page_lock);
     printf("== LIVE PAGES (%llu total) ==\n", (unsigned long long)g_live_page_count);
-    for (auto &kv : g_live_pages) {
+    for (auto &kv : live_pages()) {
         printf("  page=%p npages=%llu alloc_site_ra=0x%llx\n",
                kv.first, (unsigned long long)kv.second,
-               (unsigned long long)g_live_ra[kv.first]);
+               (unsigned long long)live_ra()[kv.first]);
     }
 }
 
@@ -116,8 +125,8 @@ namespace VMM {
         if (posix_memalign(&p, 4096, bytes) != 0) return nullptr;
         memset(p, 0, bytes);
         std::lock_guard<std::mutex> g(g_page_lock);
-        g_live_pages[p] = npages;
-        g_live_ra[p] = (uintptr_t)__builtin_return_address(0);
+        live_pages()[p] = npages;
+        live_ra()[p] = (uintptr_t)__builtin_return_address(0);
         g_live_page_count += npages;
         uintptr_t a = (uintptr_t)p, b = a + bytes;
         if (a < g_heap_lo) g_heap_lo = a;
@@ -128,10 +137,10 @@ namespace VMM {
         (void)pm;
         if (!ptr) return;
         std::lock_guard<std::mutex> g(g_page_lock);
-        auto it = g_live_pages.find(ptr);
-        if (it != g_live_pages.end()) {
+        auto it = live_pages().find(ptr);
+        if (it != live_pages().end()) {
             g_live_page_count -= it->second;
-            g_live_pages.erase(it);
+            live_pages().erase(it);
         }
         free(ptr);
     }
