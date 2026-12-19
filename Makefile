@@ -138,6 +138,9 @@ endif
 	@# 3) demo .ko + 单一 modules.saf。
 	@echo "Building Kernel Modules (.ko)!"
 	cd kernel && $(MAKE) SS_BUILD_DIR="$(SS_BUILD_DIR)" modules
+	@# 3.5) SSFL 是独立仓库（主仓库 .gitignore 忽略 SSFL/），存在时顺带编译
+	@#      纯模块 Linux 兼容层 ssfl_linux.ko；CI 干净检出没有该目录则跳过。
+	@if [ -f SSFL/Makefile ]; then $(MAKE) -C SSFL; fi
 	@# SkylineBoot 只加载一个内核模块归档：modules.saf 内含全部 .ko。
 	cd kernel && $(MAKE) SS_BUILD_DIR="$(SS_BUILD_DIR)" modules-saf
 

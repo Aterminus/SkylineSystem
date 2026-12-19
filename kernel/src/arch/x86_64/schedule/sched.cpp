@@ -395,6 +395,12 @@ static void reclaim_zombie_list(cpu_t *cpu, thread_t *head) {
 
 extern void sys_sysinfo_idle_refresh(void);
 void sched_idle() {
+    /* 内核线程初始 RFLAGS=0x202（IF=1）。空闲线程首轮进入时如果开着中断，
+     * 定时器可能在 file_cache_idle_handler() 持每核文件缓存锁时抢占本线程；
+     * 本线程随后长期排在桌面任务后面，锁就留在被挂起的栈上，别的 CPU 一碰
+     * 这把锁就永远自旋（Explorer 退出后 `STALL WATCHDOG` 的根因）。循环体
+     * 本身只在 hlt 时开中断，这里把入口也收口成 IF=0。 */
+    asm volatile("cli" ::: "memory");
     while (true) {
         cpu_t *cpu = this_cpu();
         PREFETCH_RH(&cpu->zombie_list);

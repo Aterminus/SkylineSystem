@@ -64,12 +64,12 @@ echo "qemu-smoke: booting $ISO (wait=${WAIT}s mem=$MEM smp=$SMP desktop=$DESKTOP
 QPID=$!
 
 FINAL="desktop ready"
-[ "$DESKTOP" -eq 0 ] && FINAL="boot load: 43 requested, 43 ready"
+[ "$DESKTOP" -eq 0 ] && FINAL="boot load: (43 requested, 43 ready|44 requested, 44 ready)"
 
 now() { date +%s; }
 deadline=$(( $(now) + WAIT ))
 while [ "$(now)" -lt "$deadline" ]; do
-    if grep -aq "$FINAL" "$LOG" 2>/dev/null; then break; fi
+    if grep -aqE "$FINAL" "$LOG" 2>/dev/null; then break; fi
     if ! kill -0 "$QPID" 2>/dev/null; then break; fi
     sleep 1
 done
@@ -78,7 +78,7 @@ wait "$QPID" 2>/dev/null
 
 fail=0
 need() {
-    if grep -aq "$1" "$LOG"; then
+    if grep -aqE "$1" "$LOG"; then
         echo "qemu-smoke: OK   $2"
     else
         echo "qemu-smoke: FAIL missing: $2" >&2
@@ -86,7 +86,7 @@ need() {
     fi
 }
 forbid() {
-    if grep -aq "$1" "$LOG"; then
+    if grep -aqE "$1" "$LOG"; then
         echo "qemu-smoke: FAIL fatal pattern: $2" >&2
         fail=1
     else
@@ -97,7 +97,7 @@ forbid() {
 need "VMM: huge-page split self-test: PASS" "huge-page split self-test"
 need "VMM: 1GB split self-test: PASS"       "1GB split self-test"
 need "KMOD_SELFTEST PASS 14/14"             "kmod selftest 14/14"
-need "boot load: 43 requested, 43 ready"    "43 boot modules ready"
+need "boot load: (43 requested, 43 ready|44 requested, 44 ready)" "43/44 boot modules ready"
 need "kernel exports: 249 symbol"           "249 kernel exports"
 [ "$DESKTOP" -eq 1 ] && need "desktop ready" "desktop ready"
 
