@@ -1421,6 +1421,9 @@ static bool dlg_open(Compositor& comp, WmClient* owner,
                                        sizeof(uint32_t));
         if (!g_dlg.surf) return false;
     }
+    /* dlg_paint() 以 g_dlg.open 作为绘制前提：先置位再把首帧画进表面，
+       否则首次打开时表面仍是未初始化内存，窗口注册后看起来是空白。 */
+    g_dlg.open = true;
     dlg_paint();
 
     g_dlg.win.PosX = (uint32_t)(g_dlg.body_x - (int32_t)SKYWIN_SHADOW);
@@ -1433,7 +1436,6 @@ static bool dlg_open(Compositor& comp, WmClient* owner,
     g_dlg.win.FrameEndY = DLG_SURF_H;
     g_dlg.win.FbAddr = (uint64_t)(uintptr_t)g_dlg.surf;
     g_dlg.win.HasAlpha = 1;
-    g_dlg.open = true;
     g_dlg.layer = comp.RegisterWindowAuto(&g_dlg.win);
     if (!g_dlg.layer) {
         g_dlg.open = false;
