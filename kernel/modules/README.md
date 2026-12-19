@@ -24,7 +24,7 @@ kernel/modules/
 ├── common/                      # 所有架构共享的组件实现（原 kernel/src 非 arch 目录）
 │   ├── acpi/                    #   ACPI/MADT 表解析（kernel.arch.acpi）
 │   ├── drivers/                 #   块/网络/USB/输入/显示设备驱动实现
-│   ├── fs/                      #   VFS/FAT/ext4(lwext4)/SAF 文件系统实现
+│   ├── fs/                      #   VFS/SkyFAT/SkyExt4/SAF 文件系统实现
 │   ├── net/                     #   lwIP 协议栈
 │   ├── partition/               #   MBR/GPT 分区管理
 │   └── smbios/                  #   SMBIOS 表解析

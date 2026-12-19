@@ -79,7 +79,7 @@ These are design decisions, not bugs waiting to be fixed.
 - User-space ASLR is supported on the kernel side. The ELF loader handles ET_DYN load bias; the
   in-tree programs are linked at a static base and leave it off. An earlier version of this file said
   "no user-space ASLR", which was wrong (P3-79 wording correction).
-- No security module, no CVE numbering of our own. CVEs against vendored lwIP/lwext4/FatFs have to
+- No security module, no CVE numbering of our own. CVEs against vendored lwIP have to
   be tracked by hand, see the watch list below.
 
 ## Known risks
@@ -103,7 +103,7 @@ These are design decisions, not bugs waiting to be fixed.
 
 1. Open an issue titled `[SECURITY] ...`, with reproduction steps, the QEMU flags used and the serial
    log attached.
-2. If the problem is upstream (lwIP/lwext4/FatFs), forward it upstream and record the reference in the
+2. If the problem is upstream (lwIP), forward it upstream and record the reference in the
    issue.
 3. Once the fix is merged, update this file and docs/stability-audit.md.
 
@@ -116,7 +116,7 @@ pulls NVD `cpeMatch`, compares it with the versions pinned here and opens an iss
 | Component | vendored location | pinned version | last checked | TODO |
 |---|---|---|---|---|
 | lwIP | kernel/src/net | bundled, upstream tag not recorded | round 15 | record the upstream tag |
-| lwext4 | kernel/modules/common/fs/lwext4 | bundled | round 15 | record the upstream tag |
-| FatFs | kernel/modules/common/fs/fatfs | bundled | round 15 | record the upstream tag |
+| SkyExt4 | kernel/modules/common/fs/skyext4 | 本仓库原创实现 | 2026-12 | 本轮原创重写，无上游依赖 |
+| SkyFAT | kernel/modules/common/fs/skyfat | 本仓库原创实现 | 2026-12 | 本轮原创重写，无上游依赖 |
 | mpaland/printf | lib/stdc/outfb/printf.c | upstream MIT version | round 15 | follow upstream fixes |
 | x86mem | ablib/arch/x86_64/x86mem | written in this repo (MIT) | — | none |

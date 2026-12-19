@@ -342,6 +342,99 @@ static int sky_get_style(lua_State *L)
     return 1;
 }
 
+static int sky_set_dialog_style(lua_State *L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+
+    /* 允许 corner_radius（与窗口风格一致）或简写 radius。 */
+    lua_Integer rad = (lua_Integer)g_sky_dialog.radius;
+    lua_getfield(L, 1, "corner_radius");
+    if (lua_isnumber(L, -1)) {
+        rad = (lua_Integer)lua_tointeger(L, -1);
+    } else {
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "radius");
+        if (lua_isnumber(L, -1)) rad = (lua_Integer)lua_tointeger(L, -1);
+    }
+    lua_pop(L, 1);
+    g_sky_dialog.radius = (uint32_t)clamp_u32(rad, 0, 20);
+
+    g_sky_dialog.title_rgb = color_field(L, 1, "title_color",
+                                         g_sky_dialog.title_rgb);
+    g_sky_dialog.panel_rgb = color_field(L, 1, "panel_color",
+                                         g_sky_dialog.panel_rgb);
+    g_sky_dialog.border_rgb = color_field(L, 1, "border_color",
+                                          g_sky_dialog.border_rgb);
+    g_sky_dialog.separator_rgb = color_field(L, 1, "separator_color",
+                                             g_sky_dialog.separator_rgb);
+    g_sky_dialog.text_rgb = color_field(L, 1, "text_color",
+                                        g_sky_dialog.text_rgb);
+    g_sky_dialog.muted_rgb = color_field(L, 1, "muted_color",
+                                         g_sky_dialog.muted_rgb);
+    g_sky_dialog.accent_rgb = color_field(L, 1, "accent_color",
+                                          g_sky_dialog.accent_rgb);
+    g_sky_dialog.hover_rgb = color_field(L, 1, "hover_color",
+                                         g_sky_dialog.hover_rgb);
+    g_sky_dialog.selected_rgb = color_field(L, 1, "selected_color",
+                                            g_sky_dialog.selected_rgb);
+    g_sky_dialog.close_hover_rgb = color_field(L, 1, "close_hover_color",
+                                               g_sky_dialog.close_hover_rgb);
+    g_sky_dialog.close_press_rgb = color_field(L, 1, "close_press_color",
+                                               g_sky_dialog.close_press_rgb);
+    g_sky_dialog.close_text_rgb = color_field(L, 1, "close_color",
+                                              g_sky_dialog.close_text_rgb);
+    g_sky_dialog.close_hover_text_rgb =
+        color_field(L, 1, "close_hover_text_color",
+                    g_sky_dialog.close_hover_text_rgb);
+    g_sky_dialog.shadow_alpha =
+        clamp_u32(opt_int(L, 1, "shadow_alpha",
+                          (lua_Integer)g_sky_dialog.shadow_alpha), 0u, 100u);
+    LuaLog("[desktop] lua: set_dialog_style radius=%u title=0x%06X "
+           "panel=0x%06X accent=0x%06X selected=0x%06X\n",
+           (unsigned)g_sky_dialog.radius,
+           (unsigned)g_sky_dialog.title_rgb,
+           (unsigned)g_sky_dialog.panel_rgb,
+           (unsigned)g_sky_dialog.accent_rgb,
+           (unsigned)g_sky_dialog.selected_rgb);
+    return 0;
+}
+
+static int sky_get_dialog_style(lua_State *L)
+{
+    lua_newtable(L);
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.radius);
+    lua_setfield(L, -2, "corner_radius");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.title_rgb);
+    lua_setfield(L, -2, "title_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.panel_rgb);
+    lua_setfield(L, -2, "panel_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.border_rgb);
+    lua_setfield(L, -2, "border_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.separator_rgb);
+    lua_setfield(L, -2, "separator_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.text_rgb);
+    lua_setfield(L, -2, "text_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.muted_rgb);
+    lua_setfield(L, -2, "muted_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.accent_rgb);
+    lua_setfield(L, -2, "accent_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.hover_rgb);
+    lua_setfield(L, -2, "hover_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.selected_rgb);
+    lua_setfield(L, -2, "selected_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.close_hover_rgb);
+    lua_setfield(L, -2, "close_hover_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.close_press_rgb);
+    lua_setfield(L, -2, "close_press_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.close_text_rgb);
+    lua_setfield(L, -2, "close_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.close_hover_text_rgb);
+    lua_setfield(L, -2, "close_hover_text_color");
+    lua_pushinteger(L, (lua_Integer)g_sky_dialog.shadow_alpha);
+    lua_setfield(L, -2, "shadow_alpha");
+    return 1;
+}
+
 /* ---- 桌面外壳策略（机制/策略分离的 Lua 入口） -------------------------
  * sky.set_desktop_policy("macos") 或
  * sky.set_desktop_policy{ shell = "macos", ...可选覆盖... }
@@ -507,6 +600,8 @@ static const luaL_Reg kSkyFuncs[] = {
     {"log",               sky_log},
     {"set_window_style",  sky_set_window_style},
     {"get_style",         sky_get_style},
+    {"set_dialog_style",  sky_set_dialog_style},
+    {"get_dialog_style",  sky_get_dialog_style},
     {"set_desktop_policy", sky_set_desktop_policy},
     {"get_desktop_policy", sky_get_desktop_policy},
 
@@ -587,6 +682,19 @@ static void lua_log_style(void)
            (unsigned)g_sky_style.win_close_rgb,
            (unsigned)g_sky_style.win_paper_rgb,
            (unsigned)g_sky_style.win_shadow_alpha);
+}
+
+static void lua_log_dialog_style(void)
+{
+    LuaLog("[desktop] dialog_style: radius=%u title=0x%06X panel=0x%06X "
+           "border=0x%06X accent=0x%06X selected=0x%06X shadow=%u\n",
+           (unsigned)g_sky_dialog.radius,
+           (unsigned)g_sky_dialog.title_rgb,
+           (unsigned)g_sky_dialog.panel_rgb,
+           (unsigned)g_sky_dialog.border_rgb,
+           (unsigned)g_sky_dialog.accent_rgb,
+           (unsigned)g_sky_dialog.selected_rgb,
+           (unsigned)g_sky_dialog.shadow_alpha);
 }
 
 static void lua_log_policy(void)
@@ -694,6 +802,7 @@ static int lua_run_config(const char *path, bool allow_fallback)
         LuaLog("[desktop] lua: reload file=%s source=%s\n", use_path, source);
 
     lua_log_style();
+    lua_log_dialog_style();
     lua_log_policy();
     lua_log_wallpaper();
     return 0;

@@ -68,9 +68,9 @@
 - **18 个 demo/扩展**：源码位于 `kernel/modules/loadable/`；
 - 58 个 `.ko` 由 `tools/bin/make_modules_saf` 打进
   `kernel/bin-x86_64/modules.saf`；
-- **实现文件迁入 .ko**：AHCI/NVMe/xHCI+USB/PS2 键鼠/e1000+lwIP 胶水/ext4(lwext4)/
+- **实现文件迁入 .ko**：AHCI/NVMe/xHCI+USB/PS2 键鼠/e1000+lwIP 胶水/SkyExt4 原创实现/
   syscall.{file,proc,time,mem,random,dev,info}、display.fb、dev.core、block.core、
-  fatfs 完整实现、lwIP 协议栈、挂载点表、PCI 名称表、file-cache core、fd 操作、
+  SkyFAT 原创实现、lwIP 协议栈、挂载点表、PCI 名称表、file-cache core、fd 操作、
   ACPI 解析/MADT、RTC、HPET、LAPIC/IOAPIC、sched_bench、fd_manager 核心已从内核镜像移出，清单见
   [docs/module-implementation-migration.md](./docs/module-implementation-migration.md)；
 - 详细设计见 [docs/kernel-dynlink.md](./docs/kernel-dynlink.md)。
@@ -117,7 +117,7 @@
 | 调度/分配 | `kernel.sched.core`、`sched.install`、**`sched.policy.eevdf`**（策略座位）、**`alloc.policy`**（分配座位） |
 | 设备/PCI/块 | `kernel.dev.core`、`pci.core`、`pci.enumerate`、`block.core` |
 | 驱动 | `driver.ahci`、`nvme`、`xhci`、`e1000`、`input.ps2.kbd`、`input.ps2.mouse` |
-| 文件系统 | `fs.vfs`、`fs.ext4`（lwext4）、`fs.fatfs`、`fs.rootfs` |
+| 文件系统 | `fs.vfs`、`fs.ext4`（SkyExt4 原创）、`fs.fatfs`（SkyFAT 原创）、`fs.rootfs` |
 | 网络 | `net.netdev`（设备注册表）、`net.lwip`（协议栈 deferred 线程） |
 | 显示/用户态 | `display.fb`、`user.init`（desktop/hw 进程创建） |
 | syscall 实现 | `syscall.{file,proc,mem,info,time,dev,random}`（27 个固定槽注册；入口/语义固定） |
@@ -154,7 +154,7 @@ sti + SCHED_VEC IPI → 调度器接管 → 桌面/DOOM/lwIP
 [kmod] saf: 58 .ko accepted, 0 rejected (size=3768952)
 [kmod] boot load: 43 requested, 43 ready, 0 failed
 [dosvm] dynlink: inject kernel.mem.pmm rc=0, kernel.arch.acpi rc=0 (pins=1/1)
-[kmod] kernel exports: 260 symbol(s) published
+[kmod] kernel exports: 249 symbol(s) published
 KMOD_SELFTEST PASS 14/14
 [user.init] desktop PROCESS: 7
 ```
@@ -291,7 +291,7 @@ OOM；低内存模式优先 DOOM，桌面应用延迟/独立启动。详见
 ### 3.4 I/O、文件系统与网络
 
 - 驱动：PS/2 键鼠、framebuffer、AHCI、NVMe、USB（xHCI + MSC/HID）、e1000（82574L）。
-- 文件系统：VFS + SAF + lwext4（ext4）；FAT 目前仅部分接线；ATA/ATAPI 为未注册死代码。
+- 文件系统：VFS + SAF + 原创 SkyExt4（ext4）/ 原创 SkyFAT（FAT12/16/32）；ATA/ATAPI 为未注册死代码。
 - 网络：e1000 + lwIP 已接线：DHCP、ICMP ping、UDP/TCP 收发（QEMU slirp）；
   见 [docs/network.md](docs/network.md)。
 - 用户态：自有 libc/`printf`、ELF 加载器、线程 + TLS、共享内存；`programs/` 内
@@ -437,7 +437,7 @@ sudo apt-get install -y git make curl clang lld nasm xorriso \
 ```
 
 > 只需 x86_64 宿主；内核默认工具链为 `clang` / `clang++` / `ld.lld`
-> （可在命令行覆盖 `KCC=`/`KCXX=`/`KLD=`）。lwIP/lwext4/FatFs/flanterm 等第三方
+> （可在命令行覆盖 `KCC=`/`KCXX=`/`KLD=`）。lwIP/flanterm 等第三方
 > 源码已 vendored 在仓库内；引导器由仓库内的 `boot/` 源码（SkylineBoot）直接编译，
 > 不再下载任何预编译引导器。构建 BIOS/UEFI 引导器需要 `nasm`、`clang`、`lld-link`
 > （LLVM 18+），把 `boot/build/` 产出打入 ISO/HDD；`make run` 另需系统安装 OVMF
@@ -539,7 +539,7 @@ sh res/scripts/test/qemu_smoke.sh --wait 90 --disk disk.img
 它启动 QEMU（`-display none -serial file:`），等到 `desktop ready`（或
 `--no-desktop` 时等到 43 个 BOOT 模块就绪）就提前结束，然后逐项校验：
 `VMM: huge-page split self-test: PASS`、`KMOD_SELFTEST PASS 14/14`、
-`boot load: 43/43`、`kernel exports: 260`、桌面就绪，并拒绝 `STALL WATCHDOG` /
+`boot load: 43/43`、`kernel exports: 249`、桌面就绪，并拒绝 `STALL WATCHDOG` /
 `PANIC` / `Unhandled Exception` / `SYSTEM HALTED`。PASS 时退出 0。
 
 鼠标/多核合成门禁（同样跨平台，HMP 注入相对移动并做帧差）：
@@ -573,7 +573,7 @@ pwsh -File res/scripts/test/kmod_smoke.ps1 `
 
 期望：`KMOD SMOKE: PASS`，串口包含 `KMOD_SELFTEST PASS 14/14`、
 `[kmod] saf: 58 .ko accepted`、`[kmod] boot load: 43 requested, 43 ready, 0 failed`、
-`[kmod] kernel exports: 260 symbol(s)`、桌面 `PROCESS: 7`，且无异常/STALL。
+`[kmod] kernel exports: 249 symbol(s)`、桌面 `PROCESS: 7`，且无异常/STALL。
 另外检查 `[kdll] dynlink ready` 与 `[dosvm] dynlink: inject ... rc=0` 两行，
 它们证明统一模块类别与 DLL 式注入真的在跑。
 
@@ -624,7 +624,7 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 | [smp.md](docs/smp.md) | AP bring-up、per-CPU、GS base、XSave、SMAP/SMEP |
 | [syscall.md](docs/syscall.md) | 非 POSIX syscall ABI 参考 |
 | [gui.md](docs/gui.md) | 并行软件合成器、窗口层、光标层、SDF 圆角/阴影与已知缺陷 |
-| [filesystems.md](docs/filesystems.md) | VFS / SAF / lwext4 / FAT / 每 CPU 文件缓存 |
+| [filesystems.md](docs/filesystems.md) | VFS / SAF / 原创 SkyExt4 / 原创 SkyFAT / 每 CPU 文件缓存 |
 | [network.md](docs/network.md) | e1000 驱动 + lwIP 移植、DHCP/ping/TCP 与边界 |
 | [lua-desktop.md](docs/lua-desktop.md) | 桌面 Lua 主题脚本（LuaJIT 2.1，`lib/bin/luajit.so`）：预置 `wallpaper` FrameBuffer 变量（addr/width/height/pitch + 绘制方法）、`sky.set_window_style` 窗口主题、Lua 5.1 语法注意事项、freestanding 构建开关、标准 C 补充与 QEMU 截图门禁 |
 | [desktop-features.md](docs/desktop-features.md) | Setup 安装整个 OS（SKYOS1/LZ4 + mkdir syscall + manifest）、Settings/Lua 主题、Notepad 对话框、开始菜单 + Explorer（readdir syscall 23）、桌面快捷键、命令邮箱、QEMU 验证与 AHCI/ext4 SMP 修复 |
@@ -642,7 +642,7 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 | **机制与策略分离** | 调度器/分配器/VFS/syscall 入口等机制固定在 Tier 0；策略/实现以组件或座位形式可替换 |
 | **先深度后广度** | 只把 x86_64 做深；其他架构仅有构建配置，移植尚未实现 |
 | 边界写清楚 | 文档里明说没做什么、风险在哪（无内存隔离、协作式 quiesce、FAT stub、组件化路线图等） |
-| **Built from source** | 第三方组件（lwIP/FatFs/lwext4/flanterm/SAF/libart/hashmap/printf/x86mem/stb_truetype）均保留许可与来源说明 |
+| **Built from source** | 第三方组件（lwIP/flanterm/SAF/libart/hashmap/printf/x86mem/stb_truetype）均保留许可与来源说明 |
 
 ---
 
@@ -693,10 +693,11 @@ SPDX 头已 **100% 覆盖**（REUSE Specification 3.3）：每个源码/构建�
 全部许可文本在 `LICENSES/`。本地/CI 门禁：`tools/bin/check_spdx`。
 
 > [!NOTE]
-> 内核内 vendored 的第三方代码包括 lwIP、FatFs、lwext4、flanterm、SAF、
+> 内核内 vendored 的第三方代码包括 lwIP、flanterm、SAF、
 > 改编版 libart / tidwall hashmap、mpaland/printf、x86mem memops 与
-> stb_truetype 衍生光栅器；其许可（BSD-3 / BSD-2 / FatFs-license / MIT 等）
-> 已在源文件中保留，并在 SPDX 头/REUSE.toml 中标注对应标识符。
+> stb_truetype 衍生光栅器；其许可（BSD-3 / BSD-2 / MIT 等）
+> 已在源文件中保留，并在 SPDX 头/REUSE.toml 中标注对应标识符。ext4 与 FAT
+> 文件系统核心已是本仓库原创实现（SkyExt4 / SkyFAT）。
 
 ---
 

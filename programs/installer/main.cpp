@@ -283,6 +283,25 @@ sky.set_window_style{
     shadow_alpha = 80,
 }
 sky.log("theme: windows window style applied")
+-- Windows 11 对话框皮肤：浅色 Mica + 蓝色强调，全部参数可由脚本覆盖。
+sky.set_dialog_style{
+    corner_radius    = 10,
+    title_color      = 0xF3F3F3,
+    panel_color      = 0xFFFFFF,
+    border_color     = 0xD4D4D4,
+    separator_color  = 0xE5E5E5,
+    text_color       = 0x1B1B1B,
+    muted_color      = 0x616161,
+    accent_color     = 0x0067C0,
+    hover_color      = 0xF0F0F0,
+    selected_color   = 0xE5F1FB,
+    close_hover_color= 0xC42B1C,
+    close_press_color= 0xB3261A,
+    close_color      = 0x1B1B1B,
+    close_hover_text_color = 0xFFFFFF,
+    shadow_alpha     = 55,
+}
+sky.log("theme: windows dialog style applied")
 )LUA_WINDOWS";
 
 /* Notepad 的 Open 对话框文件索引：显示名|/mp/路径。 */

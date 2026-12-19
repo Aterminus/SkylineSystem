@@ -43,6 +43,10 @@ void SkyPaintChromeSized(FrameBuffer* s, int32_t surfW, int32_t surfH,
 void SkyPaintDialogChrome(FrameBuffer* s, int32_t surfW, int32_t surfH,
                           int32_t bodyW, int32_t bodyH,
                           const char* title, uint32_t paperRGB);
+void SkyPaintDialogChromeState(FrameBuffer* s, int32_t surfW, int32_t surfH,
+                               int32_t bodyW, int32_t bodyH,
+                               const char* title, int closeHover,
+                               int closePressed);
 void SkyPaintMaximizedChrome(FrameBuffer* s, int32_t w, int32_t h,
                              const char* title);
 
@@ -1164,9 +1168,14 @@ extern "C" void CursorThreadEntry() {
    ========================================================================== */
 #define DLG_SURF_W      560
 #define DLG_SURF_H      480
-#define DLG_BODY_W      460
-#define DLG_MAX_ROWS      9
-#define DLG_ROW_H        30
+#define DLG_BODY_W      480
+#define DLG_MAX_ROWS      8
+#define DLG_ROW_H        34
+#define DLG_PAD          16
+#define DLG_MSG_H        22
+#define DLG_BTN_H        34
+#define DLG_BTN_GAP       8
+#define DLG_BTN_W_MAX   144
 
 struct WmDialogState {
     bool       open;
@@ -1177,12 +1186,12 @@ struct WmDialogState {
     char       title[SKYWIN_DLG_TITLE_LEN];
     char       message[SKYWIN_DLG_MSG_LEN];
     char       items[SKYWIN_DLG_MAX_ITEMS][SKYWIN_DLG_ITEM_LEN];
-    int32_t    sel, scroll;
+    int32_t    sel, scroll, hover_item;
     int32_t    rows, msg_h;
     int32_t    body_x, body_y, body_w, body_h;
-    bool       pressed_item, press_close, dragging;
+    bool       pressed_item, press_close, dragging, scrolling, hover_close;
     int32_t    press_item;
-    int32_t    grab_x, grab_y;
+    int32_t    grab_x, grab_y, scroll_grab;
     Window     win;
     CompLayer* layer;
     uint32_t*  surf;
@@ -1191,12 +1200,114 @@ struct WmDialogState {
 static WmDialogState g_dlg;
 static KbdShared* g_wmKbd = nullptr;
 static int        g_wmKbdSlot = -1;
+static void dlg_paint(void);
+
+static bool dlg_is_choice(void) {
+    return g_dlg.kind == SKYWIN_DLG_KIND_CHOICE;
+}
+
+static int32_t dlg_rows_top(void) {
+    return g_dlg.body_y + (int32_t)SKYWIN_TITLE_H + DLG_PAD + g_dlg.msg_h;
+}
+
+/* 相对 body 左上角的按钮几何；paint 时加 M（表面阴影边距），
+   命中测试时加 body_x/body_y 得到屏幕坐标。 */
+static void dlg_btn_rel(int32_t i, int32_t* rx, int32_t* ry,
+                        int32_t* rw, int32_t* rh) {
+    const int32_t n = (int32_t)g_dlg.item_count > 0
+                    ? (int32_t)g_dlg.item_count : 1;
+    const int32_t avail = g_dlg.body_w - 2 * DLG_PAD;
+    int32_t w = (avail - DLG_BTN_GAP * (n - 1)) / n;
+    if (w > DLG_BTN_W_MAX) w = DLG_BTN_W_MAX;
+    if (w < 72) w = 72;
+    const int32_t total = n * w + DLG_BTN_GAP * (n - 1);
+    int32_t x = g_dlg.body_w - DLG_PAD - total;
+    if (x < DLG_PAD) x = DLG_PAD;
+    const int32_t y = (int32_t)SKYWIN_TITLE_H + DLG_PAD + g_dlg.msg_h +
+                      (g_dlg.msg_h ? 6 : 0);
+    if (rx) *rx = x + i * (w + DLG_BTN_GAP);
+    if (ry) *ry = y;
+    if (rw) *rw = w;
+    if (rh) *rh = DLG_BTN_H;
+}
+
+static void dlg_btn_geom(int32_t i, int32_t* bx, int32_t* by,
+                         int32_t* bw, int32_t* bh) {
+    int32_t rx = 0, ry = 0, rw = 0, rh = 0;
+    dlg_btn_rel(i, &rx, &ry, &rw, &rh);
+    if (bx) *bx = g_dlg.body_x + rx;
+    if (by) *by = g_dlg.body_y + ry;
+    if (bw) *bw = rw;
+    if (bh) *bh = rh;
+}
+
+/* Win11 风格列表区域的细滚动条几何：返回 false 表示当前不需要滚动条。 */
+static bool dlg_scrollbar_geom(int32_t* sx, int32_t* sy, int32_t* sw,
+                               int32_t* sh, int32_t* ty, int32_t* th) {
+    if (dlg_is_choice() || (int32_t)g_dlg.item_count <= g_dlg.rows)
+        return false;
+    const int32_t x = g_dlg.body_x + g_dlg.body_w - DLG_PAD - 1;
+    const int32_t y = dlg_rows_top() + 4;
+    const int32_t h = g_dlg.rows * DLG_ROW_H - 10;
+    const int32_t maxScroll = (int32_t)g_dlg.item_count - g_dlg.rows;
+    int32_t thumbH = (h * g_dlg.rows) / (int32_t)g_dlg.item_count;
+    if (thumbH < 24) thumbH = 24;
+    if (thumbH > h) thumbH = h;
+    int32_t thumbY = y;
+    if (maxScroll > 0) {
+        int32_t off = g_dlg.scroll;
+        if (off < 0) off = 0;
+        if (off > maxScroll) off = maxScroll;
+        thumbY = y + (h - thumbH) * off / maxScroll;
+    }
+    if (sx) *sx = x;
+    if (sy) *sy = y;
+    if (sw) *sw = 4;
+    if (sh) *sh = h;
+    if (ty) *ty = thumbY;
+    if (th) *th = thumbH;
+    return true;
+}
+
+static bool dlg_scrollbar_hit(int32_t mx, int32_t my, bool* onThumb) {
+    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+    if (!dlg_scrollbar_geom(&sx, &sy, &sw, &sh, &ty, &th)) return false;
+    if (mx < sx - 5 || mx >= sx + sw + 5) return false;
+    if (my < sy || my >= sy + sh) return false;
+    if (onThumb) *onThumb = (my >= ty && my < ty + th);
+    return true;
+}
+
+static void dlg_scrollbar_drag_to(int32_t my) {
+    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+    if (!dlg_scrollbar_geom(&sx, &sy, &sw, &sh, &ty, &th)) return;
+    const int32_t maxScroll = (int32_t)g_dlg.item_count - g_dlg.rows;
+    if (maxScroll <= 0) return;
+    const int32_t span = sh - th;
+    int32_t top = my - g_dlg.scroll_grab;
+    int32_t off = 0;
+    if (span > 0) {
+        if (top < sy) top = sy;
+        if (top > sy + span) top = sy + span;
+        off = (top - sy) * maxScroll / span;
+    }
+    if (off < 0) off = 0;
+    if (off > maxScroll) off = maxScroll;
+    if (off != g_dlg.scroll) {
+        g_dlg.scroll = off;
+        dlg_paint();
+    }
+}
 
 static void dlg_visible_sel(void) {
     if (!g_dlg.open) return;
     if (g_dlg.sel < 0) g_dlg.sel = 0;
     if (g_dlg.sel >= (int32_t)g_dlg.item_count)
         g_dlg.sel = (int32_t)g_dlg.item_count - 1;
+    if (dlg_is_choice()) {
+        g_dlg.scroll = 0;
+        return;
+    }
     if (g_dlg.sel < g_dlg.scroll) g_dlg.scroll = g_dlg.sel;
     if (g_dlg.sel >= g_dlg.scroll + g_dlg.rows)
         g_dlg.scroll = g_dlg.sel - g_dlg.rows + 1;
@@ -1207,14 +1318,22 @@ static void dlg_visible_sel(void) {
 }
 
 static void dlg_layout(int32_t scrW, int32_t scrH) {
-    int32_t rows = (int32_t)g_dlg.item_count;
-    if (rows > DLG_MAX_ROWS) rows = DLG_MAX_ROWS;
-    if (rows < 1) rows = 1;
-    g_dlg.rows = rows;
-    g_dlg.msg_h = g_dlg.message[0] ? 26 : 0;
+    g_dlg.msg_h = g_dlg.message[0] ? DLG_MSG_H : 0;
     g_dlg.body_w = DLG_BODY_W;
-    g_dlg.body_h = (int32_t)SKYWIN_TITLE_H + 10 + g_dlg.msg_h +
-                   rows * DLG_ROW_H + 40;
+    if (dlg_is_choice()) {
+        g_dlg.rows = (int32_t)g_dlg.item_count;
+        if (g_dlg.rows < 1) g_dlg.rows = 1;
+        g_dlg.scroll = 0;
+        g_dlg.body_h = (int32_t)SKYWIN_TITLE_H + DLG_PAD + g_dlg.msg_h +
+                       (g_dlg.msg_h ? 6 : 0) + DLG_BTN_H + DLG_PAD;
+    } else {
+        int32_t rows = (int32_t)g_dlg.item_count;
+        if (rows > DLG_MAX_ROWS) rows = DLG_MAX_ROWS;
+        if (rows < 1) rows = 1;
+        g_dlg.rows = rows;
+        g_dlg.body_h = (int32_t)SKYWIN_TITLE_H + DLG_PAD + g_dlg.msg_h +
+                       rows * DLG_ROW_H + DLG_PAD;
+    }
     int32_t cx = g_dlg.body_x, cy = g_dlg.body_y;
     if (g_dlg.owner) {
         cx = g_dlg.owner->bodyX + (int32_t)g_dlg.owner->bodyW / 2;
@@ -1240,17 +1359,41 @@ static void dlg_text_fit(FrameBuffer* fb, int32_t x, int32_t y,
     if (!fb || !f || !s) return;
     int32_t maxChars = maxPx / 9;
     if (maxChars < 1) maxChars = 1;
-    if (maxChars > 60) maxChars = 60;
-    char buf[68];
+    if (maxChars > 80) maxChars = 80;
+    char buf[96];
     int32_t n = 0;
-    while (s[n] && n < maxChars && n < 60) { buf[n] = s[n]; n++; }
+    while (s[n] && n < maxChars && n < 80) { buf[n] = s[n]; n++; }
+    bool ellipsis = false;
     if (s[n]) {
         if (n > maxChars - 3) n = maxChars - 3;
         if (n < 0) n = 0;
         buf[n++] = '.'; buf[n++] = '.'; buf[n++] = '.';
+        ellipsis = true;
     }
+    (void)ellipsis;
     buf[n] = '\0';
     TTF_DrawText(fb, f, x, y, buf, color);
+}
+
+static void dlg_text_center(FrameBuffer* fb, int32_t x, int32_t y,
+                            int32_t w, const char* s, uint32_t color) {
+    TTF_Font* f = console_font();
+    if (!fb || !f || !s || !s[0]) return;
+    char buf[64];
+    size_t n = strlen(s);
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    int32_t tw = 0, th = 0;
+    TTF_GetTextSize(f, buf, &tw, &th);
+    while (n > 0 && tw > w - 12) {
+        n--;
+        while (n > 0 && ((unsigned char)buf[n] & 0xC0u) == 0x80u) n--;
+        buf[n] = '\0';
+        TTF_GetTextSize(f, buf, &tw, &th);
+    }
+    int32_t px = x + (w - tw) / 2;
+    TTF_DrawText(fb, f, px, y, buf, color);
 }
 
 static void dlg_paint(void) {
@@ -1264,79 +1407,115 @@ static void dlg_paint(void) {
     fb.Height            = DLG_SURF_H;
 
     memset(g_dlg.surf, 0, (size_t)DLG_SURF_W * DLG_SURF_H * sizeof(uint32_t));
-    SkyPaintDialogChrome(&fb, DLG_SURF_W, DLG_SURF_H, g_dlg.body_w,
-                         g_dlg.body_h, g_dlg.title, SkyRGBPaper());
+    SkyPaintDialogChromeState(&fb, DLG_SURF_W, DLG_SURF_H, g_dlg.body_w,
+                              g_dlg.body_h, g_dlg.title,
+                              g_dlg.hover_close ? 1 : 0,
+                              g_dlg.press_close ? 1 : 0);
 
-    /* 内容面板：标题栏下方略亮的深色底，底部圆角行留给 chrome。 */
-    const int32_t panel_h = g_dlg.body_h - TH - SkyWinRadius();
-    if (panel_h > 0)
-        DrawFillRect(&fb, (uint64_t)(M + 1), (uint64_t)(M + TH),
-                     (uint64_t)(g_dlg.body_w - 2), (uint64_t)panel_h,
-                     0xFF17171Du);
+    const uint32_t cText  = SkyDlgRGB(g_sky_dialog.text_rgb);
+    const uint32_t cMuted = SkyDlgRGB(g_sky_dialog.muted_rgb);
+    const uint32_t cAccent = SkyDlgRGB(g_sky_dialog.accent_rgb);
+    const uint32_t cHover = SkyDlgRGB(g_sky_dialog.hover_rgb);
+    const uint32_t cSel   = SkyDlgRGB(g_sky_dialog.selected_rgb);
+    const uint32_t cTitle = SkyDlgRGB(g_sky_dialog.title_rgb);
+    const uint32_t cBorder = SkyDlgRGB(g_sky_dialog.border_rgb);
 
-    int32_t y = M + TH + 10;
+    int32_t y = M + TH + DLG_PAD;
     if (g_dlg.msg_h > 0) {
-        dlg_text_fit(&fb, M + 16, y, g_dlg.body_w - 32, g_dlg.message,
-                     0xFFFF9090u);
-        y += 26;
+        dlg_text_fit(&fb, M + DLG_PAD, y, g_dlg.body_w - 2 * DLG_PAD,
+                     g_dlg.message, cMuted);
+        y += DLG_MSG_H;
     }
 
-    const uint32_t acc = 0xFF000000u | (g_sky_policy.accent_rgb & 0xFFFFFFu);
+    if (dlg_is_choice()) {
+        for (int32_t i = 0; i < (int32_t)g_dlg.item_count; i++) {
+            int32_t rx = 0, ry = 0, bw = 0, bh = 0;
+            dlg_btn_rel(i, &rx, &ry, &bw, &bh);
+            const int32_t bx = M + rx, by = M + ry;
+            const bool sel = (i == g_dlg.sel);
+            const bool hov = (i == g_dlg.hover_item);
+            BasicDraw d(&fb);
+            if (sel) {
+                d.DrawRoundedRect((uint64_t)bx, (uint64_t)by,
+                                  (uint64_t)bw, (uint64_t)bh, 6, cAccent, true);
+                dlg_text_center(&fb, bx, by + (bh - 22) / 2, bw,
+                                g_dlg.items[i], 0xFFFFFFFFu);
+            } else {
+                uint32_t fill = hov ? cHover : cTitle;
+                d.DrawRoundedRect((uint64_t)bx, (uint64_t)by,
+                                  (uint64_t)bw, (uint64_t)bh, 6, fill, true);
+                d.DrawRoundedRect((uint64_t)bx, (uint64_t)by,
+                                  (uint64_t)bw, (uint64_t)bh, 6, cBorder, false);
+                dlg_text_center(&fb, bx, by + (bh - 22) / 2, bw,
+                                g_dlg.items[i], cText);
+            }
+        }
+        return;
+    }
+
+    const int32_t itemX = M + DLG_PAD - 6;
+    const int32_t itemW = g_dlg.body_w - 2 * DLG_PAD + 12;
+    const int32_t rowsTop = M + TH + DLG_PAD + g_dlg.msg_h;
     for (int32_t r = 0; r < g_dlg.rows; r++) {
         const int32_t idx = g_dlg.scroll + r;
         if (idx >= (int32_t)g_dlg.item_count) break;
-        const int32_t ry = y + r * DLG_ROW_H;
+        const int32_t ry = rowsTop + r * DLG_ROW_H;
         const bool sel = (idx == g_dlg.sel);
+        const bool hov = (idx == g_dlg.hover_item) && !sel;
+        BasicDraw d(&fb);
         if (sel) {
-            BasicDraw d(&fb);
-            d.DrawRoundedRect((uint64_t)(M + 12), (uint64_t)ry,
-                              (uint64_t)(g_dlg.body_w - 24),
-                              (uint64_t)(DLG_ROW_H - 4), 6, 0xFF30303Cu, true);
-            d.DrawRoundedRect((uint64_t)(M + 14), (uint64_t)(ry + 6), 3,
-                              (uint64_t)(DLG_ROW_H - 16), 1, acc, true);
+            d.DrawRoundedRect((uint64_t)itemX, (uint64_t)(ry + 1),
+                              (uint64_t)itemW, (uint64_t)(DLG_ROW_H - 4),
+                              5, cSel, true);
+            d.DrawRoundedRect((uint64_t)(itemX + 3), (uint64_t)(ry + 7),
+                              3u, (uint64_t)(DLG_ROW_H - 16), 1, cAccent, true);
+        } else if (hov) {
+            d.DrawRoundedRect((uint64_t)itemX, (uint64_t)(ry + 1),
+                              (uint64_t)itemW, (uint64_t)(DLG_ROW_H - 4),
+                              5, cHover, true);
         }
-        dlg_text_fit(&fb, M + 26, ry + 3, g_dlg.body_w - 50,
-                     g_dlg.items[idx],
-                     sel ? 0xFFFFFFFFu : 0xFFDCDCE4u);
+        dlg_text_fit(&fb, itemX + 16, ry + (DLG_ROW_H - 22) / 2,
+                     itemW - 28, g_dlg.items[idx], cText);
     }
 
-    const int32_t fy = y + g_dlg.rows * DLG_ROW_H + 6;
-    DrawFillRect(&fb, (uint64_t)(M + 16), (uint64_t)fy,
-                 (uint64_t)(g_dlg.body_w - 32), 1u, 0xFF30303Au);
-    dlg_text_fit(&fb, M + 16, fy + 3, g_dlg.body_w - 32,
-                 "Up/Down  Enter  Esc", 0xFF8E939Eu);
-    if ((int32_t)g_dlg.item_count > g_dlg.rows) {
-        char sc[24];
-        int n = snprintf(sc, sizeof(sc), "%d-%d/%u",
-                         (int)(g_dlg.scroll + 1),
-                         (int)(g_dlg.scroll + g_dlg.rows),
-                         (unsigned)g_dlg.item_count);
-        if (n > 0) {
-            const int32_t sw = n * 9;
-            dlg_text_fit(&fb, M + g_dlg.body_w - 16 - sw, fy + 3, sw + 4,
-                         sc, 0xFF8E939Eu);
-        }
+    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+    if (dlg_scrollbar_geom(&sx, &sy, &sw, &sh, &ty, &th)) {
+        BasicDraw d(&fb);
+        d.DrawRoundedRect((uint64_t)sx, (uint64_t)sy, (uint64_t)sw,
+                          (uint64_t)sh, 2, 0xFFE8E8E8u, true);
+        d.DrawRoundedRect((uint64_t)sx, (uint64_t)ty, (uint64_t)sw,
+                          (uint64_t)th, 2, 0xFF9A9A9Au, true);
     }
 }
 
 static int dlg_close_hit(int32_t mx, int32_t my) {
     if (!g_dlg.open) return 0;
-    int32_t rx = 0, rw = 0;
-    SkyCtrlRect(g_dlg.body_w, 2, &rx, &rw);
-    return mx >= g_dlg.body_x + rx && mx < g_dlg.body_x + rx + rw &&
+    /* Win11 对话框关闭按钮固定在右上角，不随桌面外壳策略（macOS/Windows）
+       移动：对话框皮肤是独立的 Win11/Fluent 外观。 */
+    const int32_t rx = g_dlg.body_x + g_dlg.body_w - (int32_t)SKYWIN_BTN_W;
+    const int32_t rw = (int32_t)SKYWIN_BTN_W;
+    return mx >= rx && mx < rx + rw &&
            my >= g_dlg.body_y &&
            my < g_dlg.body_y + (int32_t)SKYWIN_TITLE_H;
 }
 
 static int dlg_item_at(int32_t mx, int32_t my) {
     if (!g_dlg.open) return -1;
-    const int32_t x0 = g_dlg.body_x + 12;
-    const int32_t x1 = g_dlg.body_x + g_dlg.body_w - 12;
+    if (dlg_is_choice()) {
+        for (int32_t i = 0; i < (int32_t)g_dlg.item_count; i++) {
+            int32_t bx = 0, by = 0, bw = 0, bh = 0;
+            dlg_btn_geom(i, &bx, &by, &bw, &bh);
+            if (mx >= bx && mx < bx + bw && my >= by && my < by + bh)
+                return i;
+        }
+        return -1;
+    }
+    const int32_t x0 = g_dlg.body_x + DLG_PAD - 6;
+    const int32_t x1 = g_dlg.body_x + g_dlg.body_w - DLG_PAD + 6;
     if (mx < x0 || mx >= x1) return -1;
-    const int32_t rows_top = g_dlg.body_y + (int32_t)SKYWIN_TITLE_H + 10 +
-                             g_dlg.msg_h;
-    if (my < rows_top) return -1;
-    const int32_t r = (my - rows_top) / DLG_ROW_H;
+    const int32_t rowsTop = dlg_rows_top();
+    if (my < rowsTop) return -1;
+    const int32_t r = (my - rowsTop) / DLG_ROW_H;
     if (r < 0 || r >= g_dlg.rows) return -1;
     const int32_t idx = g_dlg.scroll + r;
     if (idx < 0 || idx >= (int32_t)g_dlg.item_count) return -1;
@@ -1387,6 +1566,9 @@ static void dlg_close(Compositor& comp, int result, const char* reason) {
     g_dlg.pressed_item = false;
     g_dlg.press_close = false;
     g_dlg.dragging = false;
+    g_dlg.scrolling = false;
+    g_dlg.hover_close = false;
+    g_dlg.hover_item = -1;
     comp.ForceFullCompose();
 }
 
@@ -1412,6 +1594,9 @@ static bool dlg_open(Compositor& comp, WmClient* owner,
         g_dlg.items[i][SKYWIN_DLG_ITEM_LEN - 1] = '\0';
     }
     g_dlg.sel = req->selected;
+    g_dlg.hover_item = -1;
+    g_dlg.hover_close = false;
+    g_dlg.scrolling = false;
     g_dlg.body_x = 0; g_dlg.body_y = 0;
     dlg_layout(scrW, scrH);
     dlg_visible_sel();
@@ -1481,6 +1666,18 @@ static void dlg_handle_key(Compositor& comp, uint64_t key) {
         break;
     case KBD_KEY_DOWN:
         g_dlg.sel++; dlg_visible_sel(); dlg_paint(); comp.ForceFullCompose();
+        break;
+    case KBD_KEY_LEFT:
+        if (dlg_is_choice()) {
+            g_dlg.sel--; dlg_visible_sel(); dlg_paint();
+            comp.ForceFullCompose();
+        }
+        break;
+    case KBD_KEY_RIGHT:
+        if (dlg_is_choice()) {
+            g_dlg.sel++; dlg_visible_sel(); dlg_paint();
+            comp.ForceFullCompose();
+        }
         break;
     case KBD_KEY_PGUP:
         g_dlg.sel -= g_dlg.rows; dlg_visible_sel(); dlg_paint();
@@ -2662,12 +2859,14 @@ int main(){
                 wmShortcutDirty = true;
             }
         }
-        /* 对话框列表 hover 高亮：指针停在条目上就移动选中项（键盘仍可改）。 */
-        if (g_dlg.open && !g_dlg.dragging && !g_dlg.pressed_item && ml == 0) {
+        /* 对话框列表/按钮 hover 与右上角关闭按钮 hover：只改视觉态，
+           不再用悬停偷偷移动键盘选中项（Win11 的 hover 与 selection 分离）。 */
+        if (g_dlg.open && !g_dlg.dragging && !g_dlg.scrolling && ml == 0) {
             const int hover = dlg_item_at(mx, my);
-            if (hover >= 0 && hover != g_dlg.sel) {
-                g_dlg.sel = hover;
-                dlg_visible_sel();
+            const bool closeH = dlg_close_hit(mx, my) != 0;
+            if (hover != g_dlg.hover_item || closeH != g_dlg.hover_close) {
+                g_dlg.hover_item = hover;
+                g_dlg.hover_close = closeH;
                 dlg_paint();
                 comp.ForceFullCompose();
                 wmShortcutDirty = true;
@@ -2734,25 +2933,42 @@ int main(){
                 g_dlg.pressed_item = false;
                 g_dlg.press_close = false;
                 g_dlg.dragging = false;
+                g_dlg.scrolling = false;
                 if (dlg_close_hit(mx, my)) {
                     g_dlg.press_close = true;
+                    dlg_paint();
+                    comp.ForceFullCompose();
+                    wmDirty = true;
                 } else {
-                    const int idx = dlg_item_at(mx, my);
-                    if (idx >= 0) {
-                        g_dlg.pressed_item = true;
-                        g_dlg.press_item = idx;
-                        g_dlg.sel = idx;
-                        dlg_visible_sel();
+                    bool onThumb = false;
+                    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+                    if (dlg_scrollbar_hit(mx, my, &onThumb) &&
+                        dlg_scrollbar_geom(&sx, &sy, &sw, &sh, &ty, &th)) {
+                        g_dlg.scrolling = true;
+                        g_dlg.scroll_grab = onThumb ? (my - ty) : (th / 2);
+                        dlg_scrollbar_drag_to(my);
                         dlg_paint();
                         comp.ForceFullCompose();
                         wmDirty = true;
-                    } else if (my >= g_dlg.body_y &&
-                               my < g_dlg.body_y + th &&
-                               mx >= g_dlg.body_x &&
-                               mx < g_dlg.body_x + g_dlg.body_w) {
-                        g_dlg.dragging = true;
-                        g_dlg.grab_x = mx - g_dlg.body_x;
-                        g_dlg.grab_y = my - g_dlg.body_y;
+                    } else {
+                        const int idx = dlg_item_at(mx, my);
+                        if (idx >= 0) {
+                            g_dlg.pressed_item = true;
+                            g_dlg.press_item = idx;
+                            g_dlg.sel = idx;
+                            g_dlg.hover_item = idx;
+                            dlg_visible_sel();
+                            dlg_paint();
+                            comp.ForceFullCompose();
+                            wmDirty = true;
+                        } else if (my >= g_dlg.body_y &&
+                                   my < g_dlg.body_y + th &&
+                                   mx >= g_dlg.body_x &&
+                                   mx < g_dlg.body_x + g_dlg.body_w) {
+                            g_dlg.dragging = true;
+                            g_dlg.grab_x = mx - g_dlg.body_x;
+                            g_dlg.grab_y = my - g_dlg.body_y;
+                        }
                     }
                 }
             }
@@ -2914,6 +3130,12 @@ int main(){
             dlg_move_to(comp, mx - g_dlg.grab_x, my - g_dlg.grab_y,
                         fb_width, fb_height);
 
+        if (leftDown && g_dlg.open && g_dlg.scrolling) {
+            dlg_scrollbar_drag_to(my);
+            comp.ForceFullCompose();
+            wmDirty = true;
+        }
+
         /* Generic client caption drags — one shared path for every spawned
            app (replaces the notepad-only noteDrag block). */
         if (leftDown && !g_dlg.open)
@@ -2976,9 +3198,19 @@ int main(){
                     if (idx >= 0 && idx == g_dlg.press_item) {
                         dlg_close(comp, idx, "click");
                         wmDirty = true;
+                    } else {
+                        dlg_paint();
+                        comp.ForceFullCompose();
+                        wmDirty = true;
                     }
+                } else if (g_dlg.press_close) {
+                    g_dlg.press_close = false;
+                    dlg_paint();
+                    comp.ForceFullCompose();
+                    wmDirty = true;
                 }
                 g_dlg.dragging = false;
+                g_dlg.scrolling = false;
                 pressHit = 0;
             } else if (pressHit == 10) {
                 /* 开始按钮：释放仍在同一按钮上才 toggle。 */

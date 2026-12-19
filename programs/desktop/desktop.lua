@@ -99,3 +99,31 @@ sky.set_window_style{
 
 local st = sky.get_style()
 sky.log(string.format("desktop.lua applied: radius=%d", st.corner_radius))
+
+-- ---- 对话框皮肤（Win11/Fluent，可完全用 Lua 换肤）------------------------
+-- 默认是浅色 Mica + Win11 蓝；这里显式写一遍，主题脚本可按需改成深色/品牌色：
+--   sky.set_dialog_style{ corner_radius = 10, title_color = 0xF3F3F3,
+--       panel_color = 0xFFFFFF, border_color = 0xD4D4D4, text_color = 0x1B1B1B,
+--       accent_color = 0x0067C0, hover_color = 0xF0F0F0,
+--       selected_color = 0xE5F1FB, close_hover_color = 0xC42B1C,
+--       close_hover_text_color = 0xFFFFFF, shadow_alpha = 55 }
+sky.set_dialog_style{
+    corner_radius    = 10,
+    title_color      = 0xF3F3F3,
+    panel_color      = 0xFFFFFF,
+    border_color     = 0xD4D4D4,
+    separator_color  = 0xE5E5E5,
+    text_color       = 0x1B1B1B,
+    muted_color      = 0x616161,
+    accent_color     = 0x0067C0,
+    hover_color      = 0xF0F0F0,
+    selected_color   = 0xE5F1FB,
+    close_hover_color= 0xC42B1C,
+    close_press_color= 0xB3261A,
+    close_color      = 0x1B1B1B,
+    close_hover_text_color = 0xFFFFFF,
+    shadow_alpha     = 55,
+}
+local dst = sky.get_dialog_style()
+sky.log(string.format("desktop.lua dialog style: radius=%d accent=0x%06X",
+                      dst.corner_radius, dst.accent_color))

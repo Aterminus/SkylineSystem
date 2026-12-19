@@ -36,7 +36,7 @@
 #define O_EXEC O_PATH
 #define O_SEARCH O_PATH
 
-#include <fs/lwext4/ext4.h>
+#include <fs/skyext4.h>
 #include <drivers/dev/dev.h>
 #include <klib/algorithm/hmap.h>
 #include <klib/algorithm/rbtree.h>

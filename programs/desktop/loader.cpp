@@ -230,14 +230,114 @@ void SkyPaintChromeSized(FrameBuffer *wb, int32_t surfW, int32_t surfH,
                           title, paperRGB, 0);
 }
 
-/* Dialog chrome: same rounded/shadowed body, but only ONE caption control
-   (close). The dialog window is a real WM window, so it needs its own frame;
-   it simply carries no minimize/maximize buttons. */
+/* 对话框专用 Win11/Fluent chrome：独立于普通窗口的薄荷色 chrome，
+   - 默认浅色 Mica：F3F3F3 标题栏 + FFFFFF 内容区 + D4D4D4 描边 + 10px 圆角；
+   - 标题左对齐（Segoe 风格），右上角 46x32 关闭按钮，悬停/按下变 Win11 红底白叉；
+   - 颜色/圆角/阴影全部来自 g_sky_dialog，Lua 可用 sky.set_dialog_style 换肤。
+   closeHover/closePressed 决定关闭按钮的交互态；main.cpp 在 hover/按压时重绘。 */
+void SkyPaintDialogChromeState(FrameBuffer *wb, int32_t surfW, int32_t surfH,
+                               int32_t bodyW, int32_t bodyH, const char* title,
+                               int closeHover, int closePressed) {
+    if (!wb || !wb->BaseAddress) return;
+    const int32_t M  = (int32_t)SKYWIN_SHADOW;
+    const int32_t TH = (int32_t)SKYWIN_TITLE_H;
+    const float   BW = (float)bodyW, BH = (float)bodyH;
+    const float   R  = (float)SkyDlgRadius();
+    const float   HW = BW * 0.5f, HH = BH * 0.5f;
+    const float   RX = HW - R, RY = HH - R;
+    const int32_t closeX = M + bodyW - (int32_t)SKYWIN_BTN_W;
+    const int32_t closeW = (int32_t)SKYWIN_BTN_W;
+
+    const uint32_t cTitle     = SkyDlgRGB(g_sky_dialog.title_rgb);
+    const uint32_t cPanel     = SkyDlgRGB(g_sky_dialog.panel_rgb);
+    const uint32_t cBorder    = SkyDlgRGB(g_sky_dialog.border_rgb);
+    const uint32_t cSep       = SkyDlgRGB(g_sky_dialog.separator_rgb);
+    const uint32_t cText      = SkyDlgRGB(g_sky_dialog.text_rgb);
+    const uint32_t cCloseHot  = SkyDlgRGB(g_sky_dialog.close_hover_rgb);
+    const uint32_t cCloseDown = SkyDlgRGB(g_sky_dialog.close_press_rgb);
+    const uint32_t cCloseGlyph = SkyDlgRGB(closeHover || closePressed
+                                           ? g_sky_dialog.close_hover_text_rgb
+                                           : g_sky_dialog.close_text_rgb);
+
+    const float SH_OX = 0.f, SH_OY = 6.f;
+    const float SH_RANGE = (float)SKYWIN_SHADOW - 2.f;
+    const float SH_MAX = SkyDlgShadowMax();
+
+    uint32_t *out = (uint32_t*)wb->BaseAddress;
+    for (int32_t y = 0; y < surfH; y++) {
+        const float by = (float)(y - M);
+        for (int32_t x = 0; x < surfW; x++) {
+            const float bx = (float)(x - M);
+            const uint32_t idx = (uint32_t)y * (uint32_t)surfW + (uint32_t)x;
+            const float d = rounded_sdf(bx + 0.5f - HW, by + 0.5f - HH,
+                                        RX, RY, R);
+            float cov;
+            if (d <= -0.5f) cov = 1.f;
+            else if (d >= 0.5f) cov = 0.f;
+            else cov = 0.5f - d;
+
+            uint32_t fill;
+            const bool inClose = (x >= closeX && x < closeX + closeW &&
+                                  y >= M && y < M + TH);
+            if (d > -1.0f) {
+                fill = cBorder;
+            } else if ((int32_t)by == TH - 1) {
+                fill = cSep;
+            } else if (by < (float)TH) {
+                fill = inClose && closePressed ? cCloseDown
+                     : inClose && closeHover   ? cCloseHot
+                                               : cTitle;
+            } else {
+                fill = cPanel;
+            }
+
+            if (cov >= 1.f) {
+                out[idx] = 0xFF000000u | (fill & 0x00FFFFFFu);
+                continue;
+            }
+
+            const float ds = rounded_sdf(bx + 0.5f - (HW + SH_OX),
+                                         by + 0.5f - (HH + SH_OY),
+                                         RX, RY, R);
+            float sh = 0.f;
+            if (ds < SH_RANGE) {
+                float t = sky_clamp01(1.f - ds / SH_RANGE);
+                sh = SH_MAX * t * t;
+            }
+            const float aOut = cov + sh * (1.f - cov);
+            if (aOut <= 0.003f) { out[idx] = 0; continue; }
+
+            const uint32_t fr = (fill >> 16) & 0xFF;
+            const uint32_t fg = (fill >> 8) & 0xFF;
+            const uint32_t fb = fill & 0xFF;
+            uint32_t oa = (uint32_t)(aOut * 255.f + 0.5f);
+            uint32_t orr = (uint32_t)(fr * cov / aOut + 0.5f);
+            uint32_t og  = (uint32_t)(fg * cov / aOut + 0.5f);
+            uint32_t ob  = (uint32_t)(fb * cov / aOut + 0.5f);
+            if (oa > 255) oa = 255;
+            out[idx] = (oa << 24) | (orr << 16) | (og << 8) | ob;
+        }
+    }
+
+    /* 标题文字：左对齐 16px 边距，垂直居中；Win11 对话框标题使用常规字重。 */
+    TTF_Font* font = console_font();
+    if (font && title && title[0])
+        TTF_DrawText(wb, font, M + 16, M + (TH - 22) / 2, title, cText);
+
+    /* 关闭按钮：46x32 命中矩形内画 9x9 交叉；悬停/按下时叉号变白。 */
+    const int32_t cx = closeX + closeW / 2;
+    const int32_t cy = M + TH / 2;
+    DrawLine(wb, cx - 4, cy - 4, cx + 4, cy + 4, cCloseGlyph);
+    DrawLine(wb, cx - 3, cy - 4, cx + 4, cy + 3, cCloseGlyph);
+    DrawLine(wb, cx + 4, cy - 4, cx - 4, cy + 4, cCloseGlyph);
+    DrawLine(wb, cx + 4, cy - 3, cx - 3, cy + 4, cCloseGlyph);
+}
+
 void SkyPaintDialogChrome(FrameBuffer *wb, int32_t surfW, int32_t surfH,
                           int32_t bodyW, int32_t bodyH,
                           const char* title, uint32_t paperRGB) {
-    sky_paint_chrome_impl(wb, surfW, surfH, bodyW, bodyH, 0,
-                          title, paperRGB, 1);
+    (void)paperRGB;
+    SkyPaintDialogChromeState(wb, surfW, surfH, bodyW, bodyH, title, 0, 0);
 }
 
 /* Maximized console surface: opaque, fills its whole surface (no shadow

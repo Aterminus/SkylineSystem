@@ -2,7 +2,7 @@
 //SPDX-License-Identifier: GPL-2.0-only
 #include <fs/fd.h>
 #include <fs/fc.h>
-#include <fs/lwext4/ext4.h>
+#include <fs/skyext4.h>
 #include <klib/algorithm/hmap.h>
 
 #include <klib/klib.h>

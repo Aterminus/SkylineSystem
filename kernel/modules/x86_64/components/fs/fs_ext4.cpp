@@ -1,7 +1,7 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 //SPDX-License-Identifier: GPL-2.0-only
 /* ============================================================================
- * fs_ext4.cpp —— 内建组件 kernel.fs.ext4（lwext4 内核实现）
+ * fs_ext4.cpp —— 内建组件 kernel.fs.ext4（SkyExt4 原创核心实现）
  * ----------------------------------------------------------------------------
  * 迁移自 x86_64_init 的 ext4 使用路径（原 init.cpp line 248 的
  * ext4_kernel_init(dev, "/mp/", 0)；具体挂载动作由 fs.rootfs 触发）：
@@ -11,7 +11,7 @@
  *   - 组件 init 不挂载任何文件系统（没有设备上下文）；挂载由 fs.rootfs 组件做。
  *
  * 行为不变性：mount 桥直接调用既有 ext4_kernel_init()/ext4_umount()，
- * 不改变 lwext4 任何语义。为避免"探测不存在的候选设备"把 lwext4 的
+ * 不改变 lwext4 任何语义。为避免"探测不存在的候选设备"把 SkyExt4 的
  * ext4_assert 变成内核 Panic，桥接层先做两步只读预检：
  *   1) Dev::GetSDEV(name) + classp 非空（ext4_blockdev_get 的前提）；
  *   2) 读超级块 magic（偏移 1024+0x38 = 1080，值 0xEF53）确认是 ext4。
@@ -23,7 +23,7 @@
 #include <kmod/contracts/vfs.h>
 
 #include <drivers/dev/dev.h>
-#include <fs/lwext4/ext4.h>
+#include <fs/skyext4.h>
 #include <klib/errno.h>
 #include <partition/mgr.h>
 
@@ -34,7 +34,7 @@ KCOMPONENT_BEGIN(fs_ext4, "kernel.fs.ext4", "1.0.0", KMOD_TIER_POLICY,
                  KMOD_MF_BOOT,
                  (uint64_t)(KMOD_CAP_FS | KMOD_CAP_BLOCK | KMOD_CAP_LOG |
                             KMOD_CAP_MEM_ALLOC),
-                 0, "lwext4 implementation registered into kernel.vfs.v1",
+                 0, "SkyExt4 original implementation registered into kernel.vfs.v1",
                  comp_fs_ext4_init, comp_fs_ext4_exit, 0, 0, 1000u, 200u)
 
 KCOMPONENT_IMPORT_FN(fs_ext4, kprintf_, int, (const char *, ...), "kernel",
@@ -45,7 +45,7 @@ KCOMPONENT_IMPORT(fs_ext4, vfs_ops_, kmod_vfs_ops_t *, "kernel.fs.vfs",
 /* 块设备层必须先就绪（设备注册/枚举由 kernel.block.core + pci.enumerate 负责） */
 KCOMPONENT_DEPENDS(fs_ext4, "kernel.block.core", block_core)
 
-/* lwext4 目录 API 由 kernel.syscall.file 的 fops.cpp 直接调用；按 mangled
+/* SkyExt4 目录 API 由 kernel.syscall.file 的 fops.cpp 直接调用；按 mangled
  * 符号名登记到 .out，provider 先序 + resolver 在加载期回填。 */
 KCOMPONENT_EXPORT_RAW(fs_ext4, dir_mk, "_Z11ext4_dir_mkPKc",
     &ext4_dir_mk, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
@@ -64,7 +64,7 @@ constexpr uint16_t kExt4Magic = 0xEF53u;
 
 /* 只读预检：ext4 实现能否接管这个块设备。返回 0 = 可能是 ext4。
  * 读超级块所在的第 2 个 512B 扇区（magic 在扇区内偏移 0x38 = 56），
- * 走 PartitionManager::Read —— 与 lwext4 blockdev_bread 完全同一条路径，
+ * 走 PartitionManager::Read —— 与块设备读取同一路径，
  * 因此自动获得 USE_VIRT_IMAGE / 分区起始偏移两种模式下一致的行为。 */
 int32_t ext4_device_probe(const char *dev_name, uint32_t wpart)
 {
@@ -125,7 +125,7 @@ int32_t ext4_ops_stats(const char *mount_point, uint64_t *total_bytes,
     struct ext4_mount_stats st;
     _memset(&st, 0, sizeof(st));
     int32_t r = ext4_mount_point_stats(mount_point, &st);
-    if (r != EOK)
+    if (r != 0)
         return r > 0 ? -r : r;
     uint64_t bs = (uint64_t)st.block_size;
     *total_bytes = (uint64_t)st.blocks_count * bs;
@@ -192,7 +192,7 @@ static int32_t comp_fs_ext4_init(void)
         return idx;
     }
     g_ext4_registered = true;
-    kprintf_("[fs.ext4] ready: lwext4 registered into kernel.vfs.v1 at slot %d\n",
+    kprintf_("[fs.ext4] ready: SkyExt4 original core registered into kernel.vfs.v1 at slot %d\n",
              (int)idx);
     return KMOD_OK;
 }

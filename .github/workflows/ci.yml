@@ -48,6 +48,10 @@ jobs:
         working-directory: tests
         run: make -B alloc && ./bin/alloc_test
 
+      - name: "original filesystem host suites (SkyExt4 / SkyFAT)"
+        working-directory: tests
+        run: make -B skyfs && ./bin/skyext4_test && ./bin/skyfat_test
+
       - name: "userspace libc host suite (task-11: setjmp/string/math/locale/time/stdio)"
         working-directory: tests
         run: make -B stdc && ./bin/stdc_test

@@ -81,6 +81,12 @@ static char g_dlgErr[128];
 static int  g_dlgSync = 0;
 static bool g_needFullRedraw = false;
 
+/* 垂直滚动状态（由 main 在拿到内容区高度/字体行高后初始化）。 */
+static int  g_scrollRow = 0;     /* 顶部可见的第一行（文档行号） */
+static int  g_viewRows = 1;      /* 一屏可完整显示的行数 */
+static int  g_textBottom = 0;    /* 文本区底边像素（不含底部状态条） */
+static int  g_lineH = 22;        /* 当前字体行高 */
+
 static const char* const kCloseItems[3] = {
     "Save and Close",
     "Discard and Close",
@@ -211,6 +217,26 @@ static void ed_down() {
     }
 }
 
+static int note_max_scroll(void) {
+    int m = g_nLines - g_viewRows;
+    return m > 0 ? m : 0;
+}
+
+static void note_clamp_scroll(void) {
+    int m = note_max_scroll();
+    if (g_scrollRow > m) g_scrollRow = m;
+    if (g_scrollRow < 0) g_scrollRow = 0;
+}
+
+/* 光标移出视口时自动滚动，保证编辑位置始终可见。 */
+static void note_ensure_cursor_visible(void) {
+    if (g_viewRows < 1) g_viewRows = 1;
+    if (g_curLine < g_scrollRow) g_scrollRow = g_curLine;
+    else if (g_curLine >= g_scrollRow + g_viewRows)
+        g_scrollRow = g_curLine - g_viewRows + 1;
+    note_clamp_scroll();
+}
+
 static void ed_key(uint16_t key) {
     if (key >= 0x20u && key < 0x7Fu) { ed_insert((char)key); return; }
     switch (key) {
@@ -223,6 +249,18 @@ static void ed_key(uint16_t key) {
     case KBD_KEY_DOWN:  ed_down(); return;
     case KBD_KEY_HOME:  g_curCol = 0; return;
     case KBD_KEY_END:   g_curCol = (int)strlen(g_lines[g_curLine]); return;
+    case KBD_KEY_PGUP:
+        g_curLine -= g_viewRows;
+        if (g_curLine < 0) g_curLine = 0;
+        if (g_curCol > (int)strlen(g_lines[g_curLine]))
+            g_curCol = (int)strlen(g_lines[g_curLine]);
+        return;
+    case KBD_KEY_PGDN:
+        g_curLine += g_viewRows;
+        if (g_curLine >= g_nLines) g_curLine = g_nLines - 1;
+        if (g_curCol > (int)strlen(g_lines[g_curLine]))
+            g_curCol = (int)strlen(g_lines[g_curLine]);
+        return;
     case KBD_KEY_DEL:   ed_delete(); return;
     default: return;
     }
@@ -381,6 +419,7 @@ static int note_load(const char* path, char* err, size_t errcap,
     g_nLines = nlines;
     g_curLine = 0;
     g_curCol = 0;
+    g_scrollRow = 0;
     if (truncated_out) *truncated_out = truncated;
     if (bytes_out) *bytes_out = bytes;
     return 0;
@@ -560,7 +599,11 @@ static void note_close_dialog_flow(void) {
         req.kind = SKYWIN_DLG_KIND_CHOICE;
         req.selected = 0;
         note_copy(req.title, sizeof(req.title), "Close Document");
-        if (errmsg[0]) note_copy(req.message, sizeof(req.message), errmsg);
+        if (errmsg[0])
+            note_copy(req.message, sizeof(req.message), errmsg);
+        else
+            note_copy(req.message, sizeof(req.message),
+                      "Save changes before closing?");
         for (int i = 0; i < 3; i++) note_dlg_item(&req, kCloseItems[i]);
         const int res = note_dlg_run(&req);
         if (res == 1) {                          /* Discard and Close */
@@ -626,13 +669,20 @@ static void note_text_fit(FrameBuffer* fb, TTF_Font* font, int32_t x, int32_t y,
 
 static void note_draw_status(FrameBuffer* cb, TTF_Font* font, int32_t lineH,
                              uint32_t contentW, uint32_t contentH) {
-    if (!g_status[0]) return;
+    /* 底部固定状态条：始终占位并画出分隔线，避免状态文字出现/消失时
+       文本区高度跳动；有状态消息就显示消息，否则显示静态快捷键提示。 */
     int32_t y = (int32_t)contentH - lineH - 1;
     if (y < 0) y = 0;
-    DrawFillRect(cb, 0, (uint64_t)y, contentW, (uint64_t)(lineH + 1), 0xFF121216u);
-    note_text_fit(cb, font, 8, y + 1, g_status,
-                  g_statusErr ? 0xFFFF8A8Au : 0xFF8FD3A0u,
-                  (int32_t)contentW - 16);
+    DrawFillRect(cb, 0, (uint64_t)y, contentW, 1u, 0xFF2A2A34u);
+    if (lineH > 0)
+        DrawFillRect(cb, 0, (uint64_t)(y + 1), contentW, (uint64_t)lineH,
+                     0xFF121216u);
+    const char* text = g_status[0] ? g_status
+                                   : "Ctrl+O Open   Ctrl+S Save   Ctrl+W Close";
+    const uint32_t color = g_status[0]
+                         ? (g_statusErr ? 0xFFFF8A8Au : 0xFF8FD3A0u)
+                         : 0xFF6E7280u;
+    note_text_fit(cb, font, 8, y + 1, text, color, (int32_t)contentW - 16);
 }
 
 /* ================================================================== */
@@ -646,6 +696,14 @@ static void note_handle_key(uint16_t key, uint8_t mods) {
         if (key == 'o' || key == 'O') { note_open_dialog_flow(); return; }
         if (key == 'w' || key == 'W') { note_close_dialog_flow(); return; }
         if (key == 's' || key == 'S') { note_quick_save(); return; }
+        if (key == KBD_KEY_HOME) {
+            g_curLine = 0; g_curCol = 0; return;
+        }
+        if (key == KBD_KEY_END) {
+            g_curLine = g_nLines - 1;
+            g_curCol = (int)strlen(g_lines[g_curLine]);
+            return;
+        }
         return;   /* consume other Ctrl combos so they never insert text */
     }
     ed_key(key);
@@ -692,6 +750,14 @@ int main() {
     const uint32_t INK   = 0xFFE9E9EFu;
     const uint32_t CARET = 0xFF8FD3FFu;
 
+    /* 文本区固定占用底部状态条以上的空间；g_viewRows 决定一屏行数。 */
+    g_lineH = lineH;
+    g_textBottom = (int32_t)contentH - lineH - 1;
+    if (g_textBottom < 0) g_textBottom = 0;
+    g_viewRows = (g_textBottom - PAD_Y) / lineH;
+    if (g_viewRows < 1) g_viewRows = 1;
+    g_scrollRow = 0;
+
     /* ---- 局部重绘 ---------------------------------------------------------
      * 原来每次 changed 都整页重绘: contentW*contentH*4 B 的填充 (~850 KB)
      * 加上每一行一次 TTF_DrawText。QEMU TCG 下一帧 10~30 ms, 而事件循环
@@ -731,29 +797,56 @@ int main() {
         if (y0 < frameY0) frameY0 = y0;
         if (y1 > frameY1) frameY1 = y1;
         DrawFillRect(&cb, 0, (uint64_t)y0, contentW, (uint64_t)(y1 - y0), PAPER);
-        for (int i = 0; i < g_nLines; i++) {
-            int y = PAD_Y + i * lineH;
+        for (int32_t sr = 0; sr < g_viewRows; sr++) {
+            const int i = g_scrollRow + sr;
+            if (i >= g_nLines) break;
+            const int y = PAD_Y + sr * lineH;
             if (y + lineH <= y0) continue;
             if (y >= y1) break;
             if (g_lines[i][0])
                 TTF_DrawText(&cb, font, PAD_X, y, g_lines[i], INK);
         }
         /* caret: a 2 px bar at the pixel width of the prefix text.
-           只在它所在的行带被重绘时补画 (旧光标已被同一带的清屏擦掉)。 */
+           只画在光标行处于视口内且该行带被重绘时。 */
         {
-            char prefix[NOTE_MAX_COLS];
-            int n = g_curCol;
-            if (n < 0) n = 0;
-            if (n > NOTE_MAX_COLS - 1) n = NOTE_MAX_COLS - 1;
-            memcpy(prefix, g_lines[g_curLine], (size_t)n);
-            prefix[n] = '\0';
-            int32_t px = 0, ph = 0;
-            TTF_GetTextSize(font, prefix, &px, &ph);
-            if (ph <= 0) ph = lineH;
-            int cx = PAD_X + px;
-            int cy = PAD_Y + g_curLine * lineH;
-            if (cy < y1 && cy + lineH > y0)
-                DrawFillRect(&cb, cx, cy, 2, ph, CARET);
+            const int row = g_curLine - g_scrollRow;
+            if (row >= 0 && row < g_viewRows) {
+                char prefix[NOTE_MAX_COLS];
+                int n = g_curCol;
+                if (n < 0) n = 0;
+                if (n > NOTE_MAX_COLS - 1) n = NOTE_MAX_COLS - 1;
+                memcpy(prefix, g_lines[g_curLine], (size_t)n);
+                prefix[n] = '\0';
+                int32_t px = 0, ph = 0;
+                TTF_GetTextSize(font, prefix, &px, &ph);
+                if (ph <= 0) ph = lineH;
+                const int cx = PAD_X + px;
+                const int cy = PAD_Y + row * lineH;
+                if (cy < y1 && cy + lineH > y0)
+                    DrawFillRect(&cb, cx, cy, 2, ph, CARET);
+            }
+        }
+        /* 右侧垂直滚动条：仅在内容超出一屏时显示；轨道贴右侧，滑块按
+           当前顶部行换算高度/位置。鼠标拖动滑块由主循环处理。 */
+        if (g_nLines > g_viewRows) {
+            const int32_t trackX = (int32_t)contentW - 10;
+            const int32_t trackY = PAD_Y;
+            const int32_t trackH = g_textBottom - PAD_Y - 2;
+            int32_t thumbH = (int32_t)((int64_t)trackH * g_viewRows / g_nLines);
+            if (thumbH < 24) thumbH = 24;
+            if (thumbH > trackH) thumbH = trackH;
+            const int32_t maxScroll = g_nLines - g_viewRows;
+            int32_t thumbY = trackY;
+            if (maxScroll > 0) {
+                int32_t off = g_scrollRow;
+                if (off < 0) off = 0;
+                if (off > maxScroll) off = maxScroll;
+                thumbY = trackY + (trackH - thumbH) * off / maxScroll;
+            }
+            if (trackY < y1 && trackY + trackH > y0) {
+                DrawFillRect(&cb, trackX, trackY, 6, trackH, 0xFF1B1B22u);
+                DrawFillRect(&cb, trackX + 1, thumbY, 4, thumbH, 0xFF5A6070u);
+            }
         }
         /* 状态栏自带底色填充, 只在行带相交时画 (它会盖住底部的空行) */
         const int32_t sy = (int32_t)contentH - lineH - 1;
@@ -767,6 +860,59 @@ int main() {
         render_band(0, (int32_t)contentH, false);
         commit_frame();
     };
+
+    /* 垂直滚动条几何与拖动：与 render_band 里的绘制公式保持一致。 */
+    auto scrollbar_geom = [&](int32_t* sx, int32_t* sy, int32_t* sw,
+                              int32_t* sh, int32_t* ty, int32_t* th) -> bool {
+        if (g_nLines <= g_viewRows) return false;
+        const int32_t x = (int32_t)contentW - 10;
+        const int32_t y = PAD_Y;
+        const int32_t h = g_textBottom - PAD_Y - 2;
+        int32_t thumbH = (int32_t)((int64_t)h * g_viewRows / g_nLines);
+        if (thumbH < 24) thumbH = 24;
+        if (thumbH > h) thumbH = h;
+        const int32_t maxScroll = g_nLines - g_viewRows;
+        int32_t thumbY = y;
+        if (maxScroll > 0) {
+            int32_t off = g_scrollRow;
+            if (off < 0) off = 0;
+            if (off > maxScroll) off = maxScroll;
+            thumbY = y + (h - thumbH) * off / maxScroll;
+        }
+        if (sx) *sx = x;
+        if (sy) *sy = y;
+        if (sw) *sw = 6;
+        if (sh) *sh = h;
+        if (ty) *ty = thumbY;
+        if (th) *th = thumbH;
+        return true;
+    };
+    auto scroll_set = [&](int32_t row) -> bool {
+        const int32_t maxScroll = note_max_scroll();
+        if (row < 0) row = 0;
+        if (row > maxScroll) row = maxScroll;
+        if (row == g_scrollRow) return false;
+        g_scrollRow = row;
+        return true;
+    };
+    auto scroll_track_to = [&](int32_t my, int32_t grab) -> bool {
+        int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+        if (!scrollbar_geom(&sx, &sy, &sw, &sh, &ty, &th)) return false;
+        const int32_t maxScroll = note_max_scroll();
+        const int32_t span = sh - th;
+        int32_t top = my - grab;
+        if (top < sy) top = sy;
+        if (top > sy + span) top = sy + span;
+        int32_t row = 0;
+        if (span > 0) row = (top - sy) * maxScroll / span;
+        return scroll_set(row);
+    };
+
+    uint64_t lastMouseSeq = __atomic_load_n(&q[SKYWIN_PROTO_MOUSE_SEQ],
+                                            __ATOMIC_ACQUIRE);
+    uint32_t lastMouseBtn = 0;
+    bool scrollDrag = false;
+    int32_t scrollGrab = 0;
 
     /* 输入延迟样本 (每 32 个按键批次汇总一次 p50/p99 到串口) */
     sky_lat_reset(&g_lat);
@@ -811,10 +957,10 @@ int main() {
         if (qPending > (uint64_t)g_qMax) g_qMax = (uint32_t)qPending;
         /* 内核入环时刻 (KbdEvent.tsc_lo, 低 32 位): 端到端延迟起点。 */
         uint32_t tKernel = 0;
-        /* 变化前的光标/行数/弹窗态: 决定局部重绘的行带 */
+        /* 变化前的光标/行数/滚动位置: 决定局部重绘的行带 */
         const int prevCurLine = g_curLine;
         const int prevNLines  = g_nLines;
-        const bool hadStatus  = (g_status[0] != 0);
+        const int prevScrollRow = g_scrollRow;
         /* Focus gate: only the focused notepad edits text; a non-focused
            instance still drains the ring below. */
         bool allowed = (kbdSlot < 0) || kbd_focus_allows(kbd, kbdSlot);
@@ -845,39 +991,95 @@ int main() {
             cursor++;
         }
         if (kbdSlot >= 0) kbd_reader_setpos(kbd, kbdSlot, cursor);
+        if (keyChanged) note_ensure_cursor_visible();
         /* Expire the transient status line (Saved:/Opened:/error). */
         if (g_status[0] && note_now_ms() >= g_statusUntilMs) {
             g_status[0] = '\0';
             statusChanged = true;
         }
-        if (keyChanged || statusChanged) {
-            const bool statusVisible = (g_status[0] != 0) || hadStatus;
+        /* 鼠标：滚轮 / 拖动右侧滚动条；鼠标事件由 WM 写进协议页 [16..20]。 */
+        {
+            uint64_t mseq = __atomic_load_n(&q[SKYWIN_PROTO_MOUSE_SEQ],
+                                            __ATOMIC_ACQUIRE);
+            if (mseq != lastMouseSeq) {
+                const int32_t mmx = (int32_t)__atomic_load_n(
+                    &q[SKYWIN_PROTO_MOUSE_X], __ATOMIC_ACQUIRE);
+                const int32_t mmy = (int32_t)__atomic_load_n(
+                    &q[SKYWIN_PROTO_MOUSE_Y], __ATOMIC_ACQUIRE);
+                const uint32_t mbtn = (uint32_t)__atomic_load_n(
+                    &q[SKYWIN_PROTO_MOUSE_BTN], __ATOMIC_ACQUIRE);
+                const int64_t mwheel = (int64_t)__atomic_load_n(
+                    &q[SKYWIN_PROTO_MOUSE_WHEEL], __ATOMIC_ACQUIRE);
+                lastMouseSeq = mseq;
+                const bool left = (mbtn & 1u) != 0;
+                if (mwheel != 0) {
+                    const int32_t step = (mwheel > 0 ? 1 : -1) * 3;
+                    scroll_set(g_scrollRow + step);
+                }
+                if (left && !(lastMouseBtn & 1u)) {
+                    int32_t sx = 0, sy = 0, sw = 0, sh = 0, ty = 0, th = 0;
+                    if (scrollbar_geom(&sx, &sy, &sw, &sh, &ty, &th) &&
+                        mmx >= sx - 6 && mmx < sx + sw + 6 &&
+                        mmy >= sy && mmy < sy + sh) {
+                        scrollDrag = true;
+                        scrollGrab = (mmy >= ty && mmy < ty + th)
+                                   ? (mmy - ty) : (th / 2);
+                        scroll_track_to(mmy, scrollGrab);
+                    }
+                } else if (left && scrollDrag) {
+                    scroll_track_to(mmy, scrollGrab);
+                } else if (!left && (lastMouseBtn & 1u)) {
+                    scrollDrag = false;
+                }
+                lastMouseBtn = mbtn;
+            }
+        }
+        const bool scrollChanged = (g_scrollRow != prevScrollRow);
+        if (scrollChanged) {
+            note_log("[notepad] scroll row=%d max=%d lines=%d view=%d\n",
+                     g_scrollRow, note_max_scroll(), g_nLines, g_viewRows);
+        }
+        if (keyChanged || statusChanged || scrollChanged) {
             const uint64_t t0 = keyChanged ? tFirstKey : sky_rdtsc();
             const uint64_t tr0 = sky_rdtsc();      /* 纯绘制耗时起点 */
             if (g_needFullRedraw) {
                 g_needFullRedraw = false;
                 render_full();               /* 打开新文件/换缓冲区后整页重画 */
-            } else if (SKY_FULL_REDRAW) {
-                render_full();               /* A/B: 优化前的整页重绘 */
+            } else if (SKY_FULL_REDRAW || scrollChanged) {
+                render_full();               /* A/B 整页重绘，或视口滚动 */
+            } else if (statusChanged && !keyChanged) {
+                int32_t sy = (int32_t)contentH - lineH - 1;
+                if (sy < 0) sy = 0;
+                render_band(sy, (int32_t)contentH, true);
+            } else if (statusChanged && keyChanged) {
+                render_full();
             } else if (g_nLines != prevNLines) {
                 /* 行数变了 (Enter / 行首退格 / Delete 合并行): 从最早变化的
-                   那一行一直重画到文本区末尾 —— 下面的行整体位移了。 */
-                int from = prevCurLine < g_curLine ? prevCurLine : g_curLine;
-                if (from < 0) from = 0;
-                int32_t y0 = PAD_Y + from * lineH;
-                int32_t y1 = (int32_t)contentH;   /* 一直重画到文本区末尾 */
-                render_band(y0, y1, true);
+                   屏幕行一直重画到文本区末尾 —— 下面的行整体位移了。 */
+                int fromDoc = prevCurLine < g_curLine ? prevCurLine : g_curLine;
+                if (fromDoc < g_scrollRow) fromDoc = g_scrollRow;
+                int32_t y0 = PAD_Y + (fromDoc - g_scrollRow) * lineH;
+                if (y0 < 0) y0 = 0;
+                if (y0 < g_textBottom) {
+                    render_band(y0, (int32_t)contentH, true);
+                } else {
+                    render_full();
+                }
             } else {
                 /* 行数不变: 只需重画"旧光标行 ∪ 新光标行" (插入/退格只改
                    当前行; 上下键只是光标换行)。 */
-                int lo = prevCurLine < g_curLine ? prevCurLine : g_curLine;
-                int hi = prevCurLine > g_curLine ? prevCurLine : g_curLine;
-                int32_t y0 = PAD_Y + lo * lineH;
-                int32_t y1 = PAD_Y + (hi + 1) * lineH;
-                /* 状态条可见时把它一并纳入损伤区 (它是覆盖层, 不随文本行清屏
-                   而消失, 但文本变化可能改变它的可见性)。 */
-                if (statusVisible) y1 = (int32_t)contentH;
-                render_band(y0, y1, true);
+                int loDoc = prevCurLine < g_curLine ? prevCurLine : g_curLine;
+                int hiDoc = prevCurLine > g_curLine ? prevCurLine : g_curLine;
+                int lo = loDoc - g_scrollRow;
+                int hi = hiDoc - g_scrollRow;
+                if (lo < 0) lo = 0;
+                if (hi >= g_viewRows) hi = g_viewRows - 1;
+                if (lo <= hi) {
+                    int32_t y0 = PAD_Y + lo * lineH;
+                    int32_t y1 = PAD_Y + (hi + 1) * lineH;
+                    if (y1 > g_textBottom) y1 = g_textBottom;
+                    if (y0 < y1) render_band(y0, y1, true);
+                }
             }
             const uint64_t nowTsc = sky_rdtsc();
             const uint64_t renderUs = sky_tsc_to_us(nowTsc - tr0);

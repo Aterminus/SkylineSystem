@@ -27,8 +27,8 @@ check() {
 }
 
 check include/lwip/lwipopts.h
-check include/fs/lwext4/ext4.h
-check include/fs/fatfs/ff.h
+check include/fs/skyext4.h
+check include/fs/skyfat.h
 check include/flanterm/flanterm.h
 check include/boot/skyboot.h
 

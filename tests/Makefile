@@ -261,3 +261,18 @@ kmod:
 
 kmod-asan:
 	@$(MAKE) -C kmod kmod-asan CXX='$(CXX)'
+
+# ============================================================================
+# 原创文件系统宿主测试（SkyExt4 / SkyFAT）
+#   make -B skyfs && ./bin/skyext4_test && ./bin/skyfat_test
+# ============================================================================
+.PHONY: skyfs
+skyfs: bin/skyext4_test bin/skyfat_test
+
+bin/skyext4_test: fs/ext4_test.cpp ../kernel/modules/common/fs/skyext4/skyext4_core.cpp ../kernel/include/fs/skyext4_core.h ../kernel/include/fs/skyblkdev.h
+	@mkdir -p bin
+	$(CXX) $(CXXFLAGS) -DSKYFS_HOST_TEST fs/ext4_test.cpp ../kernel/modules/common/fs/skyext4/skyext4_core.cpp -o $@ $(LDLIBS)
+
+bin/skyfat_test: fs/fat_test.cpp ../kernel/modules/common/fs/skyfat/skyfat_core.cpp ../kernel/include/fs/skyfat_core.h ../kernel/include/fs/skyblkdev.h
+	@mkdir -p bin
+	$(CXX) $(CXXFLAGS) -DSKYFS_HOST_TEST fs/fat_test.cpp ../kernel/modules/common/fs/skyfat/skyfat_core.cpp -o $@ $(LDLIBS)

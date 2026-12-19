@@ -7,8 +7,6 @@
 #include <drivers/ata/ata.h>
 #include <drivers/keyboard/x86/keyboard.h>
 #include <drivers/dev/dev.h>
-#include <fs/lwext4/ext4.h>
-#include <fs/lwext4/blockdev/blockdev.h>
 #include <fs/fc.h>
 #include <arch/x86_64/simd/simd.h>
 #include <mem/heap.h>
@@ -39,8 +37,6 @@
 #include <drivers/ata/ata.h>
 #include <drivers/keyboard/x86/keyboard.h>
 #include <drivers/dev/dev.h>
-#include <fs/lwext4/ext4.h>
-#include <fs/lwext4/blockdev/blockdev.h>
 #include <fs/fc.h>
 #include <arch/x86_64/simd/simd.h>
 #include <mem/heap.h>

@@ -5,8 +5,8 @@
 #include <mem/heap.h>
 #include <drivers/dev/dev.h>
 
-#include <fs/fatfs/identfat.h>
-#include <fs/lwext4/ext4.h>
+#include <fs/skyfat.h>
+#include <fs/skyext4.h>
 
 #include <conf.h>
 

@@ -3,7 +3,7 @@
 /* mount.cpp —— 挂载点表实现，从 fd.cpp 拆出并随 kernel.dev.core.ko 迁移。
  * fd.cpp 保留 per-process fd_manager（kernel task.cpp 直接调用）。 */
 #include <fs/fd.h>
-#include <fs/lwext4/ext4.h>
+#include <fs/skyext4.h>
 #include <klib/algorithm/hmap.h>
 #include <klib/klib.h>
 #include <mem/heap.h>

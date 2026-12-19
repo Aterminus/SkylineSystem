@@ -21,7 +21,7 @@
 
 #include <fs/fd.h>
 #include <fs/fc.h>
-#include <fs/lwext4/ext4.h>
+#include <fs/skyext4.h>
 
 #include <arch/x86_64/schedule/sched.h>
 #include <arch/x86_64/smp/smp.h>

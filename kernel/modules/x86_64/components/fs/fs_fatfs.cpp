@@ -1,28 +1,17 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 //SPDX-License-Identifier: GPL-2.0-only
 /* ============================================================================
- * fs_fatfs.cpp —— 内建组件 kernel.fs.fatfs（FatFs 实现登记，最小组件）
+ * fs_fatfs.cpp —— 内建组件 kernel.fs.fatfs（SkyFAT 挂载实现）
  * ----------------------------------------------------------------------------
- * 现状盘点（不粉饰）：
- *   - FatFs（kernel/src/fs/fatfs/）目前只被**文件系统识别**使用：
- *     kernel/src/partition/identfstype.cpp 调 IdentifyFat()（FAT12/16/32/exFAT）；
- *   - 没有 VFS 挂载路径：FatFs 的磁盘 I/O glue（kernel/src/fs/fatfs/diskio.cpp）
- *     仍是空壳（disk_status=STA_NOINIT、disk_read/write=RES_ERROR），
- *     kernel/src/fs/fatfs/vfsi.cpp 也是空文件；也没有任何进程/内核代码调用
- *     f_mount()。
- *   - FatFs 的同步对象是 f_mount() 时按卷惰性创建（ffsystem.cpp），
- *     没有全局 init 需要迁移，因此本组件 init 只做"实现登记 + 状态日志"。
- *
- * 因此本组件导出 kernel.fs.fatfs.v1（identify + flags）并把 fatfs 以
- * **只读/不可挂载** 方式登记进 kernel.vfs.v1 注册表（KMOD_VFS_IMPL_F_READONLY，
- * 不带 MOUNTABLE）：vfs.mount 自动派发会跳过它，行为与迁移前完全一致。
- * 未来 diskio glue 接通块设备层后，把 impl flags 改成 MOUNTABLE 并实现
- * mount 桥即可（契约布局不变，无需升 abi）。
+ * 文件系统识别、挂载、读写与目录操作全部由原创 SkyFAT 核心完成：
+ *   - identify：解析 BPB 判断 FAT12/16/32 与 exFAT；
+ *   - mount：通过 PartitionManager 扇区回调挂载，并登记进 VFS 注册表；
+ *   - 挂载点同时写入全局挂载点表，sys_open/read/write/mkdir/readdir 可用。
  * ==========================================================================*/
 #include <kmod/kmod_component.h>
 #include <kmod/contracts/vfs.h>
 
-#include <fs/fatfs/identfat.h>
+#include <fs/skyfat.h>
 #include <klib/errno.h>
 
 static int32_t comp_fs_fatfs_init(void);
@@ -30,8 +19,9 @@ static void comp_fs_fatfs_exit(void);
 
 KCOMPONENT_BEGIN(fs_fatfs, "kernel.fs.fatfs", "1.0.0", KMOD_TIER_POLICY,
                  KMOD_MF_BOOT,
-                 (uint64_t)(KMOD_CAP_FS | KMOD_CAP_LOG), 0,
-                 "FatFs: identify-only registration (VFS disk glue is a stub)",
+                 (uint64_t)(KMOD_CAP_FS | KMOD_CAP_BLOCK | KMOD_CAP_LOG |
+                            KMOD_CAP_MEM_ALLOC), 0,
+                 "SkyFAT original FAT12/16/32 implementation registered into kernel.vfs.v1",
                  comp_fs_fatfs_init, comp_fs_fatfs_exit, 0, 0, 500u, 100u)
 
 KCOMPONENT_IMPORT_FN(fs_fatfs, kprintf_, int, (const char *, ...), "kernel",
@@ -43,20 +33,20 @@ KCOMPONENT_DEPENDS(fs_fatfs, "kernel.fs.ext4", ext4)
 
 namespace {
 
-/* FatFs 在 VFS 注册表里的占位实现：v1 不提供挂载（diskio glue 未接通）。 */
 int32_t fatfs_impl_mount(const char *dev_name, const char *mount_point,
                          uint32_t wpart)
 {
-    (void)dev_name;
-    (void)mount_point;
-    (void)wpart;
-    return -ENOTSUP;
+    if (!dev_name || !mount_point)
+        return -EINVAL;
+    if (!fatfs_kernel_init(dev_name, mount_point, wpart))
+        return -EIO;
+    return 0;
 }
 
 int32_t fatfs_impl_umount(const char *mount_point)
 {
-    (void)mount_point;
-    return -ENOTSUP;
+    int32_t r = fatfs_umount(mount_point);
+    return r > 0 ? -r : r;
 }
 
 kmod_vfs_fs_impl_t g_fatfs_impl = {
@@ -64,7 +54,7 @@ kmod_vfs_fs_impl_t g_fatfs_impl = {
     (uint32_t)sizeof(kmod_vfs_fs_impl_t),
     "fatfs",
     KMOD_VFS_FST_FATFS,
-    KMOD_VFS_IMPL_F_READONLY | KMOD_VFS_IMPL_F_BUILTIN, /* 无 MOUNTABLE */
+    KMOD_VFS_IMPL_F_MOUNTABLE | KMOD_VFS_IMPL_F_BUILTIN,
     fatfs_impl_mount,
     fatfs_impl_umount,
     {0u, 0u},
@@ -87,15 +77,12 @@ int32_t fatfs_ops_identify(uint32_t dev_type, uint32_t dev_index,
 int32_t fatfs_ops_mount(const char *dev_name, const char *mount_point,
                         uint32_t wpart)
 {
-    (void)dev_name;
-    (void)mount_point;
-    (void)wpart;
-    return -ENOTSUP;
+    return fatfs_impl_mount(dev_name, mount_point, wpart);
 }
 
 uint32_t fatfs_ops_flags(void)
 {
-    return KMOD_VFS_IMPL_F_READONLY | KMOD_VFS_IMPL_F_BUILTIN;
+    return KMOD_VFS_IMPL_F_MOUNTABLE | KMOD_VFS_IMPL_F_BUILTIN;
 }
 
 kmod_fs_fatfs_ops_t g_fatfs_ops = {
@@ -118,7 +105,7 @@ KCOMPONENT_EXPORT_CONTRACT(fs_fatfs, KMOD_CONTRACT_FS_FATFS_V1, g_fatfs_ops, 1)
 static int32_t comp_fs_fatfs_init(void)
 {
     if (g_fatfs_registered)
-        return KMOD_OK; /* 幂等 */
+        return KMOD_OK;
 
     if (!vfs_ops_) {
         kprintf_("[fs.fatfs] init FAILED: kernel.vfs.v1 import not bound\n");
@@ -139,8 +126,7 @@ static int32_t comp_fs_fatfs_init(void)
         return idx;
     }
     g_fatfs_registered = true;
-    kprintf_("[fs.fatfs] ready: identify-only registration at vfs slot %d "
-             "(VFS mount glue not wired: diskio stub; behavior unchanged)\n",
+    kprintf_("[fs.fatfs] ready: SkyFAT original core registered at vfs slot %d\n",
              (int)idx);
     return KMOD_OK;
 }

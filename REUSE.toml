@@ -49,25 +49,6 @@ path = [
 SPDX-FileCopyrightText = "Swedish Institute of Computer Science"
 SPDX-License-Identifier = "BSD-3-Clause"
 
-# --- lwext4 (vendored) -------------------------------------------------------
-[[annotations]]
-path = [
-    "kernel/include/fs/lwext4/README.txt",
-    "kernel/modules/common/fs/lwext4/README.txt",
-]
-SPDX-FileCopyrightText = "Grzegorz Kostka"
-SPDX-License-Identifier = "BSD-3-Clause"
-
-# --- FatFs (vendored) --------------------------------------------------------
-[[annotations]]
-path = [
-    "kernel/include/fs/fatfs/00history.txt",
-    "kernel/include/fs/fatfs/00readme.txt",
-    "kernel/modules/common/fs/fatfs/00history.txt",
-    "kernel/modules/common/fs/fatfs/00readme.txt",
-]
-SPDX-FileCopyrightText = "ChaN"
-SPDX-License-Identifier = "LicenseRef-FatFs"
 
 # --- flanterm / LuaJIT license texts (vendored) -------------------------------
 [[annotations]]

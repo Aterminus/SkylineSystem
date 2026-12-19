@@ -1,12 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 # SPDX-License-Identifier: GPL-2.0-only
 
-# kernel.fs.fatfs implementation -> fs_fatfs.ko
-common/fs/fatfs/identfat.cpp
+# kernel.fs.fatfs (SkyFAT 原创实现) sources -> linked into fs_fatfs.ko
+common/fs/skyfat/skyfat_core.cpp
+common/fs/skyfat/fat_api.cpp
 common/partition/identfstype.cpp
-common/fs/fatfs/diskio.cpp
-common/fs/fatfs/ff.cpp
-common/fs/fatfs/ffsystem.cpp
-common/fs/fatfs/ffunicode.cpp
-common/fs/fatfs/vfsi.cpp
-common/fs/fatfs/vol.cpp
