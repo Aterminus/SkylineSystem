@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 // SPDX-License-Identifier: GPL-2.0-only
-#include <limine.h>
+#include <boot/skyboot.h>
 #include <arch/x86_64/smp/smp.h>
 #include <conf.h>
 #include <arch/x86_64/vmm/vmm.h>
@@ -21,37 +21,14 @@
 
 #define PTE_KEEP        0xFFF0000000000FFFULL
 
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_executable_address_request limine_executable_address = {
-    .id = LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID, .revision = 0
-};
-
-#if CONFIG_VMM_5LVL_MAP == 1
-#define REQ_TOP_LVL LIMINE_PAGING_MODE_X86_64_5LVL
-#else
-#define REQ_TOP_LVL LIMINE_PAGING_MODE_X86_64_4LVL
-#endif
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_paging_mode_request paging_mode_request = {
-    .id = LIMINE_PAGING_MODE_REQUEST_ID, .revision = 0,
-    .mode = REQ_TOP_LVL, .max_mode = REQ_TOP_LVL,
-    .min_mode = LIMINE_PAGING_MODE_X86_64_MIN
-};
-
-/* 修复: 原表达式 mode == REQ_TOP_LVL 语义为"是否拿到所请求的模式",
-   4 级构建下恒为 true, 与变量名相反 -> 用户态地址上限被放宽到 5 级
-   (USER_SPACE_END_5LVL), 使 0x800000000000+p 通过校验并经软件走表
-   解析到 HHDM 别名(PML4E=256) -> 任意物理内存读写。改为直接比对
-   5 级模式常量(参考 aarch64/init.cpp 的写法)。 */
-volatile bool IsPM5LVL = (paging_mode_request.response->mode == LIMINE_PAGING_MODE_X86_64_5LVL);
+/* Set from skyboot_info::paging_mode inside VMM::Init(). */
+volatile bool IsPM5LVL = false;
 
 extern spinlock_t pmm_lock;
 #define PHYS_BASE(x) (x - executable_vaddr + executable_paddr)
 pagemap_t* kernel_pagemap = nullptr;
 extern "C" void mmu_invlpg(uint64_t vaddr);
-extern struct limine_memmap_response* pmm_memmap;
-extern char ld_limine_start[], ld_limine_end[], ld_text_start[], ld_text_end[];
+extern char ld_boot_start[], ld_boot_end[], ld_text_start[], ld_text_end[];
 extern char ld_rodata_start[], ld_rodata_end[], ld_data_start[], ld_data_end[];
 extern bool smp_started;
 
@@ -749,7 +726,7 @@ namespace VMM {
         pat |= (5ULL << 32); pat |= (1ULL << 40); pat |= (7ULL << 48); pat |= (7ULL << 56);
         wrmsr(0x277, pat);
 
-        struct limine_executable_address_response *ea = limine_executable_address.response;
+        IsPM5LVL = (skyboot_boot_info_ptr->paging_mode == SKYBOOT_PAGING_MODE_5LVL);
         kernel_pagemap = HIGHER_HALF((pagemap_t*)PMM::Request());
         kernel_pagemap->toplvl = HIGHER_HALF((uint64_t*)PMM::Request());
         kernel_pagemap->vma_head = kernel_pagemap->vma_cursor = nullptr;
@@ -764,9 +741,10 @@ namespace VMM {
         _memset((void*)kernel_pagemap->toplvl, 0, PAGE_SIZE);
         VMM::VMA::SetStart(kernel_pagemap, HIGHER_HALF(0x100000000000), 0);
 
-        uint64_t ev = ea->virtual_base, ep = ea->physical_base;
-        uint64_t ls = ALIGN_DOWN((uint64_t)ld_limine_start, PAGE_SIZE);
-        uint64_t le = ALIGN_UP((uint64_t)ld_limine_end, PAGE_SIZE);
+        uint64_t ev = skyboot_boot_info_ptr->kernel_virtual_base;
+        uint64_t ep = skyboot_boot_info_ptr->kernel_physical_base;
+        uint64_t ls = ALIGN_DOWN((uint64_t)ld_boot_start, PAGE_SIZE);
+        uint64_t le = ALIGN_UP((uint64_t)ld_boot_end, PAGE_SIZE);
         uint64_t ts = ALIGN_DOWN((uint64_t)ld_text_start, PAGE_SIZE);
         uint64_t te = ALIGN_UP((uint64_t)ld_text_end, PAGE_SIZE);
         uint64_t rs = ALIGN_DOWN((uint64_t)ld_rodata_start, PAGE_SIZE);

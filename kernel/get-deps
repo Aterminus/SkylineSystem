@@ -6,11 +6,9 @@
 #
 # Third-party sources (lwIP, lwext4, FatFs, flanterm, stb_truetype, libart,
 # tidwall hashmap, mpaland/printf, x86mem) are vendored in-tree, so there is
-# nothing to download here. The only external artefacts are fetched by the
-# top-level Makefile:
-#   * limine-binary/  <- Limine release tarball (prebuilt bootloader)
-#   * limine-protocol <- cloned only when kernel/src/limine.h is missing
-#   * OVMF            <- only for `make run` (UEFI)
+# nothing to download here. The bootloader is built from the in-tree boot/
+# sources (SkylineBoot) by the top-level Makefile; OVMF is only needed on the
+# host for `make run` under UEFI.
 #
 # This script used to contain clone/download helpers that were never called
 # (a no-op). It now verifies that the vendored dependencies are actually
@@ -32,7 +30,7 @@ check include/lwip/lwipopts.h
 check include/fs/lwext4/ext4.h
 check include/fs/fatfs/ff.h
 check include/flanterm/flanterm.h
-check src/limine.h
+check include/boot/skyboot.h
 
 if [ "$missing" -ne 0 ]; then
     echo "get-deps: vendored dependencies incomplete" >&2

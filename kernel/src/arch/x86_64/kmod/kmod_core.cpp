@@ -6,7 +6,7 @@
  * 负责：
  *   - 全局注册表/统计/锁的定义（governance/seat/syscall 共用）；
  *   - KmodInit：能力策略 -> 事务治理 -> 座位 -> syscall 契约表 的初始化顺序；
- *   - KmodBootIngest / KmodBootLoad：把 Limine module 里的 .ko 存入镜像池并
+ *   - KmodBootIngest / KmodBootLoad：把 SkylineBoot module 里的 .ko 存入镜像池并
  *     按清单 KMOD_MF_BOOT 自动加载（依赖由事务层负责按拓扑序拉起）；
  *   - 观测：KmodDump / KmodStats / KmodModuleInfoAt / KmodModuleState；
  *   - epoch 公共包装（模块消费者进入/退出受治理调用区间）。
@@ -14,7 +14,7 @@
  * ==========================================================================*/
 #include <kmod/kmod_internal.h>
 
-/* main.cpp 提供的最小引导模块访问接口（避免把 limine.h 带进 kmod 层） */
+/* main.cpp 提供的最小引导模块访问接口（避免把 boot/skyboot.h 带进 kmod 层） */
 extern "C" size_t GetBootModuleCount(void);
 extern "C" bool GetBootModuleInfo(size_t index, const uint8_t **data,
                                   uint64_t *size, const char **path);
@@ -150,7 +150,7 @@ extern "C" int32_t KmodBootIngest(void)
 extern "C" int32_t KmodBootLoad(void)
 {
     uint32_t attempted = 0, loaded = 0, failed = 0;
-    /* 镜像池顺序 = Limine 配置顺序；模块间依赖由 KmodGovLoad 事务拉平，
+    /* 镜像池顺序 = SkylineBoot 配置顺序；模块间依赖由 KmodGovLoad 事务拉平，
        这里的循环顺序不影响正确性（已加载的 provider 会被复用）。 */
     for (uint32_t i = 0; i < g_kmod_image_count; i++) {
         kmod_image_t *img = &g_kmod_images[i];

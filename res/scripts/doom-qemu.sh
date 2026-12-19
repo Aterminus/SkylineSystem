@@ -31,7 +31,7 @@ echo "== [2/3] build (make cm) =="
 if [ ! -d kernel/deps ]; then
     (cd kernel && ./get-deps)
 fi
-make limine-binary/limine
+make boot
 make cm
 
 echo "== [3/3] launch Windows QEMU =="

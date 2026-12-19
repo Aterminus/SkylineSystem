@@ -7,7 +7,7 @@
 //   1) 在 CLIENT_READY 握手**之前**把桌面主题脚本、主题索引、Notepad 文件索引
 //      与示例笔记写入用户盘 /mp（旧"6 个资源"安装，保持门禁兼容）；
 //   2) 再读取构建期生成的操作系统安装包 /mp/os.pkg（SKYOS1 + LZ4），把整个
-//      SkylineSystem（kernel/modules/programs/libsky/limine 配置）解包安装到
+//      SkylineSystem（kernel/modules/programs/libsky/SkylineBoot 配置）解包安装到
 //      /mp/system/ 下，写 /mp/system/os.manifest；串口输出 [setup] 标记；
 //   3) 在 WM 提供的 content surface 上绘制安装日志（标题 "SkylineSystem Setup"）；
 //   4) 发布 SKYWIN_CMD_LOAD_LUA，请桌面立即应用装好的 Aurora 主题；

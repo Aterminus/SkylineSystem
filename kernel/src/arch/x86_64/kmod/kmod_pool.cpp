@@ -4,7 +4,7 @@
  * kmod_pool.cpp —— 模块镜像池（Tier0）
  * ----------------------------------------------------------------------------
  * 镜像池只登记"可加载的 .ko 原始 blob"及其清单身份（不重定位、不执行）：
- *   - 引导期由 Limine module response 拿到的 boot():/boot/modules 下的 .ko 文件；
+ *   - 引导期由 SkylineBoot SBP module 表拿到的 /boot/modules.saf 中的 .ko 文件；
  *   - 运行期热替换用的新版本镜像。
  * 事务层（governance）按名/版本从池里选镜像做加载规划；同一 name 允许多版本
  * 共存（热替换/回滚需要），但同一 (name,version) 只允许登记一次。

@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 /kernel-deps
-/limine-binary
 /ovmf
 /edk2-ovmf
-/limine-protocol
 /lib/bin
 /lib/obj
 /lib/obj-so
@@ -46,3 +44,5 @@ a.si4project/
 /*.json
 /*.txt
 rreadme.md
+/ovmf-vars.fd
+

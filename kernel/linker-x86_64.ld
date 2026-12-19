@@ -12,7 +12,7 @@ ENTRY(_start)
 /* process. */
 PHDRS
 {
-    limine_requests PT_LOAD;
+    bootinfo        PT_LOAD;
     text            PT_LOAD;
     rodata          PT_LOAD;
     data            PT_LOAD;
@@ -20,22 +20,17 @@ PHDRS
 
 SECTIONS
 {
-    /* We want to be placed in the topmost 2GiB of the address space, for optimisations */
-    /* and because that is what the Limine spec mandates. */
-    /* Any address in this region will do, but often 0xffffffff80000000 is chosen as */
-    /* that is the beginning of the region. */
+    /* Place the kernel in the topmost 2GiB of the address space (kernel half). */
     . = 0xffffffff80000000;
 
-    ld_limine_start = .;
+    ld_boot_start = .;
 
-    /* Define a section to contain the Limine requests and assign it to its own PHDR */
-    .limine_requests : {
-        KEEP(*(.limine_requests_start))
-        KEEP(*(.limine_requests))
-        KEEP(*(.limine_requests_end))
-    } :limine_requests
+    /* SkylineBoot protocol metadata page (kept mapped read-only by VMM::Init). */
+    .skyboot_meta : {
+        KEEP(*(.skyboot_meta))
+    } :bootinfo
 
-    ld_limine_end = .;
+    ld_boot_end = .;
 
     /* Move to the next memory page for .text */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
@@ -94,7 +89,7 @@ SECTIONS
         __kbuiltin_desc_end = .;
         /* kmod Tier0 内核导出表 (.kout)：模块 .in 里 provider="kernel" 的导入
            在加载期按名解析到这张表。必须可写段（PIE 下函数指针初始化会产生
-           RELATIVE 重定位，由 Limine 在启动时应用）。 */
+           RELATIVE 重定位，由 SkylineBoot 在启动时应用）。 */
         . = ALIGN(8);
         __kout_start = .;
         KEEP(*(.kout))

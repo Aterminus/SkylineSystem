@@ -1,7 +1,7 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 // SPDX-License-Identifier: GPL-2.0-only
 #include <mem/pmm.h>
-#include <limine.h>
+#include <boot/skyboot.h>
 #include <klib/klib.h>
 
 #if defined(__x86_64__)
@@ -11,12 +11,6 @@
 #endif
 
 static_assert(PAGE_SIZE == 4096, "PMM bitmap geometry assumes 4KiB pages");
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_memmap_request memmap_request = {
-    .id = LIMINE_MEMMAP_REQUEST_ID,
-    .revision = 0
-};
 
 // ---------------------------------------------------------------------------
 // 分片锁总览
@@ -39,7 +33,12 @@ static volatile struct limine_memmap_request memmap_request = {
 // ---------------------------------------------------------------------------
 
 spinlock_t pmm_lock = 0;   // 仅慢路径用于串行化 (保留符号兼容)
-struct limine_memmap_response* pmm_memmap = nullptr;
+struct skyboot_memmap_view {
+    uint64_t revision;
+    uint64_t entry_count;
+    struct skyboot_memmap_entry **entries;
+};
+struct skyboot_memmap_view* pmm_memmap = nullptr;
 
 namespace PMM {
 
@@ -228,8 +227,8 @@ static void ensure_l2_init(uint64_t l2_bit) {
     uint64_t region_end   = region_start + L2_SIZE;
 
     for (uint64_t i = 0; i < pmm_memmap->entry_count; i++) {
-        const struct limine_memmap_entry* e = pmm_memmap->entries[i];
-        if (e->type != LIMINE_MEMMAP_USABLE) continue;
+        const struct skyboot_memmap_entry* e = pmm_memmap->entries[i];
+        if (e->type != SKYBOOT_MEMMAP_USABLE) continue;
 
         uint64_t e_start = e->base, e_end = e->base + e->length;
         if (e_end <= region_start || e_start >= region_end) continue;
@@ -494,7 +493,7 @@ static void* pcp_refill(cpu_t* cpu) {
 // 现场极具误导性: 该页可读、单独写几个字节也没事, 只有整页清零才炸。
 //
 // 为什么不去遍历 CR3 把页表页精确标出来: 试过了, 行不通 ——
-// Limine 的页表页所在的物理内存**并没有被映射进当前地址空间**(CPU 用物理
+// 引导器的页表页所在的物理内存**并没有被映射进当前地址空间**(CPU 用物理
 // 地址走页表, 不需要映射), 软件去 HIGHER_HALF(CR3) 读它直接 #PF
 // (实测 CR2 == CR3 == 0x7FF71000)。
 //
@@ -504,8 +503,8 @@ static void* pcp_refill(cpu_t* cpu) {
 static void reserve_bootloader_memory() {
     uint64_t reserved = 0;
     for (uint64_t i = 0; i < pmm_memmap->entry_count; i++) {
-        struct limine_memmap_entry* e = pmm_memmap->entries[i];
-        if (e->type != LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE) continue;
+        struct skyboot_memmap_entry* e = pmm_memmap->entries[i];
+        if (e->type != SKYBOOT_MEMMAP_BOOTLOADER_RECLAIMABLE) continue;
         if (e->length == 0) continue;
         uint64_t first = e->base >> 12;
         uint64_t count = (e->length + PAGE_SIZE - 1) >> 12;
@@ -522,11 +521,11 @@ static void reserve_bootloader_memory() {
 // Init (单线程, SMP 启动前)
 // ---------------------------------------------------------------------------
 void Init() {
-    pmm_memmap = memmap_request.response;
-    if (!pmm_memmap) Panic("PMM: Limine memmap response is NULL!");
+    pmm_memmap = (struct skyboot_memmap_view*)(uintptr_t)skyboot_boot_info_ptr->memmap;
+    if (!pmm_memmap) Panic("PMM: SkylineBoot memmap response is NULL!");
 
     for (uint64_t i = 0; i < pmm_memmap->entry_count; i++) {
-        struct limine_memmap_entry* e = pmm_memmap->entries[i];
+        struct skyboot_memmap_entry* e = pmm_memmap->entries[i];
         if (e->length & (PAGE_SIZE - 1)) {
             kwarn("PMM: memmap entry #%lu not page-aligned (length=%lu), truncating\n",
                   (unsigned long)i, (unsigned long)e->length);
@@ -542,14 +541,14 @@ void Init() {
        改为只统计 USABLE; 若一条都没有再退回全量统计 (防御)。 */
     uint64_t max_phys = 0;
     for (uint64_t i = 0; i < pmm_memmap->entry_count; i++) {
-        struct limine_memmap_entry* e = pmm_memmap->entries[i];
-        if (e->type != LIMINE_MEMMAP_USABLE) continue;
+        struct skyboot_memmap_entry* e = pmm_memmap->entries[i];
+        if (e->type != SKYBOOT_MEMMAP_USABLE) continue;
         uint64_t top = e->base + e->length;
         if (top > max_phys) max_phys = top;
     }
     if (max_phys == 0) {
         for (uint64_t i = 0; i < pmm_memmap->entry_count; i++) {
-            struct limine_memmap_entry* e = pmm_memmap->entries[i];
+            struct skyboot_memmap_entry* e = pmm_memmap->entries[i];
             uint64_t top = e->base + e->length;
             if (top > max_phys) max_phys = top;
         }
@@ -578,8 +577,8 @@ void Init() {
 
     bool placed = false;
     for (uint64_t i = 0; i < pmm_memmap->entry_count; i++) {
-        struct limine_memmap_entry* e = pmm_memmap->entries[i];
-        if (e->type != LIMINE_MEMMAP_USABLE || e->length < total_meta) continue;
+        struct skyboot_memmap_entry* e = pmm_memmap->entries[i];
+        if (e->type != SKYBOOT_MEMMAP_USABLE || e->length < total_meta) continue;
 
         e->length -= total_meta;
         uint64_t meta_base = e->base + e->length;
@@ -610,8 +609,8 @@ void Init() {
     }
 
     for (uint64_t i = 0; i < pmm_memmap->entry_count; i++) {
-        struct limine_memmap_entry* e = pmm_memmap->entries[i];
-        if (e->type != LIMINE_MEMMAP_USABLE || e->length == 0) continue;
+        struct skyboot_memmap_entry* e = pmm_memmap->entries[i];
+        if (e->type != SKYBOOT_MEMMAP_USABLE || e->length == 0) continue;
         uint64_t end = e->base + e->length;
         if (end == 0) continue;
         bits_clear(l2_map, e->base / L2_SIZE, (end - 1) / L2_SIZE + 1);
@@ -700,8 +699,8 @@ void Init() {
     {
         uint64_t usable_bytes = 0;
         for (uint64_t i = 0; i < pmm_memmap->entry_count; i++) {
-            struct limine_memmap_entry* e = pmm_memmap->entries[i];
-            if (e->type == LIMINE_MEMMAP_USABLE) usable_bytes += e->length;
+            struct skyboot_memmap_entry* e = pmm_memmap->entries[i];
+            if (e->type == SKYBOOT_MEMMAP_USABLE) usable_bytes += e->length;
         }
         kinfoln("PMM: max_phys=0x%lx (%lu MiB), usable=%lu MiB, pages=%lu, "
                 "meta=%lu KiB, free=%lu MiB, mode=%s, shards=%lu",

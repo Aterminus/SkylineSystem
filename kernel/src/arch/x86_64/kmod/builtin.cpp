@@ -385,7 +385,7 @@ extern "C" const kmod_export_t *KmodBuiltinExports(const kmod_builtin_raw_t *raw
 
 /* 拓扑化加载：boot 一次到位；KmodBuiltinLoad 复用同一规划逻辑 */
 /* 规划工作区放 BSS 而不是内核栈：KMOD_MAX_BUILTINS × KMOD_MAX_IMPORTS 的
- * provider 名表约 32 KiB，叠加 RawView/nodes 等工作区会超过引导栈（Limine
+ * provider 名表约 32 KiB，叠加 RawView/nodes 等工作区会超过引导栈（SkylineBoot
  * 启动栈较小）。组件管理器只在启动期单线程执行（KmodBootComponents /
  * KmodBuiltinLoad），静态工作区可安全复用；并发加载路径由治理锁串行化。 */
 static int32_t builtin_load_set(const char *only_name)

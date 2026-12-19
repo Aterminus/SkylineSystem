@@ -200,7 +200,7 @@ typedef struct kmod_builtin_raw {
  * 原 Tier 1 组件壳（KCOMPONENT_BEGIN/END）现在有两种构建方式：
  *   - 默认：resident，编进内核镜像，.kbuiltin.* 段（兼容旧路径）；
  *   - -DKMOD_COMPONENT_AS_KO=1：独立 .ko，manifest/.in/.out 落到
- *     .kmod_manifest/.in/.out，由 Limine 的 modules.saf 载入。
+ *     .kmod_manifest/.in/.out，由 SkylineBoot 的 modules.saf 载入。
  * 壳代码本身不改；实现代码仍在 kernel 镜像内，壳通过 kernel.component.v1
  * 的生成导出表解析实现符号（loader 的 .kout 路径）。
  * ========================================================================== */

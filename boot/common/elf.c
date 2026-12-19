@@ -1,0 +1,254 @@
+/* SPDX-FileCopyrightText: 2026 Yo-yo-ooo */
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include "boot.h"
+
+struct __attribute__((packed)) elf64_ehdr {
+    uint8_t ident[16];
+    uint16_t type, machine;
+    uint32_t version;
+    uint64_t entry, phoff, shoff;
+    uint32_t flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+
+struct __attribute__((packed)) elf64_phdr {
+    uint32_t type, flags;
+    uint64_t offset, vaddr, paddr, filesz, memsz, align;
+};
+
+struct __attribute__((packed)) elf64_dyn {
+    int64_t tag;
+    uint64_t val;
+};
+
+struct __attribute__((packed)) elf64_rela {
+    uint64_t offset, info;
+    int64_t addend;
+};
+
+struct __attribute__((packed)) elf32_ehdr {
+    uint8_t ident[16];
+    uint16_t type, machine;
+    uint32_t version, entry, phoff, shoff, flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+
+struct __attribute__((packed)) elf32_phdr {
+    uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+};
+
+static uint64_t align_down(uint64_t v, uint64_t a) { return v & ~(a - 1); }
+static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+
+static int read_exact(struct fs_file *f, uint64_t off, uint64_t len, void *dst) {
+    if (off > f->size || len > f->size - off) return -1;
+    if (!len) return 0;
+    return fs_read_at(f, off, (uint32_t)len, dst);
+}
+
+int elf64_load_native(struct fs_file *file, int kaslr, struct loaded_kernel *out) {
+    struct elf64_ehdr eh;
+    if (read_exact(file, 0, sizeof(eh), &eh) != 0) {
+        boot_log("elf: cannot read ELF header\n");
+        return -1;
+    }
+    if (eh.ident[0] != 0x7F || eh.ident[1] != 'E' || eh.ident[2] != 'L' || eh.ident[3] != 'F' ||
+        eh.ident[4] != 2 || eh.ident[5] != 1) {
+        boot_log("elf: not a little-endian ELF64 file\n");
+        return -1;
+    }
+    if (eh.machine != 62 || (eh.type != 2 && eh.type != 3)) {
+        boot_log("elf: unsupported type=%u machine=%u\n", eh.type, eh.machine);
+        return -1;
+    }
+    if (eh.phentsize != sizeof(struct elf64_phdr) || eh.phnum == 0 || eh.phnum > 32) {
+        boot_log("elf: bad program header table\n");
+        return -1;
+    }
+    struct elf64_phdr ph[32];
+    if (read_exact(file, eh.phoff, (uint64_t)eh.phnum * sizeof(struct elf64_phdr), ph) != 0) {
+        boot_log("elf: cannot read program headers\n");
+        return -1;
+    }
+
+    uint64_t link_base = ~0ULL;
+    int load_count = 0;
+    for (int i = 0; i < eh.phnum; i++) {
+        if (ph[i].type != 1) continue;
+        if (ph[i].memsz == 0) continue;
+        uint64_t b = align_down(ph[i].vaddr, PAGE_SIZE);
+        if (b < link_base) link_base = b;
+        load_count++;
+    }
+    if (!load_count) {
+        boot_log("elf: no PT_LOAD segments\n");
+        return -1;
+    }
+
+    uint64_t image_size = 0;
+    for (int i = 0; i < eh.phnum; i++) {
+        if (ph[i].type != 1 || ph[i].memsz == 0) continue;
+        if (ph[i].vaddr < link_base) goto bad;
+        uint64_t end = ph[i].vaddr - link_base + ph[i].memsz;
+        uint64_t aligned = align_up(end, PAGE_SIZE);
+        if (aligned > image_size) image_size = aligned;
+        if (ph[i].filesz > ph[i].memsz) goto bad;
+        if (ph[i].offset > file->size || ph[i].filesz > file->size - ph[i].offset) goto bad;
+    }
+
+    uint64_t slide = 0;
+    int is_dyn = (eh.type == 3);
+    if (is_dyn && kaslr) {
+        /* Keep slide deterministic (0) for now; relocation application still
+         * supports a non-zero slide when a random source is wired in. */
+        slide = 0;
+    }
+
+    uint64_t phys_base = boot_alloc(image_size, SKYBOOT_MEMMAP_KERNEL_AND_MODULES, 0);
+    if (!phys_base) {
+        boot_log("elf: failed to allocate %lu bytes for kernel image\n", (unsigned long)image_size);
+        return -1;
+    }
+    memset(phys_to_ptr(phys_base), 0, (size_t)image_size);
+
+    for (int i = 0; i < eh.phnum; i++) {
+        if (ph[i].type != 1 || ph[i].memsz == 0) continue;
+        uint64_t dst_phys = phys_base + (ph[i].vaddr - link_base);
+        if (ph[i].filesz) {
+            if (read_exact(file, ph[i].offset, ph[i].filesz, phys_to_ptr(dst_phys)) != 0) {
+                boot_log("elf: segment read failed\n");
+                return -1;
+            }
+        }
+    }
+
+    if (is_dyn) {
+        struct elf64_phdr *dynph = NULL;
+        for (int i = 0; i < eh.phnum; i++) {
+            if (ph[i].type == 2) { dynph = &ph[i]; break; }
+        }
+        if (dynph) {
+            uint64_t rela_vaddr = 0, rela_sz = 0, rela_ent = sizeof(struct elf64_rela);
+            int have_rela = 0;
+            /* dynamic table lives inside a loaded segment; read via phys image */
+            uint64_t dyn_off = (dynph->vaddr >= link_base) ? (dynph->vaddr - link_base) : 0;
+            uint64_t dyn_phys = phys_base + dyn_off;
+            struct elf64_dyn *dyn = (struct elf64_dyn *)phys_to_ptr(dyn_phys);
+            for (uint64_t k = 0; k < dynph->memsz / sizeof(struct elf64_dyn); k++) {
+                if (dyn[k].tag == 0) break;
+                if (dyn[k].tag == 7) { rela_vaddr = dyn[k].val; have_rela = 1; }
+                else if (dyn[k].tag == 8) rela_sz = dyn[k].val;
+                else if (dyn[k].tag == 9) rela_ent = dyn[k].val;
+            }
+            if (have_rela && rela_sz) {
+                if (rela_ent != sizeof(struct elf64_rela)) {
+                    boot_log("elf: unexpected RELA entry size %lu\n", (unsigned long)rela_ent);
+                    return -1;
+                }
+                if (rela_vaddr < link_base || rela_vaddr - link_base + rela_sz > image_size) {
+                    boot_log("elf: RELA table outside image\n");
+                    return -1;
+                }
+                uint64_t rela_phys = phys_base + (rela_vaddr - link_base);
+                struct elf64_rela *ra = (struct elf64_rela *)phys_to_ptr(rela_phys);
+                uint64_t cnt = rela_sz / sizeof(struct elf64_rela);
+                for (uint64_t k = 0; k < cnt; k++) {
+                    uint32_t type = (uint32_t)(ra[k].info & 0xffffffffu);
+                    if (type == 8) { /* R_X86_64_RELATIVE */
+                        if (ra[k].offset < link_base || ra[k].offset - link_base + 8 > image_size) {
+                            boot_log("elf: relative reloc out of range\n");
+                            return -1;
+                        }
+                        uint64_t *slot = (uint64_t *)phys_to_ptr(phys_base + (ra[k].offset - link_base));
+                        *slot = (uint64_t)ra[k].addend + slide;
+                    } else {
+                        boot_log("elf: WARNING: unhandled reloc type %u at %p\n",
+                                 type, (void *)(uintptr_t)ra[k].offset);
+                    }
+                }
+            }
+        }
+    }
+
+    out->entry = eh.entry + slide;
+    out->virt_base = link_base + slide;
+    out->phys_base = phys_base;
+    out->image_size = image_size;
+    out->slide = slide;
+    out->is_dyn = is_dyn;
+    return 0;
+bad:
+    boot_log("elf: malformed PT_LOAD segment\n");
+    return -1;
+}
+
+int elf32_parse(const uint8_t *buf, uint64_t size, struct elf32_image *out) {
+    memset(out, 0, sizeof(*out));
+    if (size < sizeof(struct elf32_ehdr)) return -1;
+    const struct elf32_ehdr *eh = (const struct elf32_ehdr *)buf;
+    if (eh->ident[0] != 0x7F || eh->ident[1] != 'E' || eh->ident[2] != 'L' || eh->ident[3] != 'F' ||
+        eh->ident[4] != 1 || eh->ident[5] != 1) {
+        boot_log("mb: kernel is not a little-endian ELF32 file\n");
+        return -1;
+    }
+    if (eh->type != 2 && eh->type != 3) {
+        boot_log("mb: kernel ELF type %u unsupported (need EXEC)\n", eh->type);
+        return -1;
+    }
+    if (eh->machine != 3) {
+        boot_log("mb: kernel ELF machine %u is not i386\n", eh->machine);
+        return -1;
+    }
+    if (eh->phentsize != sizeof(struct elf32_phdr) || eh->phnum == 0 || eh->phnum > 32) {
+        boot_log("mb: bad ELF32 program headers\n");
+        return -1;
+    }
+    uint64_t ph_bytes = (uint64_t)eh->phnum * sizeof(struct elf32_phdr);
+    if (eh->phoff > size || ph_bytes > size - eh->phoff) return -1;
+    const struct elf32_phdr *ph = (const struct elf32_phdr *)(buf + eh->phoff);
+    out->entry = eh->entry;
+    uint64_t highest = 0;
+    for (int i = 0; i < eh->phnum; i++) {
+        if (ph[i].type != 1 || ph[i].memsz == 0) continue;
+        if (out->seg_count >= 16) return -1;
+        if (ph[i].offset > size || ph[i].filesz > size - ph[i].offset) return -1;
+        if (ph[i].filesz > ph[i].memsz) return -1;
+        uint32_t paddr = ph[i].paddr ? ph[i].paddr : ph[i].vaddr;
+        if ((uint64_t)paddr + ph[i].memsz > 0x100000000ULL) return -1;
+        struct elf32_segment *s = &out->segs[out->seg_count++];
+        s->paddr = paddr;
+        s->vaddr = ph[i].vaddr;
+        s->filesz = ph[i].filesz;
+        s->memsz = ph[i].memsz;
+        s->offset = ph[i].offset;
+        uint64_t top = (uint64_t)paddr + ph[i].memsz;
+        if (top > highest) highest = top;
+    }
+    out->highest = highest;
+    if (out->seg_count == 0) return -1;
+    /* reserve target ranges against our own allocator / final map */
+    for (int i = 0; i < out->seg_count; i++) {
+        boot_reserve(out->segs[i].paddr,
+                     ((uint64_t)out->segs[i].memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1),
+                     SKYBOOT_MEMMAP_KERNEL_AND_MODULES);
+    }
+    return 0;
+}
+
+int elf32_place(const struct elf32_image *img, const uint8_t *buf, uint64_t size) {
+    for (int i = 0; i < img->seg_count; i++) {
+        const struct elf32_segment *s = &img->segs[i];
+        if (s->offset > size || s->filesz > size - s->offset) return -1;
+        /* may overlap the source buffer: memmove is safe if dest is before source */
+        if (s->paddr < ptr_to_phys(buf) &&
+            (uint64_t)s->paddr + s->memsz > ptr_to_phys(buf)) {
+            boot_log("mb: WARNING: segment %p overlaps file buffer %p\n",
+                     (void *)(uintptr_t)s->paddr, (const void *)buf);
+        }
+        memmove(phys_to_ptr(s->paddr), buf + s->offset, s->filesz);
+        if (s->memsz > s->filesz) {
+            memset(phys_to_ptr((uint64_t)s->paddr + s->filesz), 0, s->memsz - s->filesz);
+        }
+    }
+    return 0;
+}

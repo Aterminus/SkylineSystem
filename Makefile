@@ -27,6 +27,8 @@ KARCH := $(BUILD_ARCH)
 # -smp 4: 桌面主循环 + 光标线程 + 客户端 + 内核 idle 各占一核。原来只有 1 个
 #   vCPU, 光标线程和合成线程只能互相抢时间片, 手感就是"指针跟不上手"。
 $(call USER_VARIABLE,QEMUFLAGS,-m 2G -smp 4)
+# Default to TCG so the image boots in VMs without nested KVM; set QEMU_ACCEL=kvm on bare metal.
+QEMU_ACCEL ?= tcg
 
 override IMAGE_NAME := SkylineSystem-$(KARCH)
 
@@ -37,110 +39,54 @@ all: $(IMAGE_NAME).iso
 all-hdd: $(IMAGE_NAME).hdd
 
 .PHONY: run
-run: run-$(KARCH)
+run: run-x86_64
 
 .PHONY: run-hdd
-run-hdd: run-hdd-$(KARCH)
+run-hdd: run-hdd-x86_64
+
+# OVMF firmware paths (override on the command line or via the environment if
+# your distribution stores them somewhere else).
+OVMF_CODE ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd))
+OVMF_VARS ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd /usr/share/edk2/x64/OVMF_VARS.4m.fd /usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd))
+
+.PHONY: ovmf-vars.fd
+ovmf-vars.fd:
+	@if [ ! -f "$@" ]; then \
+		if [ -f "$(OVMF_VARS)" ]; then \
+			cp -v "$(OVMF_VARS)" "$@"; \
+		else \
+			echo "error: OVMF vars image not found; install OVMF or set OVMF_VARS=<path>" >&2; exit 1; \
+		fi; \
+	fi
+
+.PHONY: check-ovmf
+check-ovmf:
+	@if [ -z "$(OVMF_CODE)" ] || [ ! -f "$(OVMF_CODE)" ]; then \
+		echo "error: OVMF code image not found; install OVMF or set OVMF_CODE=<path>" >&2; exit 1; \
+	fi
 
 .PHONY: run-x86_64
-run-x86_64: edk2-ovmf $(IMAGE_NAME).iso
+run-x86_64: check-ovmf ovmf-vars.fd $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
-		-M q35,accel=kvm:tcg \
-		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-x86_64.fd,readonly=on \
+		-M q35,accel=$(QEMU_ACCEL) \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=ovmf-vars.fd \
 		-cdrom $(IMAGE_NAME).iso \
 		$(QEMUFLAGS)
 
 .PHONY: run-hdd-x86_64
-run-hdd-x86_64: edk2-ovmf $(IMAGE_NAME).hdd
+run-hdd-x86_64: check-ovmf ovmf-vars.fd $(IMAGE_NAME).hdd
 	qemu-system-$(KARCH) \
-		-M q35,accel=kvm:tcg \
-		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-x86_64.fd,readonly=on \
-		-hda $(IMAGE_NAME).hdd \
+		-M q35,accel=$(QEMU_ACCEL) \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=ovmf-vars.fd \
+		-drive format=raw,file=$(IMAGE_NAME).hdd,if=ide,file.locking=off \
 		$(QEMUFLAGS)
-
-.PHONY: run-aarch64
-run-aarch64: edk2-ovmf $(IMAGE_NAME).iso
-	qemu-system-$(KARCH) \
-		-M virt \
-		-cpu cortex-a72 \
-		-device ramfb \
-		-device qemu-xhci \
-		-device usb-kbd \
-		-device usb-mouse \
-		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-aarch64.fd,readonly=on \
-		-cdrom $(IMAGE_NAME).iso \
-		$(QEMUFLAGS)
-
-.PHONY: run-hdd-aarch64
-run-hdd-aarch64: edk2-ovmf $(IMAGE_NAME).hdd
-	qemu-system-$(KARCH) \
-		-M virt \
-		-cpu cortex-a72 \
-		-device ramfb \
-		-device qemu-xhci \
-		-device usb-kbd \
-		-device usb-mouse \
-		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-aarch64.fd,readonly=on \
-		-hda $(IMAGE_NAME).hdd \
-		$(QEMUFLAGS)
-
-.PHONY: run-riscv64
-run-riscv64: edk2-ovmf $(IMAGE_NAME).iso
-	qemu-system-$(KARCH) \
-		-M virt \
-		-cpu rv64 \
-		-device ramfb \
-		-device qemu-xhci \
-		-device usb-kbd \
-		-device usb-mouse \
-		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-riscv64.fd,readonly=on \
-		-cdrom $(IMAGE_NAME).iso \
-		$(QEMUFLAGS)
-
-.PHONY: run-hdd-riscv64
-run-hdd-riscv64: edk2-ovmf $(IMAGE_NAME).hdd
-	qemu-system-$(KARCH) \
-		-M virt \
-		-cpu rv64 \
-		-device ramfb \
-		-device qemu-xhci \
-		-device usb-kbd \
-		-device usb-mouse \
-		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-riscv64.fd,readonly=on \
-		-hda $(IMAGE_NAME).hdd \
-		$(QEMUFLAGS)
-
-.PHONY: run-loongarch64
-run-loongarch64: edk2-ovmf $(IMAGE_NAME).iso
-	qemu-system-$(KARCH) \
-		-M virt \
-		-cpu la464 \
-		-device ramfb \
-		-device qemu-xhci \
-		-device usb-kbd \
-		-device usb-mouse \
-		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-loongarch64.fd,readonly=on \
-		-cdrom $(IMAGE_NAME).iso \
-		$(QEMUFLAGS)
-
-.PHONY: run-hdd-loongarch64
-run-hdd-loongarch64: edk2-ovmf $(IMAGE_NAME).hdd
-	qemu-system-$(KARCH) \
-		-M virt \
-		-cpu la464 \
-		-device ramfb \
-		-device qemu-xhci \
-		-device usb-kbd \
-		-device usb-mouse \
-		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-loongarch64.fd,readonly=on \
-		-hda $(IMAGE_NAME).hdd \
-		$(QEMUFLAGS)
-
 
 .PHONY: run-bios
 run-bios: $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
-		-M q35,accel=kvm:tcg \
+		-M q35,accel=$(QEMU_ACCEL) \
 		-cdrom $(IMAGE_NAME).iso \
 		-boot d \
 		$(QEMUFLAGS)
@@ -148,34 +94,16 @@ run-bios: $(IMAGE_NAME).iso
 .PHONY: run-hdd-bios
 run-hdd-bios: $(IMAGE_NAME).hdd
 	qemu-system-$(KARCH) \
-		-M q35,accel=kvm:tcg \
-		-hda $(IMAGE_NAME).hdd \
+		-M q35,accel=$(QEMU_ACCEL) \
+		-drive format=raw,file=$(IMAGE_NAME).hdd,if=ide,file.locking=off \
 		$(QEMUFLAGS)
 
-edk2-ovmf:
-	curl -L https://github.com/osdev0/edk2-ovmf-nightly/releases/latest/download/edk2-ovmf.tar.gz | gunzip | tar -xf -
+.PHONY: boot
+boot:
+	$(MAKE) -C boot
 
-limine-binary/limine: kernel/src/limine.h
-	@if [ ! -d "limine-binary" ]; then \
-		echo "Downloading limine binary..."; \
-		curl -L https://github.com/Limine-Bootloader/Limine/releases/latest/download/limine-binary.tar.gz | gunzip | tar -xf -; \
-	fi
-	$(MAKE) -C limine-binary
-
-kernel/src/limine.h:
-	@if [ ! -f "kernel/src/limine.h" ]; then \
-		if [ ! -d "limine-protocol" ]; then \
-			echo "Cloning limine-protocol..."; \
-			git clone https://github.com/limine-bootloader/limine-protocol; \
-		fi; \
-		cp -f ./limine-protocol/include/limine.h ./kernel/src; \
-	fi
-
-# 依赖校验前先确保 vendored limine.h 已生成（干净 checkout 里它被
-# kernel/.gitignore 忽略，由下面的规则从 limine-protocol 复制；否则
-# kernel-deps 会以 "missing vendored dependency" 直接失败）。
-kernel-deps: kernel/src/limine.h
-	dos2unix ./kernel/get-deps
+kernel-deps:
+	@command -v dos2unix >/dev/null 2>&1 && dos2unix ./kernel/get-deps || true
 	chmod +x ./kernel/get-deps
 	./kernel/get-deps
 	touch kernel-deps
@@ -210,7 +138,7 @@ endif
 	@# 3) demo .ko + 单一 modules.saf。
 	@echo "Building Kernel Modules (.ko)!"
 	cd kernel && $(MAKE) SS_BUILD_DIR="$(SS_BUILD_DIR)" modules
-	@# Limine 只加载一个内核模块归档：modules.saf 内含全部 .ko。
+	@# SkylineBoot 只加载一个内核模块归档：modules.saf 内含全部 .ko。
 	cd kernel && $(MAKE) SS_BUILD_DIR="$(SS_BUILD_DIR)" modules-saf
 
 # ---------------------------------------------------------------------------
@@ -221,7 +149,7 @@ endif
 # kernel 与 programs 之后显式调用它。disk.img 存在则覆盖写入 /os.pkg。
 # ---------------------------------------------------------------------------
 .PHONY: os-pkg
-os-pkg: tools
+os-pkg: boot tools
 	@tools/bin/build_os_pkg
 ifeq ($(KARCH),x86_64)
 	@if [ -f "$(PROGRAM_IMAGE_NAME).img" ]; then \
@@ -236,88 +164,52 @@ ifeq ($(KARCH),x86_64)
 	fi
 endif
 
-$(IMAGE_NAME).iso: limine-binary/limine kernel
+ifeq ($(KARCH),x86_64)
+
+# iso_root layout (SkylineBoot):
+#   /boot/kernel, /boot/modules.saf, /boot/skyboot.cfg
+#   /boot/skyboot-bios.bin        BIOS El Torito (no emulation) boot image
+#   /boot/efiboot.img             UEFI El Torito FAT12 image with EFI/BOOT/BOOTX64.EFI
+#   /EFI/BOOT/BOOTX64.EFI         also visible on the ISO9660 filesystem
+$(IMAGE_NAME).iso: kernel boot tools
 	rm -rf iso_root
-	mkdir -p iso_root/boot
-	cp -v kernel/bin-$(KARCH)/kernel iso_root/boot/
-ifeq ($(KARCH),x86_64)
-	@# 统一 DynModule 归档：Limine 只声明 boot():/boot/modules.saf，
-	@# 内核解析 SAF 后把其中全部 .ko 登记进镜像池/加载。
-	cp -v kernel/bin-$(KARCH)/modules.saf iso_root/boot/modules.saf
-endif
-	mkdir -p iso_root/boot/limine
-	cp -v ./res/limine.conf iso_root/boot/limine/
-	mkdir -p iso_root/EFI/BOOT
-ifeq ($(KARCH),x86_64)
-	cp -v limine-binary/limine-bios.sys limine-binary/limine-bios-cd.bin limine-binary/limine-uefi-cd.bin iso_root/boot/limine/
-	cp -v limine-binary/BOOTX64.EFI iso_root/EFI/BOOT/
-	cp -v limine-binary/BOOTIA32.EFI iso_root/EFI/BOOT/
-	cp -v programs/programs.saf iso_root/boot/
-	xorriso -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin \
-		-no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
-		-apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
-		-efi-boot-part --efi-boot-image --protective-msdos-label \
-		iso_root -o $(IMAGE_NAME).iso
-	./limine-binary/limine bios-install $(IMAGE_NAME).iso
-endif
-ifeq ($(KARCH),aarch64)
-	cp -v limine-binary/limine-uefi-cd.bin iso_root/boot/limine/
-	cp -v limine-binary/BOOTAA64.EFI iso_root/EFI/BOOT/
-	xorriso -as mkisofs -R -r -J \
-		-hfsplus -apm-block-size 2048 \
-		--efi-boot boot/limine/limine-uefi-cd.bin \
-		-efi-boot-part --efi-boot-image --protective-msdos-label \
-		iso_root -o $(IMAGE_NAME).iso
-endif
-ifeq ($(KARCH),riscv64)
-	cp -v limine-binary/limine-uefi-cd.bin iso_root/boot/limine/
-	cp -v limine-binary/BOOTRISCV64.EFI iso_root/EFI/BOOT/
-	xorriso -as mkisofs -R -r -J \
-		-hfsplus -apm-block-size 2048 \
-		--efi-boot boot/limine/limine-uefi-cd.bin \
-		-efi-boot-part --efi-boot-image --protective-msdos-label \
-		iso_root -o $(IMAGE_NAME).iso
-endif
-ifeq ($(KARCH),loongarch64)
-	cp -v limine-binary/limine-uefi-cd.bin iso_root/boot/limine/
-	cp -v limine-binary/BOOTLOONGARCH64.EFI iso_root/EFI/BOOT/
-	xorriso -as mkisofs -R -r -J \
-		-hfsplus -apm-block-size 2048 \
-		--efi-boot boot/limine/limine-uefi-cd.bin \
-		-efi-boot-part --efi-boot-image --protective-msdos-label \
-		iso_root -o $(IMAGE_NAME).iso
-endif
+	mkdir -p iso_root/boot iso_root/EFI/BOOT
+	cp -v kernel/bin-x86_64/kernel iso_root/boot/
+	cp -v kernel/bin-x86_64/modules.saf iso_root/boot/modules.saf
+	cp -v res/skyboot.cfg iso_root/boot/skyboot.cfg
+	cp -v boot/build/skyboot-bios.bin iso_root/boot/skyboot-bios.bin
+	cp -v boot/build/BOOTX64.EFI iso_root/EFI/BOOT/BOOTX64.EFI
+	@if [ -f programs/programs.saf ]; then cp -v programs/programs.saf iso_root/boot/programs.saf; fi
+	tools/bin/mkfat boot/build/efiboot.img 2949120 fat12 F /EFI/BOOT/BOOTX64.EFI boot/build/BOOTX64.EFI
+	cp -v boot/build/efiboot.img iso_root/boot/efiboot.img
+	xorriso -as mkisofs -o $(IMAGE_NAME).iso -R -J -V SKYLINE \
+		-b boot/skyboot-bios.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
+		-eltorito-alt-boot -e boot/efiboot.img -no-emul-boot -isohybrid-gpt-basdat \
+		iso_root
 	rm -rf iso_root
 
-
-$(IMAGE_NAME).hdd: limine-binary/limine kernel
+# HDD layout: MBR (SkylineBoot stage1) + 64 MiB FAT32 ESP at LBA 2048.
+# The same FAT32 ESP holds /boot/* and /EFI/BOOT/BOOTX64.EFI so one image boots
+# on both legacy BIOS and UEFI firmware.
+$(IMAGE_NAME).hdd: kernel boot tools
 	rm -f $(IMAGE_NAME).hdd
-	dd if=/dev/zero bs=1M count=0 seek=64 of=$(IMAGE_NAME).hdd
-ifeq ($(KARCH),x86_64)
-	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).hdd -n 1:2048 -t 1:ef00 -m 1
-	./limine-binary/limine bios-install $(IMAGE_NAME).hdd
+	tools/bin/mkbootdisk $(IMAGE_NAME).hdd boot/build/stage1.bin boot/build/stage2.bin \
+		F /boot/kernel kernel/bin-x86_64/kernel \
+		F /boot/modules.saf kernel/bin-x86_64/modules.saf \
+		F /boot/skyboot.cfg res/skyboot.cfg \
+		F /EFI/BOOT/BOOTX64.EFI boot/build/BOOTX64.EFI
+	@if [ -f programs/programs.saf ]; then \
+		tools/bin/mkbootdisk $(IMAGE_NAME).hdd boot/build/stage1.bin boot/build/stage2.bin \
+			F /boot/kernel kernel/bin-x86_64/kernel \
+			F /boot/modules.saf kernel/bin-x86_64/modules.saf \
+			F /boot/skyboot.cfg res/skyboot.cfg \
+			F /EFI/BOOT/BOOTX64.EFI boot/build/BOOTX64.EFI \
+			F /boot/programs.saf programs/programs.saf; \
+	fi
+
 else
-	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).hdd -n 1:2048 -t 1:ef00
-endif
-	mformat -i $(IMAGE_NAME).hdd@@1M
-	mmd -i $(IMAGE_NAME).hdd@@1M ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
-	mcopy -i $(IMAGE_NAME).hdd@@1M kernel/bin-$(KARCH)/kernel ::/boot
-	mcopy -i $(IMAGE_NAME).hdd@@1M ./res/limine.conf ::/boot/limine
-ifeq ($(KARCH),x86_64)
-	@# 与 ISO 一致：内核模块只随 modules.saf 分发。
-	mcopy -i $(IMAGE_NAME).hdd@@1M kernel/bin-$(KARCH)/modules.saf ::/boot/modules.saf
-	mcopy -i $(IMAGE_NAME).hdd@@1M limine-binary/limine-bios.sys ::/boot/limine
-	mcopy -i $(IMAGE_NAME).hdd@@1M limine-binary/BOOTX64.EFI ::/EFI/BOOT
-	mcopy -i $(IMAGE_NAME).hdd@@1M limine-binary/BOOTIA32.EFI ::/EFI/BOOT
-endif
-ifeq ($(KARCH),aarch64)
-	mcopy -i $(IMAGE_NAME).hdd@@1M limine-binary/BOOTAA64.EFI ::/EFI/BOOT
-endif
-ifeq ($(KARCH),riscv64)
-	mcopy -i $(IMAGE_NAME).hdd@@1M limine-binary/BOOTRISCV64.EFI ::/EFI/BOOT
-endif
-ifeq ($(KARCH),loongarch64)
-	mcopy -i $(IMAGE_NAME).hdd@@1M limine-binary/BOOTLOONGARCH64.EFI ::/EFI/BOOT
+$(IMAGE_NAME).iso $(IMAGE_NAME).hdd:
+	@echo "error: SkylineBoot currently builds only for x86_64 (KARCH=$(KARCH))" >&2; exit 1
 endif
 
 .PHONY: clean
@@ -329,13 +221,16 @@ ifeq ($(KARCH),x86_64)
 	$(MAKE) -C lib clean
 endif
 	$(MAKE) -C kernel clean
-	rm -rf iso_root *.iso *.hdd
+	$(MAKE) -C boot clean
+	$(MAKE) -C tools clean
+	rm -rf iso_root *.iso *.hdd ovmf-vars.fd
 
 .PHONY: distclean
 distclean:
 	$(MAKE) -C kernel distclean
-	rm -rf iso_root *.iso *.hdd kernel-deps limine-binary ovmf
-	rm -rf limine-protocol
+	$(MAKE) -C boot clean
+	$(MAKE) -C tools clean
+	rm -rf iso_root *.iso *.hdd kernel-deps ovmf ovmf-vars.fd
 
 cm:
 	@$(MAKE) clean 

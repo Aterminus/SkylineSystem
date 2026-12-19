@@ -20,10 +20,12 @@ LDFLAGS :=
 LDLIBS  := -lm
 
 HDRS := skytool.h skyregex.h skyproc.h skyhash.h skyrng.h skyimg.h skyprobe.h \
-        skymlp.h
+        skymlp.h fatwrite.h
 
 TOOLS := \
 	build_os_pkg \
+	mkfat \
+	mkbootdisk \
 	check_spdx \
 	gen_component_exports \
 	gen_dosvm_trampoline \

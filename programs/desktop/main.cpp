@@ -459,7 +459,7 @@ static void wm_paint_start_menu(uint32_t H, uint32_t barH) {
     if (g_startAbout) {
         static const char* kAbout[] = {
             "SkylineSystem  (x86_64)",
-            "Boot: Limine  |  FS: ext4",
+            "Boot: SkylineBoot | FS: ext4",
             "User-space WM + compositor",
             "Apps: Explorer, Notepad,",
             "      Settings, Setup, DOOM",

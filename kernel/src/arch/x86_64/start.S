@@ -5,6 +5,9 @@
 .global _start
 .type _start, @function
 _start:
+    /* 保存 bootloader 在 RDI 中传入的 skyboot_info 指针 (使用新栈之前) */
+    mov     %rdi, skyboot_boot_info_ptr(%rip)
+
     /* 显式引导栈：不依赖 bootloader 提供的栈。
        组件化启动（KmodBootComponents 拓扑：ACPI->APIC->...->PCI 枚举->FS->
        网络->用户态）比旧的硬编码 init 链调用深度更大，叠加 kprintf/flanterm
@@ -66,10 +69,16 @@ _start:
     jmp     .Lhang
 .size _start, . - _start
 
-/* Tier0 bootstrap 栈（.bss，64 KiB，16 字节对齐）。Limine 跳转 _start 时
+/* Tier0 bootstrap 栈（.bss，64 KiB，16 字节对齐）。SkylineBoot 跳转 _start 时
    不保证栈大小；组件化启动链路比旧硬编码 init 链更深（拓扑图的 ACPI/APIC/
    PCI/FS/网络组件 init + kprintf/flanterm 输出路径），需要确定大小的栈。
    调度器上线后各线程使用自己的内核栈，本栈只在 bootstrap 阶段使用。 */
+.section .data
+.align 8
+.global skyboot_boot_info_ptr
+skyboot_boot_info_ptr:
+    .quad 0
+
 .section .bss
 .align 16
 .global __boot_stack

@@ -4,7 +4,7 @@
  * display_fb.cpp —— 内建组件 kernel.display.fb（帧缓冲设备）
  * ----------------------------------------------------------------------------
  * 精确迁移自 x86_64_init（原 init.cpp line 259）：`FrameBufferDevice::Init();`
- *   - init：把 Limine 提供的线性帧缓冲注册为 VsDevType::FrameBuffer 虚拟设备
+ *   - init：把 SkylineBoot 提供的线性帧缓冲注册为 VsDevType::FrameBuffer 虚拟设备
  *           （含 dev_mmap/dev_ioctl 所需的 MemoryMap/ioctl OPS），导出
  *           kernel.display.v1（帧缓冲信息 / flush / 用户态映射）；
  *   - 行为不变：仍调用既有 FrameBufferDevice::Init()，不复制其逻辑；
@@ -27,7 +27,7 @@ static void comp_display_fb_exit(void);
 KCOMPONENT_BEGIN(display_fb, "kernel.display.fb", "1.0.0", KMOD_TIER_POLICY,
                  KMOD_MF_BOOT,
                  (uint64_t)(KMOD_CAP_DEVICE | KMOD_CAP_MMIO | KMOD_CAP_LOG),
-                 0, "Limine framebuffer device registration + kernel.display.v1",
+                 0, "SkylineBoot framebuffer device registration + kernel.display.v1",
                  comp_display_fb_init, comp_display_fb_exit, 0, 0, 500u, 100u)
 
 KCOMPONENT_IMPORT_FN(display_fb, kprintf_, int, (const char *, ...), "kernel",
@@ -101,7 +101,7 @@ static int32_t comp_display_fb_init(void)
         return KMOD_OK; /* 幂等 */
 
     if (!Fb) {
-        kprintf_("[display.fb] init FAILED: Fb is NULL (no Limine framebuffer?)\n");
+        kprintf_("[display.fb] init FAILED: Fb is NULL (no SkylineBoot framebuffer?)\n");
         return KMOD_ERR_STATE;
     }
     /* 既有初始化：注册 VsDevType::FrameBuffer（MemoryMap/ioctl OPS 由 fb.cpp 提供） */

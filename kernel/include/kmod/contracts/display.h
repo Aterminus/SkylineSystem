@@ -11,7 +11,7 @@
  *   - FrameBufferDevice::Init()        -> 组件 init 调用（注册 VsDevType::FrameBuffer）
  *   - FrameBufferDevice::MemoryMap()   -> display.map（用户态 mmap 帧缓冲）
  *   - Fb（全局 Framebuffer*）          -> display.get_info
- *   - 显存由 Limine 直接映射（HHDM），无独立刷新队列 -> display.flush 为 no-op
+ *   - 显存由 SkylineBoot 直接映射（HHDM），无独立刷新队列 -> display.flush 为 no-op
  *     （诚实声明：置 1 表示"已同步"，不是真的有 DMA 翻转）。
  *
  * 布局冻结：首部固定 { uint32_t version; uint32_t size; }，static_assert 钉死。

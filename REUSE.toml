@@ -115,7 +115,7 @@ SPDX-License-Identifier = "LicenseRef-DOOM-Source-Code-License"
 # --- project data/config files ----------------------------------------------
 [[annotations]]
 path = [
-    "res/limine.conf",
+    "res/skyboot.cfg",
     "res/scripts/test/golden.txt",
     "lib/include/stdcpp/README",
     "_qemu_doom_ingame.png",

@@ -87,7 +87,7 @@
 #     HMP over telnet TCP, FileShare.ReadWrite|Delete serial reads.
 #   - HMP "screendump" needs a whitespace-free filename; when -Screenshot
 #     contains spaces the dump is written to a temp staging file and copied.
-#   - 1280x800 is the expected QEMU/Limine resolution, but all sample
+#   - 1280x800 is the expected QEMU/SkylineBoot resolution, but all sample
 #     coordinates are computed from the real PPM header, so other sizes work.
 #   - The wallpaper is arbitrary Lua output.  Without explicit -Expect*
 #     wallpaper colors the pixel checks are sanity-only (see above), so a

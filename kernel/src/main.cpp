@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
-#include <limine.h>
+#include <boot/skyboot.h>
 
 #include <print/e9print.h>
 #include <flanterm/flanterm.h>
@@ -19,70 +19,9 @@ extern void __init x86_64_init(void);
 extern void aarch64_init(void);
 #endif
 
-
-// Set the base revision to 2, this is recommended as this is the latest
-// base revision described by the Limine boot protocol specification.
-// See specification for further info.
-
-__attribute__((used, section(".limine_requests")))
-static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
-
-#if LIMINE_API_REVISION < 3
-#error "UNSUPPORT LOW LEVEL LIMINE API REVISION"
-#endif
-
-// The Limine requests can be placed anywhere, but it is important that
-// the compiler does not optimise them away, so, usually, they should
-// be made volatile or equivalent, _and_ they should be accessed at least
-// once or marked as used with the "used" attribute as done here.
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_framebuffer_request framebuffer_request = {
-    .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
-    .revision = 0
-};
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_rsdp_request rsdp_request = {
-  .id = LIMINE_RSDP_REQUEST_ID,
-  .revision = 0
-};
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_hhdm_request hhdm_request = {
-    .id = LIMINE_HHDM_REQUEST_ID,
-    .revision = 0
-};
-
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_date_at_boot_request boot_time_request = {
-    .id = LIMINE_DATE_AT_BOOT_REQUEST_ID,
-    .revision = 0
-};
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_module_request module_request = {
-    .id = LIMINE_MODULE_REQUEST_ID,
-    .revision = 0
-};
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_mp_request limine_mp = {
-    .id = LIMINE_MP_REQUEST_ID,
-    .revision = 0
-};
-
-
-// Finally, define the start and end markers for the Limine requests.
-// These can also be moved anywhere, to any .c file, as seen fit.
-
-__attribute__((used, section(".limine_requests_start")))
-static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
-
-__attribute__((used, section(".limine_requests_end")))
-static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
-
+/* First page of the kernel image, mapped read-only by VMM::Init(). */
+__attribute__((used, section(".skyboot_meta")))
+extern "C" volatile uint64_t skyboot_protocol_magic = SKYBOOT_MAGIC;
 
 bool checkStringEndsWith(const char* str, const char* end)
 {
@@ -115,38 +54,39 @@ bool checkStringEndsWith(const char* str, const char* end)
     return true;
 }
 
-
-
-limine_file* getFile(const char* name)
+struct skyboot_module* getFile(const char* name)
 {
-    limine_module_response *module_response = module_request.response;
-    for (size_t i = 0; i < module_response->module_count; i++) {
-        limine_file *f = module_response->modules[i];
-        if (checkStringEndsWith(f->path, name))
-            return f;
+    struct skyboot_info *bi = skyboot_boot_info_ptr;
+    if (!bi || !bi->modules)
+        return NULL;
+    struct skyboot_module *mods = (struct skyboot_module *)(uintptr_t)bi->modules;
+    for (uint64_t i = 0; i < bi->module_count; i++) {
+        if (checkStringEndsWith(mods[i].path, name))
+            return &mods[i];
     }
     return NULL;
 }
 
-/* kmod 引导镜像访问接口：把 Limine module response 暴露给 kmod 层，
-   避免把 limine.h 拖进 Tier0 模块子系统（kernel/src/arch/x86_64/kmod/）。 */
+/* kmod 引导镜像访问接口：把 SkylineBoot module 表暴露给 kmod 层，
+   避免把 boot/skyboot.h 拖进 Tier0 模块子系统（kernel/src/arch/x86_64/kmod/）。 */
 extern "C" size_t GetBootModuleCount(void)
 {
-    limine_module_response *r = module_request.response;
-    return (r == NULL) ? 0 : r->module_count;
+    struct skyboot_info *bi = skyboot_boot_info_ptr;
+    return (bi == NULL) ? 0 : (size_t)bi->module_count;
 }
 
 extern "C" bool GetBootModuleInfo(size_t index, const uint8_t **data,
                                   uint64_t *size, const char **path)
 {
-    limine_module_response *r = module_request.response;
-    if (r == NULL || index >= r->module_count)
+    struct skyboot_info *bi = skyboot_boot_info_ptr;
+    if (bi == NULL || index >= bi->module_count || bi->modules == 0)
         return false;
-    limine_file *f = r->modules[index];
-    if (!f || f->address == 0 || f->size == 0)
+    struct skyboot_module *mods = (struct skyboot_module *)(uintptr_t)bi->modules;
+    struct skyboot_module *f = &mods[index];
+    if (f->address == 0 || f->size == 0)
         return false;
     if (data)
-        *data = (const uint8_t *)f->address;
+        *data = (const uint8_t *)(uintptr_t)f->address;
     if (size)
         *size = f->size;
     if (path)
@@ -166,9 +106,9 @@ volatile uint64_t RSDP_ADDR = 0;
 volatile uint32_t bsp_lapic_id = 0;
 volatile uint64_t smp_cpu_count = 0;
 
-volatile struct limine_framebuffer *fb;
+volatile struct skyboot_framebuffer *fb = NULL;
 
-volatile struct limine_mp_response *mp_response;
+volatile struct skyboot_mp_response *mp_response = NULL;
 
 Framebuffer FB;
 Framebuffer *Fb;
@@ -179,14 +119,20 @@ extern void (*__init_array_end[])();
 #ifdef __x86_64__
 uint32_t smp_bsp_cpu;
 #endif
+
 // The following will be our kernel's entry point.
 // If renaming kmain() to something else, make sure to change the
 // linker script accordingly.
 extern "C" void kmain(void) {
-    // Ensure the bootloader actually understands our base revision (see spec).
-    if (LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision) == false) {
+    struct skyboot_info *bi = skyboot_boot_info_ptr;
+    if (!bi || bi->magic != SKYBOOT_MAGIC ||
+        bi->version != SKYBOOT_VERSION ||
+        bi->size < sizeof(struct skyboot_info)) {
         hcf();
     }
+
+    hhdm_offset = bi->hhdm_offset;
+    paging_mode = bi->paging_mode;
 
     // Call global constructors.
     for (size_t i = 0; &__init_array[i] != __init_array_end; i++) {
@@ -194,14 +140,11 @@ extern "C" void kmain(void) {
     }
 
     // Ensure we got a framebuffer.
-    if (framebuffer_request.response == NULL
-     || framebuffer_request.response->framebuffer_count < 1) {
+    fb = (volatile struct skyboot_framebuffer *)(uintptr_t)&bi->fb;
+    if (bi->fb.address == 0 || bi->fb.width == 0 || bi->fb.height == 0) {
         hcf();
     }
-
-    // Fetch the first framebuffer.
-    fb = framebuffer_request.response->framebuffers[0];
-    FB.BaseAddress = fb->address;
+    FB.BaseAddress = (void *)(uintptr_t)fb->address;
     FB.Width = fb->width;
     FB.Height = fb->height;
     FB.PixelsPerScanLine = fb->pitch / 4;
@@ -215,7 +158,7 @@ extern "C" void kmain(void) {
     ft_ctx = flanterm_fb_init(
         NULL,
         NULL,
-        static_cast<uint32_t*>(fb->address), fb->width, fb->height, fb->pitch,
+        (uint32_t *)(uintptr_t)fb->address, fb->width, fb->height, fb->pitch,
         fb->red_mask_size, fb->red_mask_shift,
         fb->green_mask_size, fb->green_mask_shift,
         fb->blue_mask_size, fb->blue_mask_shift,
@@ -228,25 +171,16 @@ extern "C" void kmain(void) {
         0
     );
 
-    if(hhdm_request.response == NULL) {
-        kerror("Can not get (limine hhdm request)->response\n");
+    if (bi->rsdp == 0) {
+        kerror("ACPI::Init(): RSDP is NULL.\n");
+    }
+    RSDP_ADDR = bi->rsdp;
+
+    mp_response = (volatile struct skyboot_mp_response *)(uintptr_t)bi->mp;
+    if (mp_response == NULL) {
+        kerror("SkylineBoot mp response is NULL.\n");
         hcf();
     }
-    hhdm_offset = hhdm_request.response->offset;
-
-
-    
-    if(boot_time_request.response == NULL) {
-        kerror("Can not get (limine boot_time_request)->response\n");
-        hcf();
-    }
-
-    if(rsdp_request.response == NULL){
-        kerror("ACPI::Init(): RSDP request is NULL.\n");
-    }
-    RSDP_ADDR = (uint64_t)(rsdp_request.response->address);
-
-    mp_response = limine_mp.response;
     smp_cpu_count = mp_response->cpu_count;
     if (mp_response->cpu_count > MAX_CPU) {
         kerror("The system has more CPUs (%d) than allowed. Change MAX_CPU on smp.h\n", mp_response->cpu_count);
@@ -254,7 +188,7 @@ extern "C" void kmain(void) {
     }
 
     kinfo("Starting kernel...\n");
-    kinfo("Boot SkylineSystem kernel time: %ld\n", boot_time_request.response->timestamp);
+    kinfo("Boot SkylineSystem kernel time: %llu\n", (unsigned long long)bi->boot_time);
 
 #ifdef __x86_64__
     smp_bsp_cpu = mp_response->bsp_lapic_id;

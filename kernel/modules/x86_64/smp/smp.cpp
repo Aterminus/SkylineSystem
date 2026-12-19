@@ -1,6 +1,6 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 //SPDX-License-Identifier: GPL-2.0-only
-#include <limine.h>
+#include <boot/skyboot.h>
 #include <arch/x86_64/smp/smp.h>
 #include <arch/x86_64/interrupt/gdt.h>
 #include <arch/x86_64/vmm/vmm.h>
@@ -28,7 +28,7 @@ spinlock_t smp_lock = 0;
 volatile uint64_t started_count = 0; 
 bool smp_started = false;
 int32_t smp_last_cpu = 0; 
-extern volatile struct limine_mp_response *mp_response;
+extern volatile struct skyboot_mp_response *mp_response;
 extern void enable_smep_smap();
 void sched_idle();   /* real idle loop: queue self-check + halt */
 
@@ -84,7 +84,7 @@ void EnableFSGSBASE(cpu_t *cpu) {
 }
 
 
-void smp_cpu_init(struct limine_mp_info *mp_info) {
+void smp_cpu_init(struct skyboot_mp_info *mp_info) {
     VMM::SwitchPageMap(kernel_pagemap);
     
     uint64_t logical_id = apic_id_to_logical[mp_info->lapic_id];
@@ -201,7 +201,9 @@ void smp_init() {
     
     uint32_t next_logical_id = 1; 
     for (uint64_t i = 0; i < mp_response->cpu_count; i++) {
-        struct limine_mp_info *mp_info = mp_response->cpus[i];
+        struct skyboot_mp_info **cpu_list =
+            (struct skyboot_mp_info **)(uintptr_t)mp_response->cpus;
+        struct skyboot_mp_info *mp_info = cpu_list[i];
         if (mp_info->lapic_id == bsp_cpu->lapic_id)
             continue;
         
@@ -214,7 +216,7 @@ void smp_init() {
         smp_cpu_list[next_logical_id] = new_cpu;    
         next_logical_id++;
         
-        mp_info->goto_address = smp_cpu_init;
+        mp_info->goto_address = (uint64_t)(uintptr_t)smp_cpu_init;
         mp_info->extra_argument = (uint64_t)mp_info;
     }
     

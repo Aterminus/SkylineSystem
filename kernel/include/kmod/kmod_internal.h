@@ -41,7 +41,7 @@ extern kmod_stats_t g_kmod_stats;
 typedef struct kmod_image {
     char name[KMOD_NAME_MAX];
     char version[KMOD_VERSION_MAX];
-    const uint8_t *data;      /* 指向 limine 模块内存或内核自带内嵌镜像 */
+    const uint8_t *data;      /* 指向 SkylineBoot 模块内存或内核自带内嵌镜像 */
     uint64_t size;
     uint32_t tier;
     uint32_t flags;
@@ -422,7 +422,7 @@ int32_t KmodCheckLoadable(const kmod_manifest_t *m, uint32_t flags);
 int32_t KmodCheckLoadableEx(const kmod_manifest_t *m, uint32_t flags,
                             bool trusted);
 /* SAF（内核模块归档）解析：把 root folder 下所有 .ko 文件加入镜像池。
- * data 是 Limine 加载的整份 SAF；调用方保留所有权。 */
+ * data 是 SkylineBoot 加载的整份 SAF；调用方保留所有权。 */
 int32_t KmodSafIngest(const uint8_t *data, uint64_t size);
 /* 提交阶段的图/绑定/导出/生命周期原语（governance 内部使用，selftest 不直接调） */
 int32_t KmodBindImports(kmod_module_t *m);

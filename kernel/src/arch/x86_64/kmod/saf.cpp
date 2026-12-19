@@ -1,9 +1,9 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 //SPDX-License-Identifier: GPL-2.0-only
 /* ============================================================================
- * saf.cpp —— LIMINE 模块归档 (.saf) 解析 / 内核模块池注入
+ * saf.cpp —— SkylineBoot 模块归档 (.saf) 解析 / 内核模块池注入
  * ----------------------------------------------------------------------------
- * 目标：Limine 只声明一个
+ * 目标：SkylineBoot 只声明一个
  *      module_path: boot():/boot/modules.saf
  * 该 SAF 里放内核启动依赖的全部 .ko（38 个 resident 组件壳 + demo/扩展）。
  * kernel 解析 SAF 的 root folder，把所有 .ko 文件按 manifest 名称登记进镜像池：

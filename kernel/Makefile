@@ -59,13 +59,6 @@ endif
 # User controllable linker flags. We set none by default.
  $(call USER_VARIABLE,KLDFLAGS,)
 
-# Ensure the dependencies have been obtained.
-ifneq ($(shell ( test '$(MAKECMDGOALS)' = clean || test '$(MAKECMDGOALS)' = distclean ); echo $$?),0)
-    ifeq ($(shell ( ! test -f src/limine.h ); echo $$?),0)
-        $(error Please run the ./get-deps script first)
-    endif
-endif
-
 # Check if KCC is Clang.
 override KCC_IS_CLANG := $(shell ! $(KCC) --version 2>/dev/null | grep 'clang' >/dev/null 2>&1; echo $$?)
 
@@ -82,7 +75,7 @@ endif
 
 # ==================== KASLR / DEBUG 控制 ====================
 # 用法:
-#   make                    → KASLR 构建 (-fPIE -pie, Limine KASLR=yes 生效)
+#   make                    → KASLR 构建 (-fPIE -pie, SkylineBoot KASLR=yes 生效)
 #   make DEBUG=1            → 调试构建 (无 KASLR, GDB 地址=链接地址)
 #
 # 依据: Clang 支持 -fPIE + -mcmodel=kernel 编译 (GCC 拒绝);
@@ -142,7 +135,6 @@ override KCFLAGS += \
     -fdata-sections \
     -O2 \
     -g3 \
-    -DLIMINE_API_REVISION=5 \
     -fpermissive \
     -Wno-error=deprecated \
 
@@ -153,7 +145,6 @@ override KCPPFLAGS := \
     -I$(SS_BUILD_DIR)/kernel/include \
     -I../lib/include \
     -Ifakestdlib \
-    -DLIMINE_API_REVISION=6 \
     $(KCPPFLAGS) \
     -MMD \
     -MP \
@@ -279,7 +270,7 @@ override KLDFLAGS += \
 #   modules/<arch>/         架构实现 + components/（组件壳 -> 独立 .ko）
 #   modules/loadable/       demo/扩展 .ko（独立 modules 目标编译）
 # 组件壳不再编进 kernel；38 组件 .ko + 17 demo .ko 由 modules-saf 打进
-# bin-$(KARCH)/modules.saf，Limine 只加载这一个文件（见 https://aterminus.github.io/docs/skylinesystem/kernel-dynlink）。
+# bin-$(KARCH)/modules.saf，SkylineBoot 只加载这一个文件（见 https://aterminus.github.io/docs/skylinesystem/kernel-dynlink）。
 define find_sources
  $(patsubst src/%,%,$(shell find src -type f -name "*.$(1)" -not -path "*/arch/*" | LC_ALL=C sort)) \
  $(patsubst src/%,%,$(shell find src/arch/$(KARCH) -type f -name "*.$(1)" | LC_ALL=C sort))
@@ -461,7 +452,7 @@ KMOD_MODULE_KOS := $(patsubst modules/loadable/%.cpp,bin-$(KARCH)/modules/%.ko,$
 # 原 Tier1 组件壳（components/ + dosvm/）现在也编译成独立 .ko：
 #   - 用 -DKMOD_COMPONENT_AS_KO=1 把 KCOMPONENT_BEGIN/END 映射成 .kmod_manifest/.in/.out；
 #   - 组件实现函数仍在内核镜像内，.ko 通过 kernel.component.v1 生成导出表解析；
-#   - 所有组件 .ko 与 demo .ko 一起打进一个 modules.saf，由 Limine 单文件加载。
+#   - 所有组件 .ko 与 demo .ko 一起打进一个 modules.saf，由 SkylineBoot 单文件加载。
 KMOD_COMPONENT_SRCS := $(shell find modules/$(KARCH)/components -type f -name "*.cpp" 2>/dev/null | LC_ALL=C sort) \
                        $(wildcard modules/$(KARCH)/dosvm/*.cpp)
 KMOD_COMPONENT_OBJS := $(patsubst modules/%.cpp,obj-$(KARCH)/component-ko/%.cxx.o,$(KMOD_COMPONENT_SRCS))
@@ -544,7 +535,7 @@ bin-$(KARCH)/components/%.ko: obj-$(KARCH)/component-ko/%.cxx.o $(KMOD_MCR_FILES
 	@extra="$(call mcr_objs,$(notdir $(basename $@)))"; \
 	$(KLD) $(KMOD_LDFLAGS) -o $@ $< $$extra
 
-# 单一内核模块归档：所有 .ko 打成一个 .saf，Limine 只声明它。
+# 单一内核模块归档：所有 .ko 打成一个 .saf，SkylineBoot 只声明它。
 .PHONY: modules-saf
 modules-saf: modules
 	@echo SAF-PACK bin-$(KARCH)/modules.saf
@@ -585,7 +576,7 @@ clean:
 
 .PHONY: distclean
 distclean:
-	rm -rf bin-* obj-* src/limine.h
+	rm -rf bin-* obj-*
 
 .PHONY: install
 install: all

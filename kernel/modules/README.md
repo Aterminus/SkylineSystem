@@ -8,7 +8,7 @@
 >
 > Tier1（内建）与 Tier2（`.ko`）已合并为统一 **DynModule**：`common/`、`<arch>/`
 > 下的组件壳现在各自编译成独立 `.ko`，`loadable/` 是 demo/扩展；58 个 `.ko`
-> （40 组件 + 18 demo）全部打进一个 **modules.saf**，Limine 只加载它。
+> （40 组件 + 18 demo）全部打进一个 **modules.saf**，SkylineBoot 只加载它。
 > `KdllInject`（`kernel.dynlink.v1`）负责运行期注入。
 >
 > 实现文件与 `.ko` 的对应关系写在 [mcr/](./mcr) 的 `*.sources` 清单里

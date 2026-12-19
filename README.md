@@ -25,7 +25,7 @@
 [![Userspace](https://img.shields.io/badge/userspace-MIT-green)](./LICENSES/MIT)
 ![Arch](https://img.shields.io/badge/arch-x86__64-blue)
 ![SMP](https://img.shields.io/badge/SMP-multicore-brightgreen)
-![Boot](https://img.shields.io/badge/boot-Limine%20BIOS%2BUEFI-blue)
+![Boot](https://img.shields.io/badge/boot-SkylineBoot%20BIOS%2BUEFI%2BMultiboot-blue)
 [![kmod](https://img.shields.io/badge/kernel-modular%20%C2%B7%20private--contract%20kmod-orange)](./docs/kernel-modules.md)
 [![Lua](https://img.shields.io/badge/desktop-Lua%205.4%20theme%20scripting-yellow)](./docs/lua-desktop.md)
 
@@ -52,7 +52,7 @@
 旧文档里的 Tier 1（内建组件）与 Tier 2（外部 `.ko`）**已经合并成同一个
 模块类别 DynModule**；并且**内核镜像里不再有 .kbuiltin 内建组件**。40 个原
 组件壳各自编译成独立 `.ko`，与 18 个 demo/扩展 `.ko` 一起打进一个
-`modules.saf`，Limine 只加载这一个文件：
+`modules.saf`，SkylineBoot 只加载这一个文件：
 
 | 层级 | 内容 | 镜像 | 说明 |
 |---|---|---|---|
@@ -82,7 +82,7 @@
   名称/版本/类别/flags/能力/生命周期回调/预算）。
 - ET_REL 加载器：只接受白名单重定位集（`R_X86_64_64/PC32/PLT32/32/32S`），
   对段边界/对齐/manifest/字符串/导入槽做严格校验，未知类型整体拒绝。
-- **单一 SAF 分发**：Limine 只声明 `boot():/boot/modules.saf`；内核
+- **单一 SAF 分发**：SkylineBoot 在 `/boot/skyboot.cfg` 里只声明 `/boot/modules.saf`；内核
   `KmodSafIngest` 解析 SAF 并把其中 58 个 `.ko` 登记进镜像池。`kernel.*`
   组件标记 **trusted**：允许保留名、能力按清单授予、注册固定 syscall 槽、
   导出地址可指向 kernel 镜像（`KMOD_EXF_EXTERNAL`）；`vendor.*` 仍走 STRICT。
@@ -136,7 +136,7 @@
 [Tier 0] cli → Serial → SSE/GDT/IDT/FPU → PMM → VMM → SLAB/SLUB
          → SIMD → SMEP/SMAP → syscall_init（固定入口/治理哨兵）→ KmodInit
          ↓
-[SAF] KmodBootIngest：Limine 的 boot():/boot/modules.saf
+[SAF] KmodBootIngest：SkylineBoot 的 /boot/modules.saf
          → KmodSafIngest 解析 58 个 .ko（40 kernel.* trusted + 18 vendor.*）
          → KmodBootLoad 加载 43 个 BOOT 模块
          （ACPI→APIC→PIT/HPET/RTC→SMP→sched→PCI→驱动→VFS/ext4→rootfs
@@ -188,8 +188,8 @@ SkylineSystem/
 ├── ablib/                      # 高频 libc 原语（memops/AVX 分发）+ freestanding 头
 ├── tests/                      # 宿主测试套件（含 tests/kmod 模块/组件门禁）
 ├── docs/                       # 设计文档（见 §6）
-├── res/                        # limine.conf、SAF 打包、QEMU/测试脚本
-├── limine-protocol/ limine-binary/   # 引导协议与预编译 Limine
+├── boot/                       # SkylineBoot：自研 BIOS/UEFI 引导器与 SBP v1 协议
+├── res/                        # skyboot.cfg、SAF 打包、QEMU/测试脚本
 ├── disk.img                    # 用户程序 ext4 镜像（desktop/DOOM 等）
 └── Makefile                    # 顶层构建：ISO / HDD / run / clean / cm
 ```
@@ -301,7 +301,7 @@ OOM；低内存模式优先 DOOM，桌面应用延迟/独立启动。详见
 
 - Freestanding C/C++，Clang target `x86_64-unknown-none` + `ld.lld`；传统 Makefile。
 - 内核使用 `-Wall -Wextra`；用户态 `lib/` 使用 `-Wall -Wextra -Werror`。
-- 单一 Limine 镜像（BIOS + UEFI），同时可生成 HDD 镜像；`.ko` 由独立 `modules` 目标构建，
+- 单一 SkylineBoot 镜像（BIOS + UEFI + Multiboot1/2），同时可生成 HDD 镜像；`.ko` 由独立 `modules` 目标构建，
   默认不进入内核链接。
 
 ### 3.6 桌面 Lua 主题脚本：脚本绘制壁纸 + 可编程窗口样式
@@ -347,7 +347,7 @@ sky.set_window_style{
 - Setup（`programs/installer/`，UI 标题 SkylineSystem Setup）：在保留旧
   6 个主题/配置资源安装的同时，读取构建期生成的 `/mp/os.pkg`
   （`SKYOS1` 容器 + 64KiB LZ4 block），递归 `mkdir`（syscall 22）并流式解压
-  安装到 `/mp/system`：kernel、modules.saf（58 个 `.ko`）、Limine 配置/引导文件、libsky、
+  安装到 `/mp/system`：kernel、modules.saf（58 个 `.ko`）、SkylineBoot 配置/引导文件、libsky、
   desktop/notepad/settings/installer/doom 等程序以及 desktop.lua；写
   `/mp/system/os.manifest`。首启由 Settings 提示 + `I` / Ctrl+Alt+I 拉起；
 - 构建：`make os-pkg`（生成 `programs/bin/os.pkg` 并 e2cp 到 `disk.img:/os.pkg`；
@@ -433,15 +433,16 @@ KMOD_MANIFEST("vendor.demo.me", "1.0.0", KMOD_TIER_DYN,
 ```bash
 sudo apt-get update
 sudo apt-get install -y git make curl clang lld nasm xorriso \
-    qemu-system-x86 qemu-utils e2fsprogs mtools e2tools dos2unix
+    qemu-system-x86 qemu-utils e2fsprogs mtools e2tools dos2unix ovmf
 ```
 
 > 只需 x86_64 宿主；内核默认工具链为 `clang` / `clang++` / `ld.lld`
 > （可在命令行覆盖 `KCC=`/`KCXX=`/`KLD=`）。lwIP/lwext4/FatFs/flanterm 等第三方
-> 源码已 vendored 在仓库内；首次构建只由顶层 Makefile 下载 Limine 预编译引导器
-> （`limine-binary`，缺失时克隆 `limine-protocol`），`make run` 另需 OVMF。
-> `kernel/get-deps` 保留为兼容入口：它现在只校验 vendored 依赖是否齐全，
-> 不再下载任何东西。
+> 源码已 vendored 在仓库内；引导器由仓库内的 `boot/` 源码（SkylineBoot）直接编译，
+> 不再下载任何预编译引导器。构建 BIOS/UEFI 引导器需要 `nasm`、`clang`、`lld-link`
+> （LLVM 18+），把 `boot/build/` 产出打入 ISO/HDD；`make run` 另需系统安装 OVMF
+> （`/usr/share/OVMF/OVMF_CODE_4M.fd` 等，可用 `OVMF_CODE`/`OVMF_VARS` 覆盖）。
+> `kernel/get-deps` 保留为兼容入口：它只校验 vendored 依赖是否齐全。
 
 ### 5.2 构建
 
@@ -663,7 +664,7 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 7. GUI/DOOM 内存与 Setup 边界：56MiB 可用内存下 DOOM 与
    Notepad/Settings 同时常驻会触发 PMM OOM；低内存模式优先 DOOM、桌面应用
    延迟。Setup 安装的是完整 OS 系统树到 ext4 `/mp/system`，不做分区/MBR/
-   limine bios-install 的裸机写盘；默认不复制专有 doom.wad/TTF。DOOM_TINY
+   SkylineBoot 的裸机写盘；默认不复制专有 doom.wad/TTF。DOOM_TINY
    压的是固定 buffer/WAD 音频体积，不是 RP2040 384KB 级别。
 8. 调度器进度反馈没有大规模量化基准：默认 `AUTO`（PMU 可用则启用模式 2，否则关闭；RIP 仅在显式
    设置时启用），已有 DOOM A/B（33.96 vs 33.84 FPS，在噪声内）与唤醒延迟观测，但不宣称性能收益。

@@ -6,23 +6,7 @@
 #include <mem/pmm.h>
 #include <klib/klib.h>
 #include <conf.h>
-#include <limine.h>
-
-// ==================== Limine 分页模式请求 ====================
-#if CONFIG_VMM_5LVL_MAP == 1
-#define REQ_TOP_LVL LIMINE_PAGING_MODE_AARCH64_5LVL
-#else
-#define REQ_TOP_LVL LIMINE_PAGING_MODE_AARCH64_4LVL
-#endif
-
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_paging_mode_request paging_mode_request = {
-    .id = LIMINE_PAGING_MODE_REQUEST_ID,
-    .revision = 0,
-    .mode = REQ_TOP_LVL,
-    .max_mode = REQ_TOP_LVL,
-    .min_mode = LIMINE_PAGING_MODE_AARCH64_MIN
-};
+#include <boot/skyboot.h>
 
 // AArch64 页表属性位定义
 #define PTE_VALID   (1ULL << 0)
@@ -81,11 +65,8 @@ namespace VMM {
 
     // ==================== 动态探测分页模式 ====================
     void DetectPagingMode() {
-        if (paging_mode_request.response != NULL) {
-            IsPM5LVL = (paging_mode_request.response->mode == LIMINE_PAGING_MODE_AARCH64_5LVL);
-        } else {
-            IsPM5LVL = false; // 回退
-        }
+        IsPM5LVL = (skyboot_boot_info_ptr &&
+                    skyboot_boot_info_ptr->paging_mode == SKYBOOT_PAGING_MODE_5LVL);
         
         if (IsPM5LVL){
             kinfoln("VMM: Running in 5-Level Paging (52-bit VA) Mode.");
@@ -247,7 +228,7 @@ namespace VMM {
         // 用户态起点
         VMM::VMA::SetStart(kernel_pagemap, 0x100000000000, 1); 
 
-        // TODO: 在此处映射 Limine 提供的内核段、Framebuffer 等
+        // TODO: 在此处映射 SkylineBoot 提供的内核段、Framebuffer 等
         // 可使用 VMM::Map4K / Map2M 映射对应段
 
         VMM::SwitchPageMap(kernel_pagemap);

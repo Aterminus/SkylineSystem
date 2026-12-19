@@ -65,10 +65,10 @@ static const struct { const char *install_path; const char *rel; } FIXED_ENTRIES
     /* 桌面主题脚本的解释器（desktop.elf 的 DT_NEEDED 之一）。 */
     { "lib/luajit.so",                 "lib/bin/luajit.so" },
     { "config/desktop.lua",            "programs/desktop/desktop.lua" },
-    { "boot/limine/limine.conf",       "res/limine.conf" },
-    { "boot/limine/limine-bios.sys",   "limine-binary/limine-bios.sys" },
-    { "boot/limine/BOOTX64.EFI",       "limine-binary/BOOTX64.EFI" },
-    /* 单一内核模块归档（38 个组件 + demo/扩展）。与 ISO 的 Limine 配置一致。 */
+    { "boot/skyboot.cfg",              "res/skyboot.cfg" },
+    { "boot/skyboot-bios.bin",         "boot/build/skyboot-bios.bin" },
+    { "EFI/BOOT/BOOTX64.EFI",          "boot/build/BOOTX64.EFI" },
+    /* 单一内核模块归档（38 个组件 + demo/扩展）。与 ISO 的 SkylineBoot 配置一致。 */
     { "boot/modules.saf",              "kernel/bin-x86_64/modules.saf" },
     /* 16-bit DOS payloads for the DOSVM window（programs/dos 的构建产物）。
      * 缺失时跳过，不影响其它条目。 */

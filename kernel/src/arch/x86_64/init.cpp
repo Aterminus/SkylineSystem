@@ -158,7 +158,7 @@ void __init x86_64_init(void){
     InitFunc("Kmod",KmodInit());
 
     /* ---------------- DynModule：所有模块都是独立 .ko --------------------
-       没有 .kbuiltin 静态组件表了：Limine 只加载一个 modules.saf，里面是
+       没有 .kbuiltin 静态组件表了：SkylineBoot 只加载一个 modules.saf，里面是
        内核启动依赖的全部 .ko（原 38 个组件壳 + demo/扩展）。KmodBootIngest
        解析 SAF 入池，KmodBootLoad 按 manifest 依赖做拓扑加载；组件的
        provider/依赖关系仍由 .in 表达，和原来的组件图等价。 */
