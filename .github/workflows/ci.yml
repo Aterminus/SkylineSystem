@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y g++ gcc make clang
+        run: sudo apt-get update && sudo apt-get install -y g++ gcc make clang e2fsprogs
 
       - name: Build host test suites
         working-directory: tests
@@ -51,6 +51,15 @@ jobs:
       - name: "original filesystem host suites (SkyExt4 / SkyFAT)"
         working-directory: tests
         run: make -B skyfs && ./bin/skyext4_test && ./bin/skyfat_test
+
+      - name: "SkyExt4 real mkfs.ext4 metadata_csum interop"
+        working-directory: tests
+        run: |
+          truncate -s 64M /tmp/skyext4_real.img
+          mkfs.ext4 -q -F -O metadata_csum /tmp/skyext4_real.img
+          e2fsck -fn /tmp/skyext4_real.img
+          SKYEXT4_REAL_IMAGE=/tmp/skyext4_real.img ./bin/skyext4_test
+          e2fsck -fn /tmp/skyext4_real.img
 
       - name: "userspace libc host suite (task-11: setjmp/string/math/locale/time/stdio)"
         working-directory: tests
@@ -113,7 +122,7 @@ jobs:
       - name: Create program image
         run: |
           truncate -s 256M disk.img
-          mkfs.ext4 -q -F -O ^metadata_csum disk.img
+          mkfs.ext4 -q -F -O metadata_csum disk.img
 
       - name: Build programs
         run: make -C programs -j2

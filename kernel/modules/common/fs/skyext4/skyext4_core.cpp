@@ -77,11 +77,13 @@ static size_t sf_strlen_local(const char *s)
 #define EXT4_INCOMPAT_RECOVER   0x0004u
 #define EXT4_INCOMPAT_EXTENTS   0x0040u
 #define EXT4_INCOMPAT_64BIT     0x0080u
+#define EXT4_INCOMPAT_CSUM_SEED 0x2000u
 #define EXT4_RO_COMPAT_SPARSE_SUPER 0x0001u
 #define EXT4_RO_COMPAT_LARGE_FILE   0x0002u
 #define EXT4_RO_COMPAT_HUGE_FILE    0x0008u
 #define EXT4_RO_COMPAT_DIR_NLINK    0x0020u
 #define EXT4_RO_COMPAT_EXTRA_ISIZE  0x0040u
+#define EXT4_RO_COMPAT_METADATA_CSUM 0x0400u
 #define EXT4_EXTENTS_FL         0x00080000u
 #define EXT4_INDEX_FL           0x00001000u
 #define EXT4_EXTENT_MAGIC       0xF30Au
@@ -127,6 +129,8 @@ struct SkyExt4Mount {
     uint32_t incompat;
     uint32_t compat;
     uint32_t ro_compat;
+    bool metadata_csum;
+    uint32_t csum_seed;
     uint64_t alloc_hint;
     uint64_t gdt_block;
     uint32_t gdt_blocks;
@@ -139,6 +143,7 @@ struct SkyInode {
     uint32_t gid;
     uint16_t links;
     uint32_t flags;
+    uint32_t generation;
     uint64_t size;
     uint64_t blocks512;
     uint64_t atime;
@@ -154,6 +159,12 @@ static uint64_t (*g_clock_fn)(void) = nullptr;
 static uint64_t ext4_now(void)
 {
     return g_clock_fn ? g_clock_fn() : 0u;
+}
+static uint32_t make_inode_generation(uint32_t ino, uint64_t now)
+{
+    uint32_t g = (uint32_t)(now ^ (now >> 32)) ^ (ino * 2654435761u) ^
+                 0x9E3779B9u;
+    return g ? g : 1u;
 }
 
 static uint16_t rd16(const uint8_t *p)
@@ -178,6 +189,36 @@ static void wr32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v >> 24);
 }
 static uint32_t align4(uint32_t v) { return (v + 3u) & ~3u; }
+
+/* ext4 元数据校验使用 CRC32C（Castagnoli，反转多项式 0x82F63B78），
+   内核与宿主共用这一份不依赖第三方库的实现。 */
+static uint32_t crc32c_update(uint32_t crc, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
+    }
+    return crc;
+}
+
+/* 目录块/extent 块和 inode 的校验种子都先混入 inode 号与 generation。 */
+static uint32_t inode_csum_seed_raw(uint32_t seed, uint32_t ino, uint32_t gen)
+{
+    uint8_t raw[4];
+    wr32(raw, ino);
+    uint32_t crc = crc32c_update(seed, raw, 4);
+    wr32(raw, gen);
+    return crc32c_update(crc, raw, 4);
+}
+static uint32_t inode_csum_seed(SkyExt4Mount *mp, uint32_t ino, uint32_t gen)
+{
+    return inode_csum_seed_raw(mp->csum_seed, ino, gen);
+}
+static uint32_t inode_block_seed(SkyExt4Mount *mp, uint32_t ino, uint32_t gen)
+{
+    return mp->metadata_csum ? inode_csum_seed(mp, ino, gen) : 0u;
+}
 
 static int mb_rw(SkyExt4Mount *mp, uint64_t blk, uint32_t count, void *buf,
                  bool write)
@@ -209,8 +250,22 @@ static int mb_write(SkyExt4Mount *mp, uint64_t blk, uint32_t count,
     return mb_rw(mp, blk, count, (void *)buf, true);
 }
 
+static void gd_update_csum(SkyExt4Mount *mp, uint32_t group)
+{
+    if (!mp->metadata_csum || !mp->gdt || group >= mp->group_count) return;
+    uint8_t *d = mp->gdt + (uint64_t)group * mp->desc_size;
+    uint8_t raw[4];
+    wr32(raw, group);
+    wr16(d + 0x1E, 0);
+    uint32_t crc = crc32c_update(mp->csum_seed, raw, 4);
+    crc = crc32c_update(crc, d, mp->desc_size);
+    wr16(d + 0x1E, (uint16_t)(crc & 0xFFFFu));
+}
+
 static int sync_sb(SkyExt4Mount *mp)
 {
+    if (mp->metadata_csum)
+        wr32(mp->sb + 1020, crc32c_update(0xFFFFFFFFu, mp->sb, 1020));
     /* 主超级块固定在字节偏移 1024，占两个 512 字节扇区。 */
     return mp->dev.write(mp->dev.ctx, 2u, 2u, mp->sb) == 0 ? SK_E_OK
                                                           : SK_E_IO;
@@ -218,6 +273,8 @@ static int sync_sb(SkyExt4Mount *mp)
 static int sync_gdt(SkyExt4Mount *mp)
 {
     if (!mp->gdt || !mp->gdt_blocks) return SK_E_IO;
+    if (mp->metadata_csum)
+        for (uint32_t g = 0; g < mp->group_count; g++) gd_update_csum(mp, g);
     return mb_write(mp, mp->gdt_block, mp->gdt_blocks, mp->gdt);
 }
 
@@ -295,6 +352,53 @@ static void gd_set_used_dirs(SkyExt4Mount *mp, uint32_t g, uint32_t v)
     wr16(p + 16, (uint16_t)(v & 0xFFFFu));
     if (mp->desc_size >= 64) wr16(p + 48, (uint16_t)(v >> 16));
 }
+static void gd_set_bitmap_csum(SkyExt4Mount *mp, uint32_t g,
+                               const uint8_t *bitmap, int inode_bitmap)
+{
+    if (!mp->metadata_csum) return;
+    uint8_t *p = gd_ptr(mp, g);
+    if (!p) return;
+    uint32_t len = inode_bitmap ? mp->inodes_per_group / 8u
+                                : mp->blocks_per_group / 8u;
+    if (len > mp->block_size) len = mp->block_size;
+    uint32_t crc = crc32c_update(mp->csum_seed, bitmap, len);
+    if (inode_bitmap) {
+        wr16(p + 0x1A, (uint16_t)(crc & 0xFFFFu));
+        if (mp->desc_size >= 64) wr16(p + 0x3A, (uint16_t)(crc >> 16));
+    } else {
+        wr16(p + 0x18, (uint16_t)(crc & 0xFFFFu));
+        if (mp->desc_size >= 64) wr16(p + 0x38, (uint16_t)(crc >> 16));
+    }
+}
+
+static int gd_verify_bitmap_csum(SkyExt4Mount *mp, uint32_t g,
+                                 int inode_bitmap)
+{
+    if (!mp->metadata_csum) return SK_E_OK;
+    uint8_t *p = gd_ptr(mp, g);
+    if (!p) return SK_E_IO;
+    if (rd16(p + 0x12) & 3u) return SK_E_OK;
+    uint64_t blk = inode_bitmap ? gd_inode_bitmap(mp, g)
+                                : gd_block_bitmap(mp, g);
+    uint32_t len = inode_bitmap ? mp->inodes_per_group / 8u
+                                : mp->blocks_per_group / 8u;
+    if (len > mp->block_size) len = mp->block_size;
+    uint8_t *bm = (uint8_t *)sf_alloc(mp->block_size);
+    if (!bm) return SK_E_NOMEM;
+    if (mb_read(mp, blk, 1, bm)) { sf_free(bm); return SK_E_IO; }
+    uint32_t crc = crc32c_update(mp->csum_seed, bm, len);
+    sf_free(bm);
+    uint32_t stored;
+    if (inode_bitmap) {
+        stored = rd16(p + 0x1A);
+        if (mp->desc_size >= 64) stored |= (uint32_t)rd16(p + 0x3A) << 16;
+    } else {
+        stored = rd16(p + 0x18);
+        if (mp->desc_size >= 64) stored |= (uint32_t)rd16(p + 0x38) << 16;
+    }
+    return crc == stored ? SK_E_OK : SK_E_IO;
+}
+
 static void sb_set_free_blocks(SkyExt4Mount *mp, uint64_t v)
 {
     wr32(mp->sb + 12, (uint32_t)(v & 0xFFFFFFFFu));
@@ -326,11 +430,12 @@ static int inode_io(SkyExt4Mount *mp, uint64_t ino, SkyInode *out,
     int rc = mb_read(mp, blk, 1, buf);
     if (rc) { sf_free(buf); return rc; }
     uint8_t *p = buf + off;
+    uint32_t inode_bytes = mp->inode_size;
+    if (inode_bytes > mp->block_size - off)
+        inode_bytes = mp->block_size - off;
     if (in) {
         if (full) {
-            uint32_t z = mp->inode_size;
-            if (z > mp->block_size - off) z = mp->block_size - off;
-            sf_memset(p, 0, z);
+            sf_memset(p, 0, inode_bytes);
             if (mp->inode_size >= 130u) {
                 uint32_t ex = mp->inode_size - 128u;
                 if (ex > 32u) ex = 32u;
@@ -343,6 +448,7 @@ static int inode_io(SkyExt4Mount *mp, uint64_t ino, SkyInode *out,
         wr16(p + 24, (uint16_t)(in->gid & 0xFFFFu));
         wr16(p + 122, (uint16_t)(in->gid >> 16));
         wr16(p + 26, in->links);
+        wr32(p + 100, in->generation);
         wr32(p + 8, (uint32_t)in->atime);
         wr32(p + 12, (uint32_t)in->ctime);
         wr32(p + 16, (uint32_t)in->mtime);
@@ -364,9 +470,37 @@ static int inode_io(SkyExt4Mount *mp, uint64_t ino, SkyInode *out,
             high = (uint32_t)((in->crtime >> 32) & 3u);
             wr32(p + 148, high);
         }
+        if (mp->metadata_csum) {
+            int has_hi = mp->inode_size > 128u && inode_bytes >= 132u &&
+                         rd16(p + 128) >= 4u;
+            wr16(p + 124, 0);
+            if (has_hi) wr16(p + 130, 0);
+            uint32_t crc = inode_csum_seed(mp, (uint32_t)ino, rd32(p + 100));
+            crc = crc32c_update(crc, p, inode_bytes);
+            wr16(p + 124, (uint16_t)(crc & 0xFFFFu));
+            if (has_hi) wr16(p + 130, (uint16_t)(crc >> 16));
+        }
         rc = mb_write(mp, blk, 1, buf);
         sf_free(buf);
         return rc;
+    }
+    if (mp->metadata_csum) {
+        int has_hi = mp->inode_size > 128u && inode_bytes >= 132u &&
+                     rd16(p + 128) >= 4u;
+        uint16_t lo = rd16(p + 124);
+        uint16_t hi = has_hi ? rd16(p + 130) : 0;
+        wr16(p + 124, 0);
+        if (has_hi) wr16(p + 130, 0);
+        uint32_t crc = inode_csum_seed(mp, (uint32_t)ino, rd32(p + 100));
+        crc = crc32c_update(crc, p, inode_bytes);
+        wr16(p + 124, lo);
+        if (has_hi) wr16(p + 130, hi);
+        /* e2tools/libext2fs 创建的 inode 可能没有 extra_isize，只写低 16 位。 */
+        if ((uint16_t)(crc & 0xFFFFu) != lo ||
+            (has_hi && (uint16_t)(crc >> 16) != hi)) {
+            sf_free(buf);
+            return SK_E_IO;
+        }
     }
     if (out) {
         sf_memset(out, 0, sizeof(*out));
@@ -377,6 +511,7 @@ static int inode_io(SkyExt4Mount *mp, uint64_t ino, SkyInode *out,
                    ((uint32_t)rd16(p + 122) << 16);
         out->links = rd16(p + 26);
         out->flags = rd32(p + 32);
+        out->generation = rd32(p + 100);
         out->size = (uint64_t)rd32(p + 4) | ((uint64_t)rd32(p + 108) << 32);
         out->blocks512 = (uint64_t)rd32(p + 28) |
                          ((uint64_t)rd16(p + 116) << 32);
@@ -456,6 +591,8 @@ static uint64_t alloc_block(SkyExt4Mount *mp, uint64_t hint_block)
                          (uint64_t)g * mp->blocks_per_group;
         uint64_t valid = mp->blocks_count - first;
         if (valid > mp->blocks_per_group) valid = mp->blocks_per_group;
+        uint8_t *gd = gd_ptr(mp, g);
+        if (!gd || (rd16(gd + 0x12) & 3u)) continue;
         uint64_t bmap_blk = gd_block_bitmap(mp, g);
         if (!bmap_blk) continue;
         if (mb_read(mp, bmap_blk, 1, bm)) continue;
@@ -467,6 +604,7 @@ static uint64_t alloc_block(SkyExt4Mount *mp, uint64_t hint_block)
                 if (bm[bit >> 3] & (uint8_t)(1u << (bit & 7))) continue;
                 bm[bit >> 3] |= (uint8_t)(1u << (bit & 7));
                 if (mb_write(mp, bmap_blk, 1, bm)) break;
+                gd_set_bitmap_csum(mp, g, bm, 0);
                 uint32_t fb = gd_free_blocks(mp, g);
                 if (fb > 0) gd_set_free_blocks(mp, g, fb - 1);
                 if (mp->free_blocks_count > 0) {
@@ -500,6 +638,7 @@ static void free_block(SkyExt4Mount *mp, uint64_t blk)
         if (bm[bit >> 3] & (uint8_t)(1u << (bit & 7))) {
             bm[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
             if (mb_write(mp, bmap_blk, 1, bm) == 0) {
+                gd_set_bitmap_csum(mp, g, bm, 0);
                 gd_set_free_blocks(mp, g, gd_free_blocks(mp, g) + 1);
                 mp->free_blocks_count++;
                 sb_set_free_blocks(mp, mp->free_blocks_count);
@@ -521,6 +660,8 @@ static uint64_t alloc_inode(SkyExt4Mount *mp)
         uint64_t valid = mp->inodes_count -
                          (uint64_t)g * mp->inodes_per_group;
         if (valid > mp->inodes_per_group) valid = mp->inodes_per_group;
+        uint8_t *gd = gd_ptr(mp, g);
+        if (!gd || (rd16(gd + 0x12) & 3u)) continue;
         uint64_t imap = gd_inode_bitmap(mp, g);
         if (!imap) continue;
         if (mb_read(mp, imap, 1, bm)) continue;
@@ -528,6 +669,7 @@ static uint64_t alloc_inode(SkyExt4Mount *mp)
             if (bm[bit >> 3] & (uint8_t)(1u << (bit & 7))) continue;
             bm[bit >> 3] |= (uint8_t)(1u << (bit & 7));
             if (mb_write(mp, imap, 1, bm)) break;
+            gd_set_bitmap_csum(mp, g, bm, 1);
             uint32_t fi = gd_free_inodes(mp, g);
             if (fi > 0) gd_set_free_inodes(mp, g, fi - 1);
             if (mp->free_inodes_count > 0) {
@@ -556,6 +698,7 @@ static void free_inode(SkyExt4Mount *mp, uint64_t ino)
         if (bm[bit >> 3] & (uint8_t)(1u << (bit & 7))) {
             bm[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
             if (mb_write(mp, imap, 1, bm) == 0) {
+                gd_set_bitmap_csum(mp, g, bm, 1);
                 gd_set_free_inodes(mp, g, gd_free_inodes(mp, g) + 1);
                 mp->free_inodes_count++;
                 sb_set_free_inodes(mp, mp->free_inodes_count);
@@ -616,10 +759,32 @@ static void extent_index_set(uint8_t *p, uint32_t logical, uint64_t leaf)
     wr16(p + 10, 0);
 }
 
+static int extent_block_verify(SkyExt4Mount *mp, const uint8_t *node,
+                               uint32_t block_seed)
+{
+    if (!mp->metadata_csum) return 0;
+    uint16_t max = rd16(node + 4);
+    uint32_t tail = 12u + (uint32_t)max * 12u;
+    if (tail + 4u > mp->block_size) return 1;
+    uint32_t crc = crc32c_update(block_seed, node, tail);
+    return crc == rd32(node + tail) ? 0 : 1;
+}
+static void extent_block_seal(SkyExt4Mount *mp, uint8_t *node,
+                              uint32_t block_seed)
+{
+    if (!mp->metadata_csum) return;
+    uint16_t max = rd16(node + 4);
+    uint32_t tail = 12u + (uint32_t)max * 12u;
+    if (tail + 4u > mp->block_size) return;
+    uint32_t crc = crc32c_update(block_seed, node, tail);
+    wr32(node + tail, crc);
+}
+
 /* 返回 0=命中，1=空洞/未找到，负值=格式错误。 */
 static int extent_lookup_node(SkyExt4Mount *mp, const uint8_t *node,
                               uint16_t depth, uint32_t logical,
-                              uint64_t *phys_out, int *unwritten_out)
+                              uint64_t *phys_out, int *unwritten_out,
+                              uint32_t block_seed)
 {
     if (rd16(node + 0) != EXT4_EXTENT_MAGIC) return -SK_E_IO;
     uint16_t entries = rd16(node + 2);
@@ -668,12 +833,12 @@ static int extent_lookup_node(SkyExt4Mount *mp, const uint8_t *node,
         return -SK_E_IO;
     }
     uint16_t hdr_depth = rd16(buf + 6);
-    if (hdr_depth != child_depth) {
+    if (hdr_depth != child_depth || extent_block_verify(mp, buf, block_seed)) {
         sf_free(buf);
         return -SK_E_IO;
     }
     int r = extent_lookup_node(mp, buf, child_depth, logical, phys_out,
-                               unwritten_out);
+                               unwritten_out, block_seed);
     sf_free(buf);
     return r;
 }
@@ -716,7 +881,8 @@ static int classic_block_lookup(SkyExt4Mount *mp, const uint8_t root[60],
 /* 0=命中，1=空洞，负值=错误。 */
 static int map_logical(SkyExt4Mount *mp, uint32_t inode_flags,
                        const uint8_t root[60], uint64_t logical,
-                       uint64_t *phys_out, int *unwritten_out)
+                       uint64_t *phys_out, int *unwritten_out,
+                       uint32_t block_seed)
 {
     *phys_out = 0;
     if (unwritten_out) *unwritten_out = 0;
@@ -726,7 +892,7 @@ static int map_logical(SkyExt4Mount *mp, uint32_t inode_flags,
         if (depth > 5) return -SK_E_IO;
         if (depth == 0) {
             return extent_lookup_node(mp, root, 0, (uint32_t)logical,
-                                      phys_out, unwritten_out);
+                                      phys_out, unwritten_out, block_seed);
         }
         uint16_t entries = rd16(root + 2);
         const uint8_t *idx = root + 12;
@@ -744,12 +910,14 @@ static int map_logical(SkyExt4Mount *mp, uint32_t inode_flags,
         uint8_t *buf = (uint8_t *)sf_alloc(mp->block_size);
         if (!buf) return -SK_E_NOMEM;
         if (mb_read(mp, child, 1, buf)) { sf_free(buf); return -SK_E_IO; }
-        if (rd16(buf + 6) != (uint16_t)(depth - 1u)) {
+        if (rd16(buf + 6) != (uint16_t)(depth - 1u) ||
+            extent_block_verify(mp, buf, block_seed)) {
             sf_free(buf);
             return -SK_E_IO;
         }
         int r = extent_lookup_node(mp, buf, (uint16_t)(depth - 1u),
-                                   (uint32_t)logical, phys_out, unwritten_out);
+                                   (uint32_t)logical, phys_out, unwritten_out,
+                                   block_seed);
         sf_free(buf);
         return r;
     }
@@ -768,16 +936,19 @@ static uint16_t extent_node_max(SkyExt4Mount *mp)
     return (uint16_t)((mp->block_size - 12u) / 12u);
 }
 static int extent_store_node(SkyExt4Mount *mp, uint8_t *node,
-                             uint64_t node_blk, int is_root)
+                             uint64_t node_blk, int is_root,
+                             uint32_t block_seed)
 {
     if (is_root || !node_blk) return SK_E_OK;
+    extent_block_seal(mp, node, block_seed);
     return mb_write(mp, node_blk, 1, node);
 }
 static int extent_insert_entry(SkyExt4Mount *mp, uint8_t *node,
                                uint32_t node_bytes, uint16_t max,
                                uint16_t depth, uint32_t insert_idx,
                                const uint8_t ins[12], uint64_t node_blk,
-                               int is_root, ExtentSplit *split)
+                               int is_root, ExtentSplit *split,
+                               uint32_t block_seed, uint64_t *meta_added)
 {
     uint16_t entries = rd16(node + 2);
     if (entries < max) {
@@ -789,7 +960,7 @@ static int extent_insert_entry(SkyExt4Mount *mp, uint8_t *node,
         }
         sf_memcpy(node + 12 + (uint32_t)insert_idx * 12u, ins, 12);
         wr16(node + 2, (uint16_t)(entries + 1u));
-        return extent_store_node(mp, node, node_blk, is_root);
+        return extent_store_node(mp, node, node_blk, is_root, block_seed);
     }
     if (entries != max) return SK_E_IO;
     uint32_t total = (uint32_t)max + 1u;
@@ -818,6 +989,7 @@ static int extent_insert_entry(SkyExt4Mount *mp, uint8_t *node,
                   (size_t)(total - left) * 12u <= node_bytes - 12u - left * 12u
                       ? (size_t)(total - left) * 12u
                       : (node_bytes - 12u - left * 12u));
+    extent_block_seal(mp, nb, block_seed);
     int rc = mb_write(mp, new_blk, 1, nb);
     if (rc) {
         sf_free(nb);
@@ -825,13 +997,14 @@ static int extent_insert_entry(SkyExt4Mount *mp, uint8_t *node,
         free_block(mp, new_blk);
         return rc;
     }
-    rc = extent_store_node(mp, node, node_blk, is_root);
+    rc = extent_store_node(mp, node, node_blk, is_root, block_seed);
     if (rc) {
         sf_free(nb);
         sf_free(arr);
         free_block(mp, new_blk);
         return rc;
     }
+    if (meta_added) (*meta_added)++;
     if (split) {
         split->active = 1;
         split->logical = rd32(nb + 12);
@@ -846,7 +1019,8 @@ static int extent_insert_node(SkyExt4Mount *mp, uint8_t *node,
                               uint32_t node_bytes, uint16_t max,
                               uint16_t depth, uint32_t logical, uint64_t phys,
                               uint64_t node_blk, int is_root,
-                              ExtentSplit *split)
+                              ExtentSplit *split, uint32_t block_seed,
+                              uint64_t *meta_added)
 {
     if (rd16(node + 0) != EXT4_EXTENT_MAGIC) return SK_E_IO;
     uint16_t entries = rd16(node + 2);
@@ -870,7 +1044,8 @@ static int extent_insert_node(SkyExt4Mount *mp, uint8_t *node,
             if (!unw && real < 32765u && lstart + real == logical &&
                 lphys + real == phys) {
                 wr16(left + 4, (uint16_t)(real + 1u));
-                return extent_store_node(mp, node, node_blk, is_root);
+                return extent_store_node(mp, node, node_blk, is_root,
+                                         block_seed);
             }
         }
         if (idx < entries) {
@@ -886,7 +1061,8 @@ static int extent_insert_node(SkyExt4Mount *mp, uint8_t *node,
                 wr16(right + 4, (uint16_t)(rlen + 1u));
                 wr16(right + 6, (uint16_t)(phys >> 32));
                 wr32(right + 8, (uint32_t)(phys & 0xFFFFFFFFu));
-                return extent_store_node(mp, node, node_blk, is_root);
+                return extent_store_node(mp, node, node_blk, is_root,
+                                         block_seed);
             }
         }
         uint8_t ins[12];
@@ -894,10 +1070,12 @@ static int extent_insert_node(SkyExt4Mount *mp, uint8_t *node,
         if (entries >= max) {
             if (is_root) return SK_E_NOSPC;
             return extent_insert_entry(mp, node, node_bytes, max, depth, idx,
-                                       ins, node_blk, is_root, split);
+                                       ins, node_blk, is_root, split,
+                                       block_seed, meta_added);
         }
         return extent_insert_entry(mp, node, node_bytes, max, depth, idx, ins,
-                                   node_blk, is_root, split);
+                                   node_blk, is_root, split, block_seed,
+                                   meta_added);
     }
     if (entries == 0) {
         if (is_root) return SK_E_IO;
@@ -916,7 +1094,8 @@ static int extent_insert_node(SkyExt4Mount *mp, uint8_t *node,
     if (!child) return SK_E_NOMEM;
     int rc = mb_read(mp, child_blk, 1, child);
     if (rc) { sf_free(child); return rc; }
-    if (rd16(child + 6) != (uint16_t)(depth - 1u)) {
+    if (rd16(child + 6) != (uint16_t)(depth - 1u) ||
+        extent_block_verify(mp, child, block_seed)) {
         sf_free(child);
         return SK_E_IO;
     }
@@ -929,7 +1108,7 @@ static int extent_insert_node(SkyExt4Mount *mp, uint8_t *node,
     sf_memset(&csplit, 0, sizeof(csplit));
     rc = extent_insert_node(mp, child, mp->block_size, cmax,
                             (uint16_t)(depth - 1u), logical, phys, child_blk,
-                            0, &csplit);
+                            0, &csplit, block_seed, meta_added);
     if (rc) { sf_free(child); return rc; }
     if (!csplit.active) { sf_free(child); return SK_E_OK; }
     uint8_t ins[12];
@@ -941,16 +1120,18 @@ static int extent_insert_node(SkyExt4Mount *mp, uint8_t *node,
         sf_free(child);
         if (is_root) return SK_E_NOSPC;
         return extent_insert_entry(mp, node, node_bytes, max, depth, pos, ins,
-                                   node_blk, is_root, split);
+                                   node_blk, is_root, split, block_seed,
+                                   meta_added);
     }
     rc = extent_insert_entry(mp, node, node_bytes, max, depth, pos, ins,
-                             node_blk, is_root, split);
+                             node_blk, is_root, split, block_seed, meta_added);
     sf_free(child);
     return rc;
 }
 
 static int extent_grow_root(SkyExt4Mount *mp, uint8_t root[60],
-                            uint16_t depth, uint32_t logical)
+                            uint16_t depth, uint32_t logical,
+                            uint32_t block_seed, uint64_t *meta_added)
 {
     uint16_t entries = rd16(root + 2);
     if (entries > 4) return SK_E_IO;
@@ -963,6 +1144,7 @@ static int extent_grow_root(SkyExt4Mount *mp, uint8_t root[60],
     extent_hdr_init(child, cmax, depth);
     wr16(child + 2, entries);
     if (entries) sf_memcpy(child + 12, root + 12, (size_t)entries * 12u);
+    extent_block_seal(mp, child, block_seed);
     int rc = mb_write(mp, child_blk, 1, child);
     if (rc) {
         sf_free(child);
@@ -971,6 +1153,7 @@ static int extent_grow_root(SkyExt4Mount *mp, uint8_t root[60],
     }
     uint32_t first = entries ? rd32(child + 12) : logical;
     sf_free(child);
+    if (meta_added) (*meta_added)++;
     extent_root_init(root);
     wr16(root + 2, 1);
     wr16(root + 6, (uint16_t)(depth + 1u));
@@ -979,8 +1162,10 @@ static int extent_grow_root(SkyExt4Mount *mp, uint8_t root[60],
 }
 
 static int extent_append(SkyExt4Mount *mp, uint8_t root[60], uint32_t logical,
-                         uint64_t phys)
+                         uint64_t phys, uint32_t block_seed,
+                         uint64_t *meta_added)
 {
+    if (meta_added) *meta_added = 0;
     if (rd16(root + 0) != EXT4_EXTENT_MAGIC) extent_root_init(root);
     uint16_t depth = rd16(root + 6);
     if (depth > 4) return SK_E_IO;
@@ -990,7 +1175,8 @@ static int extent_append(SkyExt4Mount *mp, uint8_t root[60], uint32_t logical,
     if (entries > max) return SK_E_IO;
     if (entries >= max) {
         if (depth >= 4) return SK_E_NOSPC;
-        int gr = extent_grow_root(mp, root, depth, logical);
+        int gr = extent_grow_root(mp, root, depth, logical, block_seed,
+                                  meta_added);
         if (gr) return gr;
         depth = (uint16_t)(depth + 1u);
         max = 4;
@@ -998,7 +1184,7 @@ static int extent_append(SkyExt4Mount *mp, uint8_t root[60], uint32_t logical,
     ExtentSplit split;
     sf_memset(&split, 0, sizeof(split));
     int rc = extent_insert_node(mp, root, 60, max, depth, logical, phys, 0, 1,
-                                &split);
+                                &split, block_seed, meta_added);
     if (rc) return rc;
     if (split.active) return SK_E_IO;
     return SK_E_OK;
@@ -1047,7 +1233,7 @@ static void free_extent_leaf_blocks(SkyExt4Mount *mp, const uint8_t *node,
 static int extent_trim_node(SkyExt4Mount *mp, uint8_t *node, uint16_t depth,
                             uint64_t node_blk, int is_root,
                             uint32_t keep_blocks, uint64_t *freed,
-                            int *empty_out)
+                            int *empty_out, uint32_t block_seed)
 {
     if (rd16(node + 0) != EXT4_EXTENT_MAGIC) return SK_E_IO;
     uint16_t entries = rd16(node + 2);
@@ -1082,7 +1268,7 @@ static int extent_trim_node(SkyExt4Mount *mp, uint8_t *node, uint16_t depth,
             out++;
         }
         wr16(node + 2, out);
-        int rc = extent_store_node(mp, node, node_blk, is_root);
+        int rc = extent_store_node(mp, node, node_blk, is_root, block_seed);
         if (empty_out) *empty_out = (out == 0);
         return rc;
     }
@@ -1096,13 +1282,18 @@ static int extent_trim_node(SkyExt4Mount *mp, uint8_t *node, uint16_t depth,
         if (!child) return SK_E_NOMEM;
         int rc = mb_read(mp, child_blk, 1, child);
         if (rc) { sf_free(child); return rc; }
+        if (extent_block_verify(mp, child, block_seed)) {
+            sf_free(child);
+            return SK_E_IO;
+        }
         int cempty = 0;
         rc = extent_trim_node(mp, child, (uint16_t)(depth - 1u), child_blk, 0,
-                              keep_blocks, freed, &cempty);
+                              keep_blocks, freed, &cempty, block_seed);
         if (rc) { sf_free(child); return rc; }
         if (cempty) {
             sf_free(child);
             free_block(mp, child_blk);
+            if (freed) (*freed)++;
             continue;
         }
         uint32_t first = rd32(child + 12);
@@ -1113,7 +1304,7 @@ static int extent_trim_node(SkyExt4Mount *mp, uint8_t *node, uint16_t depth,
         out++;
     }
     wr16(node + 2, out);
-    int rc = extent_store_node(mp, node, node_blk, is_root);
+    int rc = extent_store_node(mp, node, node_blk, is_root, block_seed);
     if (empty_out) *empty_out = (out == 0);
     return rc;
 }
@@ -1226,8 +1417,9 @@ static int split_parent_path(SkyExt4Mount *mp, const char *path,
                              char parent_rel[SKY_EXT4_PATH_MAX],
                              char base[SKY_EXT4_NAME_MAX + 1]);
 
-static int read_symlink_inode(SkyExt4Mount *mp, const SkyInode *in, char *buf,
-                              size_t cap, size_t *out_len)
+static int read_symlink_inode(SkyExt4Mount *mp, uint32_t ino,
+                              const SkyInode *in, char *buf, size_t cap,
+                              size_t *out_len)
 {
     if (!in || !buf || cap == 0 || !inode_is_symlink(in)) return SK_E_INVAL;
     uint64_t sz = in->size;
@@ -1249,7 +1441,8 @@ static int read_symlink_inode(SkyExt4Mount *mp, const SkyInode *in, char *buf,
         if (chunk > sz - done) chunk = (size_t)(sz - done);
         uint64_t phys = 0;
         int unw = 0;
-        int mr = map_logical(mp, in->flags, in->block, lb, &phys, &unw);
+        int mr = map_logical(mp, in->flags, in->block, lb, &phys, &unw,
+                             inode_block_seed(mp, ino, in->generation));
         if (mr < 0) { err = -mr; break; }
         if (mr != 0 || !phys || unw) {
             sf_memset(buf + done, 0, chunk);
@@ -1304,7 +1497,7 @@ static int resolve_from(SkyExt4Mount *mp, uint32_t base_ino, const char *rel,
             if (++links > 8) return SK_E_LOOP;
             char target[SKY_EXT4_PATH_MAX];
             size_t tlen = 0;
-            rc = read_symlink_inode(mp, &next_in, target, sizeof(target),
+            rc = read_symlink_inode(mp, next, &next_in, target, sizeof(target),
                                     &tlen);
             if (rc) return rc;
             if (tlen == 0) return SK_E_NOENT;
@@ -1432,6 +1625,36 @@ static uint8_t dir_entry_type_from_disk(SkyExt4Mount *mp, uint8_t raw_type,
     return SKY_EXT4_DE_UNKNOWN;
 }
 
+static uint32_t dir_block_limit(SkyExt4Mount *mp)
+{
+    return mp->metadata_csum ? mp->block_size - 12u : mp->block_size;
+}
+static int dir_block_verify(SkyExt4Mount *mp, const uint8_t *buf,
+                            uint32_t dir_ino, uint32_t gen)
+{
+    if (!mp->metadata_csum) return SK_E_OK;
+    uint32_t lim = mp->block_size - 12u;
+    const uint8_t *t = buf + lim;
+    if (rd32(t) != 0 || rd16(t + 4) != 12u || t[6] != 0x00u ||
+        t[7] != 0xDEu)
+        return SK_E_IO;
+    uint32_t crc = crc32c_update(inode_csum_seed(mp, dir_ino, gen), buf, lim);
+    return crc == rd32(t + 8) ? SK_E_OK : SK_E_IO;
+}
+static void dir_block_seal(SkyExt4Mount *mp, uint8_t *buf, uint32_t dir_ino,
+                           uint32_t gen)
+{
+    if (!mp->metadata_csum) return;
+    uint32_t lim = mp->block_size - 12u;
+    uint8_t *t = buf + lim;
+    wr32(t, 0);
+    wr16(t + 4, 12);
+    t[6] = 0x00u;
+    t[7] = 0xDEu;
+    uint32_t crc = crc32c_update(inode_csum_seed(mp, dir_ino, gen), buf, lim);
+    wr32(t + 8, crc);
+}
+
 static int dir_lookup(SkyExt4Mount *mp, uint32_t dir_ino, const SkyInode *dir,
                       const char *name, size_t name_len, uint32_t *ino_out,
                       uint8_t *type_out)
@@ -1442,23 +1665,29 @@ static int dir_lookup(SkyExt4Mount *mp, uint32_t dir_ino, const SkyInode *dir,
     uint8_t *buf = (uint8_t *)sf_alloc(mp->block_size);
     if (!buf) return SK_E_NOMEM;
     int result = SK_E_NOENT;
-    (void)dir_ino;
+    uint32_t block_seed = inode_block_seed(mp, dir_ino, dir->generation);
+    uint32_t lim = dir_block_limit(mp);
     for (uint64_t bi = 0; bi < blocks; bi++) {
         uint64_t phys = 0;
         int unw = 0;
-        int mr = map_logical(mp, dir->flags, dir->block, bi, &phys, &unw);
+        int mr = map_logical(mp, dir->flags, dir->block, bi, &phys, &unw,
+                             block_seed);
         if (mr < 0) { result = -mr; break; }
         if (mr != 0 || phys == 0 || unw) continue;
         if (mb_read(mp, phys, 1, buf)) { result = SK_E_IO; break; }
+        if (dir_block_verify(mp, buf, dir_ino, dir->generation)) {
+            result = SK_E_IO;
+            break;
+        }
         uint32_t off = 0;
-        while (off + 8u <= mp->block_size) {
+        while (off + 8u <= lim) {
             uint32_t eino = rd32(buf + off);
             uint16_t rec = rd16(buf + off + 4);
             uint8_t nlen = buf[off + 6];
             uint8_t ftype = buf[off + 7];
-            if (rec < 8u || (rec & 3u) || off + rec > mp->block_size)
+            if (rec < 8u || (rec & 3u) || off + rec > lim)
                 break;
-            if (eino != 0 && nlen == name_len && off + 8u + nlen <= mp->block_size &&
+            if (eino != 0 && nlen == name_len && off + 8u + nlen <= lim &&
                 sf_memcmp(buf + off + 8, name, name_len) == 0) {
                 *ino_out = eino;
                 if (type_out)
@@ -1484,20 +1713,26 @@ static int dir_add_entry(SkyExt4Mount *mp, uint32_t dir_ino, SkyInode *dir,
     uint8_t *buf = (uint8_t *)sf_alloc(mp->block_size);
     if (!buf) return SK_E_NOMEM;
     if (blocks == 0) blocks = 1;
+    uint32_t block_seed = inode_block_seed(mp, dir_ino, dir->generation);
+    uint32_t lim = dir_block_limit(mp);
     for (uint64_t bi = 0; bi < blocks; bi++) {
         uint64_t phys = 0;
         int unw = 0;
         int mr = map_logical(mp, dir->flags, dir->block, (uint32_t)bi, &phys,
-                             &unw);
+                             &unw, block_seed);
         if (mr < 0) { sf_free(buf); return -mr; }
-        if (mr != 0 || phys == 0) continue;
+        if (mr != 0 || phys == 0 || unw) continue;
         if (mb_read(mp, phys, 1, buf)) { sf_free(buf); return SK_E_IO; }
+        if (dir_block_verify(mp, buf, dir_ino, dir->generation)) {
+            sf_free(buf);
+            return SK_E_IO;
+        }
         uint32_t off = 0;
-        while (off + 8u <= mp->block_size) {
+        while (off + 8u <= lim) {
             uint32_t eino = rd32(buf + off);
             uint16_t rec = rd16(buf + off + 4);
             uint8_t nlen = buf[off + 6];
-            if (rec < 8u || (rec & 3u) || off + rec > mp->block_size)
+            if (rec < 8u || (rec & 3u) || off + rec > lim)
                 break;
             uint32_t actual = align4((uint32_t)8u + nlen);
             if (eino == 0) {
@@ -1507,6 +1742,7 @@ static int dir_add_entry(SkyExt4Mount *mp, uint32_t dir_ino, SkyInode *dir,
                     buf[off + 6] = (uint8_t)name_len;
                     buf[off + 7] = file_type;
                     sf_memcpy(buf + off + 8, name, name_len);
+                    dir_block_seal(mp, buf, dir_ino, dir->generation);
                     if (mb_write(mp, phys, 1, buf)) {
                         sf_free(buf);
                         return SK_E_IO;
@@ -1526,6 +1762,7 @@ static int dir_add_entry(SkyExt4Mount *mp, uint32_t dir_ino, SkyInode *dir,
                 buf[noff + 6] = (uint8_t)name_len;
                 buf[noff + 7] = file_type;
                 sf_memcpy(buf + noff + 8, name, name_len);
+                dir_block_seal(mp, buf, dir_ino, dir->generation);
                 if (mb_write(mp, phys, 1, buf)) {
                     sf_free(buf);
                     return SK_E_IO;
@@ -1542,17 +1779,20 @@ static int dir_add_entry(SkyExt4Mount *mp, uint32_t dir_ino, SkyInode *dir,
     if (!new_blk) { sf_free(buf); return SK_E_NOSPC; }
     sf_memset(buf, 0, mp->block_size);
     wr32(buf + 0, target_ino);
-    wr16(buf + 4, (uint16_t)mp->block_size);
+    wr16(buf + 4, (uint16_t)lim);
     buf[6] = (uint8_t)name_len;
     buf[7] = file_type;
     sf_memcpy(buf + 8, name, name_len);
+    dir_block_seal(mp, buf, dir_ino, dir->generation);
     int rc = mb_write(mp, new_blk, 1, buf);
     if (rc) { free_block(mp, new_blk); sf_free(buf); return rc; }
     sf_free(buf);
-    rc = extent_append(mp, dir->block, (uint32_t)blocks, new_blk);
+    uint64_t meta_added = 0;
+    rc = extent_append(mp, dir->block, (uint32_t)blocks, new_blk, block_seed,
+                       &meta_added);
     if (rc) { free_block(mp, new_blk); return rc; }
     dir->size = (blocks + 1u) * mp->block_size;
-    dir->blocks512 += mp->block_size / 512u;
+    dir->blocks512 += (1u + meta_added) * (mp->block_size / 512u);
     dir->flags = (dir->flags | EXT4_EXTENTS_FL) & ~EXT4_INDEX_FL;
     dir->mtime = ext4_now();
     dir->ctime = dir->mtime;
@@ -1567,23 +1807,29 @@ static int dir_remove_entry(SkyExt4Mount *mp, uint32_t dir_ino, SkyInode *dir,
     uint64_t blocks = (dir->size + mp->block_size - 1) / mp->block_size;
     uint8_t *buf = (uint8_t *)sf_alloc(mp->block_size);
     if (!buf) return SK_E_NOMEM;
+    uint32_t block_seed = inode_block_seed(mp, dir_ino, dir->generation);
+    uint32_t lim = dir_block_limit(mp);
     for (uint64_t bi = 0; bi < blocks; bi++) {
         uint64_t phys = 0;
         int unw = 0;
         int mr = map_logical(mp, dir->flags, dir->block, (uint32_t)bi, &phys,
-                             &unw);
+                             &unw, block_seed);
         if (mr < 0) { sf_free(buf); return -mr; }
         if (mr != 0 || !phys || unw) continue;
         if (mb_read(mp, phys, 1, buf)) { sf_free(buf); return SK_E_IO; }
+        if (dir_block_verify(mp, buf, dir_ino, dir->generation)) {
+            sf_free(buf);
+            return SK_E_IO;
+        }
         uint32_t off = 0;
         int32_t prev_off = -1;
-        while (off + 8u <= mp->block_size) {
+        while (off + 8u <= lim) {
             uint32_t eino = rd32(buf + off);
             uint16_t rec = rd16(buf + off + 4);
             uint8_t nlen = buf[off + 6];
-            if (rec < 8u || (rec & 3u) || off + rec > mp->block_size) break;
+            if (rec < 8u || (rec & 3u) || off + rec > lim) break;
             if (eino != 0 && nlen == name_len &&
-                off + 8u + nlen <= mp->block_size &&
+                off + 8u + nlen <= lim &&
                 sf_memcmp(buf + off + 8, name, name_len) == 0) {
                 if (prev_off >= 0) {
                     uint16_t prec = rd16(buf + (uint32_t)prev_off + 4);
@@ -1592,6 +1838,7 @@ static int dir_remove_entry(SkyExt4Mount *mp, uint32_t dir_ino, SkyInode *dir,
                 } else {
                     wr32(buf + off, 0);
                 }
+                dir_block_seal(mp, buf, dir_ino, dir->generation);
                 int rc = mb_write(mp, phys, 1, buf);
                 sf_free(buf);
                 if (rc) return rc;
@@ -1612,22 +1859,25 @@ static int dir_remove_entry(SkyExt4Mount *mp, uint32_t dir_ino, SkyInode *dir,
 /* 新建目录/文件                                                        */
 /* ------------------------------------------------------------------ */
 static int make_empty_dir_block(SkyExt4Mount *mp, uint64_t phys,
-                                uint32_t self_ino, uint32_t parent_ino)
+                                uint32_t self_ino, uint32_t parent_ino,
+                                uint32_t self_gen)
 {
     uint8_t *buf = (uint8_t *)sf_alloc(mp->block_size);
     if (!buf) return SK_E_NOMEM;
     sf_memset(buf, 0, mp->block_size);
+    uint32_t lim = dir_block_limit(mp);
     wr32(buf + 0, self_ino);
     wr16(buf + 4, 12);
     buf[6] = 1;
     buf[7] = SKY_EXT4_DE_DIR;
     buf[8] = '.';
     wr32(buf + 12, parent_ino);
-    wr16(buf + 16, (uint16_t)(mp->block_size - 12u));
+    wr16(buf + 16, (uint16_t)(lim - 12u));
     buf[18] = 2;
     buf[19] = SKY_EXT4_DE_DIR;
     buf[20] = '.';
     buf[21] = '.';
+    dir_block_seal(mp, buf, self_ino, self_gen);
     int rc = mb_write(mp, phys, 1, buf);
     sf_free(buf);
     return rc;
@@ -1640,7 +1890,10 @@ static int create_dir_in_parent(SkyExt4Mount *mp, uint32_t parent_ino,
     if (!ino) return SK_E_NOSPC;
     uint64_t datablk = alloc_block(mp, 0);
     if (!datablk) { free_inode(mp, ino); return SK_E_NOSPC; }
-    int rc = make_empty_dir_block(mp, datablk, (uint32_t)ino, parent_ino);
+    uint64_t now = ext4_now();
+    uint32_t ngen = make_inode_generation((uint32_t)ino, now);
+    int rc = make_empty_dir_block(mp, datablk, (uint32_t)ino, parent_ino,
+                                  ngen);
     if (rc) {
         free_block(mp, datablk);
         free_inode(mp, ino);
@@ -1648,10 +1901,10 @@ static int create_dir_in_parent(SkyExt4Mount *mp, uint32_t parent_ino,
     }
     SkyInode nd;
     sf_memset(&nd, 0, sizeof(nd));
-    uint64_t now = ext4_now();
     nd.mode = (uint16_t)(S_IFDIR | 0755);
     nd.links = 2;
     nd.flags = EXT4_EXTENTS_FL;
+    nd.generation = ngen;
     nd.size = mp->block_size;
     nd.blocks512 = mp->block_size / 512u;
     nd.atime = now;
@@ -1751,6 +2004,7 @@ static void file_fill_from_inode(SkyExt4File *f, SkyExt4Mount *mp,
     sf_memset(f, 0, sizeof(*f));
     f->mp = mp;
     f->inode = ino;
+    f->inode_generation = in->generation;
     f->open_flags = (uint32_t)flags;
     f->fsize = in->size;
     f->fpos = (flags & O_APPEND) ? in->size : 0;
@@ -1777,10 +2031,12 @@ static int file_sync_inode(SkyExt4File *f)
 }
 /* 修改 inode 大小：收缩时回收 extent 尾部数据块并清零末块尾，
    增长时只改 i_size（稀疏空洞读取返回 0）。 */
-static int inode_truncate_to(SkyExt4Mount *mp, SkyInode *in, uint64_t new_size)
+static int inode_truncate_to(SkyExt4Mount *mp, uint32_t ino, SkyInode *in,
+                             uint64_t new_size)
 {
     uint64_t old_size = in->size;
     uint32_t bs = mp->block_size;
+    uint32_t block_seed = inode_block_seed(mp, ino, in->generation);
     if (new_size == old_size) return SK_E_OK;
     if (new_size < old_size) {
         uint64_t keep = (new_size + bs - 1u) / bs;
@@ -1792,7 +2048,8 @@ static int inode_truncate_to(SkyExt4Mount *mp, SkyInode *in, uint64_t new_size)
                 if (depth > 4) return SK_E_IO;
                 int empty = 0;
                 int rc = extent_trim_node(mp, in->block, depth, 0, 1,
-                                          (uint32_t)keep, &freed, &empty);
+                                          (uint32_t)keep, &freed, &empty,
+                                          block_seed);
                 if (rc) return rc;
                 if (empty) extent_root_init(in->block);
             } else {
@@ -1812,7 +2069,8 @@ static int inode_truncate_to(SkyExt4Mount *mp, SkyInode *in, uint64_t new_size)
             uint64_t lb = keep - 1u;
             uint64_t phys = 0;
             int unw = 0;
-            int mr = map_logical(mp, in->flags, in->block, lb, &phys, &unw);
+            int mr = map_logical(mp, in->flags, in->block, lb, &phys, &unw,
+                                 block_seed);
             if (mr < 0) return -mr;
             if (mr == 0 && phys && !unw && !mp->read_only) {
                 uint8_t *blk = (uint8_t *)sf_alloc(bs);
@@ -1831,9 +2089,9 @@ static int inode_truncate_to(SkyExt4Mount *mp, SkyInode *in, uint64_t new_size)
     in->ctime = now;
     return SK_E_OK;
 }
-static int inode_truncate_zero(SkyExt4Mount *mp, SkyInode *in)
+static int inode_truncate_zero(SkyExt4Mount *mp, uint32_t ino, SkyInode *in)
 {
-    return inode_truncate_to(mp, in, 0);
+    return inode_truncate_to(mp, ino, in, 0);
 }
 
 int skyext4_open(SkyExt4File *f, const char *path, int flags)
@@ -1877,7 +2135,7 @@ int skyext4_open(SkyExt4File *f, const char *path, int flags)
         if ((in.mode & S_IFMT) == S_IFDIR) return SK_E_ISDIR;
         if ((flags & O_CREAT) && (flags & O_EXCL)) return SK_E_EXIST;
         if ((flags & O_TRUNC) && acc != O_RDONLY) {
-            rc = inode_truncate_zero(mp, &in);
+            rc = inode_truncate_zero(mp, ino, &in);
             if (rc) return rc;
             rc = inode_write(mp, ino, &in, false);
             if (rc) return rc;
@@ -1896,6 +2154,7 @@ int skyext4_open(SkyExt4File *f, const char *path, int flags)
     in.size = 0;
     in.blocks512 = 0;
     uint64_t now = ext4_now();
+    in.generation = make_inode_generation((uint32_t)nino, now);
     in.atime = now;
     in.ctime = now;
     in.mtime = now;
@@ -1937,7 +2196,9 @@ int skyext4_read(SkyExt4File *f, void *buf, size_t size, size_t *rcnt)
         if (chunk > want - done) chunk = want - done;
         uint64_t phys = 0;
         int unw = 0;
-        int mr = map_logical(mp, f->inode_flags, f->root, lb, &phys, &unw);
+        int mr = map_logical(mp, f->inode_flags, f->root, lb, &phys, &unw,
+                             inode_block_seed(mp, f->inode,
+                                              f->inode_generation));
         if (mr < 0) { err = -mr; break; }
         if (mr != 0 || phys == 0 || unw) {
             sf_memset((uint8_t *)buf + done, 0, chunk);
@@ -1990,7 +2251,9 @@ int skyext4_write(SkyExt4File *f, const void *buf, size_t size, size_t *wcnt)
         if (chunk > size - done) chunk = size - done;
         uint64_t phys = 0;
         int unw = 0;
-        int mr = map_logical(mp, f->inode_flags, f->root, lb, &phys, &unw);
+        int mr = map_logical(mp, f->inode_flags, f->root, lb, &phys, &unw,
+                             inode_block_seed(mp, f->inode,
+                                              f->inode_generation));
         if (mr < 0) { err = -mr; break; }
         int new_block = 0;
         if (mr != 0 || phys == 0 || unw) {
@@ -1998,14 +2261,18 @@ int skyext4_write(SkyExt4File *f, const void *buf, size_t size, size_t *wcnt)
                 extent_root_init(f->root);
             uint64_t nb = alloc_block(mp, 0);
             if (!nb) { err = SK_E_NOSPC; break; }
-            int ar = extent_append(mp, f->root, (uint32_t)lb, nb);
+            uint64_t meta_added = 0;
+            int ar = extent_append(mp, f->root, (uint32_t)lb, nb,
+                                   inode_block_seed(mp, f->inode,
+                                                    f->inode_generation),
+                                   &meta_added);
             if (ar) {
                 free_block(mp, nb);
                 err = ar;
                 break;
             }
             f->inode_flags |= EXT4_EXTENTS_FL;
-            f->blocks512 += mp->block_size / 512u;
+            f->blocks512 += (1u + meta_added) * (mp->block_size / 512u);
             phys = nb;
             new_block = 1;
         }
@@ -2067,7 +2334,7 @@ uint64_t skyext4_fsize(SkyExt4File *f)
 /* ------------------------------------------------------------------ */
 /* 现代元数据、目录项与符号链接                                          */
 /* ------------------------------------------------------------------ */
-static int inode_release_data(SkyExt4Mount *mp, SkyInode *in)
+static int inode_release_data(SkyExt4Mount *mp, uint32_t ino, SkyInode *in)
 {
     if (inode_is_symlink(in) && in->size < 60u &&
         !(in->flags & EXT4_EXTENTS_FL)) {
@@ -2084,7 +2351,9 @@ static int inode_release_data(SkyExt4Mount *mp, SkyInode *in)
                 uint64_t freed = 0;
                 int empty = 0;
                 int rc = extent_trim_node(mp, in->block, depth, 0, 1, 0,
-                                          &freed, &empty);
+                                          &freed, &empty,
+                                          inode_block_seed(mp, ino,
+                                                           in->generation));
                 if (rc) return rc;
             }
         }
@@ -2098,24 +2367,32 @@ static int inode_release_data(SkyExt4Mount *mp, SkyInode *in)
     return SK_E_OK;
 }
 
-static int dir_is_empty(SkyExt4Mount *mp, const SkyInode *dir)
+static int dir_is_empty(SkyExt4Mount *mp, uint32_t dir_ino,
+                        const SkyInode *dir)
 {
     uint64_t blocks = (dir->size + mp->block_size - 1u) / mp->block_size;
     uint8_t *buf = (uint8_t *)sf_alloc(mp->block_size);
     if (!buf) return SK_E_NOMEM;
+    uint32_t block_seed = inode_block_seed(mp, dir_ino, dir->generation);
+    uint32_t lim = dir_block_limit(mp);
     for (uint64_t bi = 0; bi < blocks; bi++) {
         uint64_t phys = 0;
         int unw = 0;
-        int mr = map_logical(mp, dir->flags, dir->block, bi, &phys, &unw);
+        int mr = map_logical(mp, dir->flags, dir->block, bi, &phys, &unw,
+                             block_seed);
         if (mr < 0) { sf_free(buf); return -mr; }
         if (mr != 0 || !phys || unw) continue;
         if (mb_read(mp, phys, 1, buf)) { sf_free(buf); return SK_E_IO; }
+        if (dir_block_verify(mp, buf, dir_ino, dir->generation)) {
+            sf_free(buf);
+            return SK_E_IO;
+        }
         uint32_t off = 0;
-        while (off + 8u <= mp->block_size) {
+        while (off + 8u <= lim) {
             uint32_t eino = rd32(buf + off);
             uint16_t rec = rd16(buf + off + 4);
             uint8_t nlen = buf[off + 6];
-            if (rec < 8u || (rec & 3u) || off + rec > mp->block_size) break;
+            if (rec < 8u || (rec & 3u) || off + rec > lim) break;
             if (eino != 0 && nlen > 0) {
                 const uint8_t *nm = buf + off + 8;
                 int dot = (nlen == 1 && nm[0] == '.');
@@ -2132,17 +2409,22 @@ static int dir_is_empty(SkyExt4Mount *mp, const SkyInode *dir)
     return SK_E_OK;
 }
 
-static int dir_set_dotdot(SkyExt4Mount *mp, SkyInode *dir,
+static int dir_set_dotdot(SkyExt4Mount *mp, uint32_t dir_ino, SkyInode *dir,
                           uint32_t new_parent)
 {
     uint64_t phys = 0;
     int unw = 0;
-    int mr = map_logical(mp, dir->flags, dir->block, 0, &phys, &unw);
+    int mr = map_logical(mp, dir->flags, dir->block, 0, &phys, &unw,
+                         inode_block_seed(mp, dir_ino, dir->generation));
     if (mr < 0) return -mr;
     if (mr != 0 || !phys || unw) return SK_E_IO;
     uint8_t *buf = (uint8_t *)sf_alloc(mp->block_size);
     if (!buf) return SK_E_NOMEM;
     if (mb_read(mp, phys, 1, buf)) { sf_free(buf); return SK_E_IO; }
+    if (dir_block_verify(mp, buf, dir_ino, dir->generation)) {
+        sf_free(buf);
+        return SK_E_IO;
+    }
     if (rd16(buf + 4) < 12u) { sf_free(buf); return SK_E_IO; }
     uint32_t e2 = rd32(buf + 12);
     uint16_t r2 = rd16(buf + 16);
@@ -2150,11 +2432,10 @@ static int dir_set_dotdot(SkyExt4Mount *mp, SkyInode *dir,
     if (e2 != 0 && r2 >= 12u && n2 == 2 && buf[20] == '.' &&
         buf[21] == '.') {
         wr32(buf + 12, new_parent);
-        int rc = mb_write(mp, phys, 1, buf);
-        sf_free(buf);
-        return rc;
+    } else {
+        wr32(buf + 12, new_parent);
     }
-    wr32(buf + 12, new_parent);
+    dir_block_seal(mp, buf, dir_ino, dir->generation);
     int rc = mb_write(mp, phys, 1, buf);
     sf_free(buf);
     return rc;
@@ -2183,7 +2464,7 @@ static int dir_unlink_orphan(SkyExt4Mount *mp, uint32_t ino, SkyInode *in,
                              int free_dir_always)
 {
     if (inode_is_dir(in)) {
-        inode_release_data(mp, in);
+        inode_release_data(mp, ino, in);
         SkyInode z;
         sf_memset(&z, 0, sizeof(z));
         inode_write(mp, ino, &z, true);
@@ -2205,7 +2486,7 @@ static int dir_unlink_orphan(SkyExt4Mount *mp, uint32_t ino, SkyInode *in,
         in->ctime = ext4_now();
         return inode_write(mp, ino, in, false);
     }
-    int rc = inode_release_data(mp, in);
+    int rc = inode_release_data(mp, ino, in);
     if (rc) return rc;
     SkyInode z;
     sf_memset(&z, 0, sizeof(z));
@@ -2260,7 +2541,7 @@ int skyext4_truncate(const char *path, uint64_t size)
     if (rc) return rc;
     if (inode_is_dir(&in)) return SK_E_ISDIR;
     if ((in.mode & S_IFMT) != S_IFREG) return SK_E_INVAL;
-    rc = inode_truncate_to(mp, &in, size);
+    rc = inode_truncate_to(mp, ino, &in, size);
     if (rc) return rc;
     return inode_write(mp, ino, &in, false);
 }
@@ -2320,7 +2601,7 @@ int skyext4_rmdir(const char *path)
     rc = inode_read(mp, ino, &in);
     if (rc) return rc;
     if (!inode_is_dir(&in)) return SK_E_NOTDIR;
-    rc = dir_is_empty(mp, &in);
+    rc = dir_is_empty(mp, ino, &in);
     if (rc) return rc;
     rc = dir_remove_entry(mp, parent_ino, &parent_in, base, blen);
     if (rc) return rc;
@@ -2409,6 +2690,7 @@ int skyext4_symlink(const char *target, const char *link_path)
     uint64_t now = ext4_now();
     in.mode = (uint16_t)(S_IFLNK | 0777);
     in.links = 1;
+    in.generation = make_inode_generation((uint32_t)ino, now);
     in.atime = now;
     in.ctime = now;
     in.mtime = now;
@@ -2428,7 +2710,7 @@ int skyext4_symlink(const char *target, const char *link_path)
             uint64_t nb = alloc_block(mp, 0);
             if (!nb) {
                 sf_free(blk);
-                inode_release_data(mp, &in);
+                inode_release_data(mp, (uint32_t)ino, &in);
                 free_inode(mp, ino);
                 return SK_E_NOSPC;
             }
@@ -2440,32 +2722,36 @@ int skyext4_symlink(const char *target, const char *link_path)
             if (mb_write(mp, nb, 1, blk)) {
                 sf_free(blk);
                 free_block(mp, nb);
-                inode_release_data(mp, &in);
+                inode_release_data(mp, (uint32_t)ino, &in);
                 free_inode(mp, ino);
                 return SK_E_IO;
             }
-            rc = extent_append(mp, in.block, i, nb);
+            uint64_t meta_added = 0;
+            rc = extent_append(mp, in.block, i, nb,
+                               inode_block_seed(mp, (uint32_t)ino,
+                                                in.generation),
+                               &meta_added);
             if (rc) {
                 sf_free(blk);
                 free_block(mp, nb);
-                inode_release_data(mp, &in);
+                inode_release_data(mp, (uint32_t)ino, &in);
                 free_inode(mp, ino);
                 return rc;
             }
-            in.blocks512 += bs / 512u;
+            in.blocks512 += (1u + meta_added) * (bs / 512u);
         }
         sf_free(blk);
     }
     rc = inode_write(mp, ino, &in, true);
     if (rc) {
-        inode_release_data(mp, &in);
+        inode_release_data(mp, (uint32_t)ino, &in);
         free_inode(mp, ino);
         return rc;
     }
     rc = dir_add_entry(mp, parent_ino, &parent_in, base, blen, (uint32_t)ino,
                        SKY_EXT4_DE_SYMLINK);
     if (rc) {
-        inode_release_data(mp, &in);
+        inode_release_data(mp, (uint32_t)ino, &in);
         free_inode(mp, ino);
         return rc;
     }
@@ -2487,7 +2773,7 @@ int skyext4_readlink(const char *path, char *buf, size_t size,
     if (!inode_is_symlink(&in)) return SK_E_INVAL;
     char target[SKY_EXT4_PATH_MAX];
     size_t tlen = 0;
-    rc = read_symlink_inode(mp, &in, target, sizeof(target), &tlen);
+    rc = read_symlink_inode(mp, ino, &in, target, sizeof(target), &tlen);
     if (rc) return rc;
     if (size > 0 && !buf) return SK_E_INVAL;
     size_t n = tlen < size ? tlen : size;
@@ -2602,7 +2888,7 @@ int skyext4_rename(const char *old_path, const char *new_path)
         if (rc) return rc;
         if (inode_is_dir(&target_in)) {
             if (!old_is_dir) return SK_E_ISDIR;
-            rc = dir_is_empty(mp, &target_in);
+            rc = dir_is_empty(mp, target_ino, &target_in);
             if (rc) return rc;
         } else if (old_is_dir) {
             return SK_E_NOTDIR;
@@ -2641,7 +2927,7 @@ int skyext4_rename(const char *old_path, const char *new_path)
         return rc;
     }
     if (old_is_dir && !same_parent) {
-        rc = dir_set_dotdot(mp, &old_in, new_parent_ino);
+        rc = dir_set_dotdot(mp, old_ino, &old_in, new_parent_ino);
         if (rc) return rc;
     }
     if (has_target) {
@@ -2724,28 +3010,35 @@ const SkyExt4DirEntry *skyext4_dir_next(SkyExt4Dir *dir)
     SkyExt4Mount *mp = dir->f.mp;
     uint8_t *buf = (uint8_t *)sf_alloc(mp->block_size);
     if (!buf) return nullptr;
+    uint32_t block_seed = inode_block_seed(mp, dir->f.inode,
+                                           dir->f.inode_generation);
+    uint32_t lim = dir_block_limit(mp);
     while (dir->next_off < dir->f.fsize) {
         uint64_t bi = dir->next_off / mp->block_size;
         uint32_t off = (uint32_t)(dir->next_off % mp->block_size);
         uint64_t phys = 0;
         int unw = 0;
         int mr = map_logical(mp, dir->f.inode_flags, dir->f.root, bi, &phys,
-                             &unw);
+                             &unw, block_seed);
         if (mr < 0) break;
         if (mr != 0 || phys == 0 || unw) {
             dir->next_off = (bi + 1u) * mp->block_size;
             continue;
         }
         if (mb_read(mp, phys, 1, buf)) break;
+        if (dir_block_verify(mp, buf, dir->f.inode,
+                             dir->f.inode_generation) != SK_E_OK)
+            break;
         bool progressed = false;
-        while (off + 8u <= mp->block_size) {
+        while (off + 8u <= lim) {
             uint32_t eino = rd32(buf + off);
             uint16_t rec = rd16(buf + off + 4);
             uint8_t nlen = buf[off + 6];
             uint8_t ftype = buf[off + 7];
-            if (rec < 8u || (rec & 3u) || off + rec > mp->block_size)
+            if (rec < 8u || (rec & 3u) || off + rec > lim)
                 break;
             progressed = true;
+            uint32_t eoff = off;
             dir->next_off = bi * mp->block_size + off + rec;
             off += rec;
             if (eino == 0 || nlen == 0) continue;
@@ -2754,13 +3047,13 @@ const SkyExt4DirEntry *skyext4_dir_next(SkyExt4Dir *dir)
             dir->de.entry_length = rec;
             dir->de.name_length = nlen;
             dir->de.inode_type = dir_entry_type_from_disk(mp, ftype, eino);
-            sf_memcpy(dir->de.name, buf + off - rec + 8, nlen);
+            sf_memcpy(dir->de.name, buf + eoff + 8, nlen);
             dir->de.name[nlen] = '\0';
             sf_free(buf);
             return &dir->de;
         }
         if (!progressed || dir->next_off < bi * mp->block_size ||
-            dir->next_off >= (bi + 1u) * mp->block_size) {
+            dir->next_off >= bi * mp->block_size + lim) {
             dir->next_off = (bi + 1u) * mp->block_size;
         }
     }
@@ -2807,6 +3100,17 @@ int skyext4_mount(SkyBlkDev dev, const char *mount_point, int read_only)
     mp->incompat = rd32(mp->sb + 96);
     mp->compat = rd32(mp->sb + 92);
     mp->ro_compat = rd32(mp->sb + 100);
+    mp->metadata_csum = (mp->ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0;
+    if (mp->metadata_csum) {
+        if (mp->sb[0x175] != 1u) return -SK_E_NOTSUP;
+        uint32_t stored = rd32(mp->sb + 1020);
+        if (stored != crc32c_update(0xFFFFFFFFu, mp->sb, 1020))
+            return -SK_E_IO;
+        if (mp->incompat & EXT4_INCOMPAT_CSUM_SEED)
+            mp->csum_seed = rd32(mp->sb + 0x270);
+        else
+            mp->csum_seed = crc32c_update(0xFFFFFFFFu, mp->sb + 104, 16);
+    }
     mp->inode_size = rd16(mp->sb + 88);
     if (mp->inode_size < 128u) mp->inode_size = 128u;
     if (mp->inode_size > mp->block_size) return -SK_E_NOTSUP;
@@ -2845,6 +3149,32 @@ int skyext4_mount(SkyBlkDev dev, const char *mount_point, int read_only)
         sf_free(mp->gdt);
         mp->gdt = nullptr;
         return -SK_E_IO;
+    }
+    if (mp->metadata_csum) {
+        for (uint32_t g = 0; g < mp->group_count; g++) {
+            uint8_t *d = mp->gdt + (uint64_t)g * mp->desc_size;
+            uint16_t stored = rd16(d + 0x1E);
+            uint8_t raw[4];
+            wr32(raw, g);
+            wr16(d + 0x1E, 0);
+            uint32_t crc = crc32c_update(mp->csum_seed, raw, 4);
+            crc = crc32c_update(crc, d, mp->desc_size);
+            wr16(d + 0x1E, stored);
+            if ((uint16_t)(crc & 0xFFFFu) != stored ||
+                gd_verify_bitmap_csum(mp, g, 0) != SK_E_OK ||
+                gd_verify_bitmap_csum(mp, g, 1) != SK_E_OK) {
+                sf_free(mp->gdt);
+                mp->gdt = nullptr;
+                return -SK_E_IO;
+            }
+        }
+        SkyInode root;
+        if (inode_read(mp, 2u, &root) != SK_E_OK ||
+            (root.mode & S_IFMT) != S_IFDIR) {
+            sf_free(mp->gdt);
+            mp->gdt = nullptr;
+            return -SK_E_IO;
+        }
     }
     if (!mp->read_only && (mp->incompat & EXT4_INCOMPAT_RECOVER)) {
         wr32(mp->sb + 96, mp->incompat & ~EXT4_INCOMPAT_RECOVER);
@@ -2900,11 +3230,15 @@ static int ext4_group_has_super(uint32_t g)
     return 0;
 }
 
-/* 现代格式化：64 位组描述符、256 字节 inode、extent、稀疏超级块备份。
-   支持最多 64 个块组（每组 32768 块，4K 块大小）。 */
+/* 现代格式化：64 位组描述符、256 字节 inode、extent、稀疏超级块备份，
+   并默认启用 metadata_csum（超级块/组描述符/位图/inode/目录/extent 尾）
+   和 CSUM_SEED。支持最多 64 个块组（每组 32768 块，4K 块大小）。 */
 int skyext4_format(SkyBlkDev dev, uint32_t blocks_count)
 {
-    if (!dev.read || !dev.write || blocks_count < 64u) return -SK_E_INVAL;
+    /* 每组块数与 8 对齐，否则块位图末尾半字节的有效位会被 e2fsck
+       视作填充区，整个卷过不了只读检查。 */
+    if (!dev.read || !dev.write || blocks_count < 64u ||
+        (blocks_count & 7u) != 0) return -SK_E_INVAL;
     const uint32_t bs = 4096u;
     const uint32_t spb = bs / 512u;
     const uint32_t inodes_per_group = 512u;
@@ -2937,45 +3271,22 @@ int skyext4_format(SkyBlkDev dev, uint32_t blocks_count)
         if (gdt) sf_free(gdt);
         return -SK_E_NOMEM;
     }
-    uint32_t base0 = 0, meta0 = 0, root_data = 0, itable0 = 0;
-    uint8_t *ip = nullptr;
-    uint64_t now = 0;
-    sf_memset(sb, 0, 1024);
-    sf_memset(gdt, 0, (size_t)gdt_blocks * bs);
+    uint64_t now = ext4_now();
+    uint32_t root_gen = make_inode_generation(2u, now);
     uint64_t total_free_blocks = 0;
-    for (uint32_t g = 0; g < group_count; g++) {
-        uint32_t base = g * blocks_per_group;
-        uint32_t valid = blocks_count - base;
-        if (valid > blocks_per_group) valid = blocks_per_group;
-        uint32_t meta = ext4_group_has_super(g) ? (1u + gdt_blocks) : 0u;
-        uint32_t used = meta + 2u + itable_blocks + (g == 0 ? 1u : 0u);
-        uint32_t freeb = valid - used;
-        total_free_blocks += freeb;
-        uint64_t block_bitmap = (uint64_t)base + meta;
-        uint64_t inode_bitmap = block_bitmap + 1u;
-        uint64_t itable = inode_bitmap + 1u;
-        uint8_t *d = gdt + (size_t)g * desc_size;
-        wr32(d + 0, (uint32_t)(block_bitmap & 0xFFFFFFFFu));
-        wr32(d + 4, (uint32_t)(inode_bitmap & 0xFFFFFFFFu));
-        wr32(d + 8, (uint32_t)(itable & 0xFFFFFFFFu));
-        wr32(d + 32, (uint32_t)(block_bitmap >> 32));
-        wr32(d + 36, (uint32_t)(inode_bitmap >> 32));
-        wr32(d + 40, (uint32_t)(itable >> 32));
-        wr16(d + 12, (uint16_t)(freeb & 0xFFFFu));
-        wr16(d + 44, (uint16_t)(freeb >> 16));
-        uint32_t freei = inodes_per_group - (g == 0 ? 10u : 0u);
-        wr16(d + 14, (uint16_t)(freei & 0xFFFFu));
-        wr16(d + 46, (uint16_t)(freei >> 16));
-        wr16(d + 16, (uint16_t)(g == 0 ? 1u : 0u));
-        wr16(d + 48, 0);
-    }
     uint64_t total_inodes = (uint64_t)group_count * inodes_per_group;
     uint64_t total_free_inodes = total_inodes - 10u;
+    uint32_t meta0 = 1u + gdt_blocks, root_data = 0;
+    uint32_t dir_lim = bs - 12u, dseed = 0, itable0 = 0, icrc = 0;
+    uint8_t *dtail = nullptr, *ip = nullptr;
+    sf_memset(sb, 0, 1024);
+    sf_memset(gdt, 0, (size_t)gdt_blocks * bs);
+    for (int i = 0; i < 16; i++) sb[104 + i] = (uint8_t)(0x5Au + i * 7u);
+    uint32_t seed = crc32c_update(0xFFFFFFFFu, sb + 104, 16);
     wr32(sb + 0, (uint32_t)total_inodes);
     wr32(sb + 4, blocks_count & 0xFFFFFFFFu);
     wr32(sb + 8, 0);             /* 保留块数 */
-    wr32(sb + 12, (uint32_t)(total_free_blocks & 0xFFFFFFFFu));
-    wr32(sb + 16, (uint32_t)(total_free_inodes & 0xFFFFFFFFu));
+    wr32(sb + 16, (uint32_t)total_free_inodes);
     wr32(sb + 20, 0);            /* first_data_block：4K 块下为 0 */
     wr32(sb + 24, 2);            /* 4096 字节块 */
     wr32(sb + 28, 2);            /* 4096 字节簇 */
@@ -3000,60 +3311,56 @@ int skyext4_format(SkyBlkDev dev, uint32_t blocks_count)
     wr16(sb + 90, 0);            /* 主超级块 */
     wr32(sb + 92, 0);            /* compat */
     wr32(sb + 96, EXT4_INCOMPAT_FILETYPE | EXT4_INCOMPAT_EXTENTS |
-                      EXT4_INCOMPAT_64BIT);
+                      EXT4_INCOMPAT_64BIT | EXT4_INCOMPAT_CSUM_SEED);
     wr32(sb + 100, EXT4_RO_COMPAT_SPARSE_SUPER | EXT4_RO_COMPAT_LARGE_FILE |
                        EXT4_RO_COMPAT_HUGE_FILE | EXT4_RO_COMPAT_DIR_NLINK |
-                       EXT4_RO_COMPAT_EXTRA_ISIZE);
-    for (int i = 0; i < 16; i++) sb[104 + i] = (uint8_t)(0x5Au + i * 7u);
+                       EXT4_RO_COMPAT_EXTRA_ISIZE |
+                       EXT4_RO_COMPAT_METADATA_CSUM);
     const char *vol = "skyext4-modern";
     for (int i = 0; vol[i] && i < 16; i++) sb[120 + i] = (uint8_t)vol[i];
+    sb[0x175] = 1;               /* s_checksum_type：CRC32C */
+    wr32(sb + 0x270, seed);      /* s_checksum_seed */
     sb[252] = 1;                 /* half_md4 */
     wr16(sb + 254, (uint16_t)desc_size);
     wr32(sb + 336, (uint32_t)((uint64_t)blocks_count >> 32));
     wr32(sb + 340, 0);
-    wr32(sb + 344, (uint32_t)(total_free_blocks >> 32));
-    wr32(sb + 348, 32);          /* min_extra_isize */
-    wr32(sb + 350, 32);          /* want_extra_isize */
-    /* 主块 0：前 1024 字节全零，超级块位于偏移 1024。 */
-    sf_memset(blk, 0, bs);
-    sf_memcpy(blk + 1024, sb, 1024);
-    if (dev.write(dev.ctx, 0, spb, blk) != 0) goto io_fail;
-    /* 主组描述符表。 */
-    for (uint32_t i = 0; i < gdt_blocks; i++) {
-        if (dev.write(dev.ctx, (uint64_t)(1u + i) * spb, spb,
-                      gdt + (size_t)i * bs) != 0)
-            goto io_fail;
-    }
+    wr16(sb + 348, 32);          /* min_extra_isize */
+    wr16(sb + 350, 32);          /* want_extra_isize */
+    /* 组描述符与位图先落盘，再填入位图校验和，最后统一封组描述符校验。 */
     for (uint32_t g = 0; g < group_count; g++) {
         uint32_t base = g * blocks_per_group;
         uint32_t valid = blocks_count - base;
         if (valid > blocks_per_group) valid = blocks_per_group;
         uint32_t meta = ext4_group_has_super(g) ? (1u + gdt_blocks) : 0u;
         uint32_t used = meta + 2u + itable_blocks + (g == 0 ? 1u : 0u);
-        uint32_t block_bitmap = base + meta;
-        uint32_t inode_bitmap = block_bitmap + 1u;
-        uint32_t itable = inode_bitmap + 1u;
-        if (ext4_group_has_super(g) && g > 0) {
-            sf_memset(blk, 0, bs);
-            uint8_t sb_copy[1024];
-            sf_memcpy(sb_copy, sb, 1024);
-            wr16(sb_copy + 90, (uint16_t)g);
-            sf_memcpy(blk, sb_copy, 1024);
-            if (dev.write(dev.ctx, (uint64_t)base * spb, spb, blk) != 0)
-                goto io_fail;
-            for (uint32_t i = 0; i < gdt_blocks; i++) {
-                if (dev.write(dev.ctx, (uint64_t)(base + 1u + i) * spb, spb,
-                              gdt + (size_t)i * bs) != 0)
-                    goto io_fail;
-            }
-        }
+        uint32_t freeb = valid - used;
+        total_free_blocks += freeb;
+        uint64_t block_bitmap = (uint64_t)base + meta;
+        uint64_t inode_bitmap = block_bitmap + 1u;
+        uint64_t itable = inode_bitmap + 1u;
+        uint8_t *d = gdt + (size_t)g * desc_size;
+        wr32(d + 0, (uint32_t)(block_bitmap & 0xFFFFFFFFu));
+        wr32(d + 4, (uint32_t)(inode_bitmap & 0xFFFFFFFFu));
+        wr32(d + 8, (uint32_t)(itable & 0xFFFFFFFFu));
+        wr32(d + 32, (uint32_t)(block_bitmap >> 32));
+        wr32(d + 36, (uint32_t)(inode_bitmap >> 32));
+        wr32(d + 40, (uint32_t)(itable >> 32));
+        wr16(d + 12, (uint16_t)(freeb & 0xFFFFu));
+        wr16(d + 44, (uint16_t)(freeb >> 16));
+        uint32_t freei = inodes_per_group - (g == 0 ? 10u : 0u);
+        wr16(d + 14, (uint16_t)(freei & 0xFFFFu));
+        wr16(d + 46, (uint16_t)(freei >> 16));
+        wr16(d + 16, (uint16_t)(g == 0 ? 1u : 0u));
         sf_memset(blk, 0, bs);
         for (uint32_t b = 0; b < used; b++)
             blk[b >> 3] |= (uint8_t)(1u << (b & 7));
         for (uint32_t b = valid; b < bs * 8u; b++)
             blk[b >> 3] |= (uint8_t)(1u << (b & 7));
-        if (dev.write(dev.ctx, (uint64_t)block_bitmap * spb, spb, blk) != 0)
+        if (dev.write(dev.ctx, block_bitmap * spb, spb, blk) != 0)
             goto io_fail;
+        uint32_t bpcrc = crc32c_update(seed, blk, blocks_per_group / 8u);
+        wr16(d + 0x18, (uint16_t)(bpcrc & 0xFFFFu));
+        wr16(d + 0x38, (uint16_t)(bpcrc >> 16));
         sf_memset(blk, 0, bs);
         if (g == 0) {
             for (uint32_t i = 0; i < 10u; i++)
@@ -3061,18 +3368,31 @@ int skyext4_format(SkyBlkDev dev, uint32_t blocks_count)
         }
         for (uint32_t i = inodes_per_group; i < bs * 8u; i++)
             blk[i >> 3] |= (uint8_t)(1u << (i & 7));
-        if (dev.write(dev.ctx, (uint64_t)inode_bitmap * spb, spb, blk) != 0)
+        if (dev.write(dev.ctx, inode_bitmap * spb, spb, blk) != 0)
             goto io_fail;
+        uint32_t ipcrc = crc32c_update(seed, blk, inodes_per_group / 8u);
+        wr16(d + 0x1A, (uint16_t)(ipcrc & 0xFFFFu));
+        wr16(d + 0x3A, (uint16_t)(ipcrc >> 16));
         sf_memset(blk, 0, bs);
         for (uint32_t i = 0; i < itable_blocks; i++) {
-            if (dev.write(dev.ctx, (uint64_t)(itable + i) * spb, spb, blk) != 0)
+            if (dev.write(dev.ctx, (itable + i) * spb, spb, blk) != 0)
                 goto io_fail;
         }
     }
-    /* 根目录数据块（组 0 的第一个数据块）。 */
-    base0 = 0;
-    meta0 = 1u + gdt_blocks;
-    root_data = base0 + meta0 + 2u + itable_blocks;
+    wr32(sb + 12, (uint32_t)(total_free_blocks & 0xFFFFFFFFu));
+    wr32(sb + 344, (uint32_t)(total_free_blocks >> 32));
+    for (uint32_t g = 0; g < group_count; g++) {
+        uint8_t *d = gdt + (size_t)g * desc_size;
+        uint8_t raw[4];
+        wr32(raw, g);
+        wr16(d + 0x1E, 0);
+        uint32_t crc = crc32c_update(seed, raw, 4);
+        crc = crc32c_update(crc, d, desc_size);
+        wr16(d + 0x1E, (uint16_t)(crc & 0xFFFFu));
+    }
+    wr32(sb + 1020, crc32c_update(0xFFFFFFFFu, sb, 1020));
+    /* 根目录数据块（组 0 的第一个数据块），带 12 字节目录校验尾。 */
+    root_data = meta0 + 2u + itable_blocks;
     sf_memset(blk, 0, bs);
     wr32(blk + 0, 2);
     wr16(blk + 4, 12);
@@ -3080,20 +3400,27 @@ int skyext4_format(SkyBlkDev dev, uint32_t blocks_count)
     blk[7] = SKY_EXT4_DE_DIR;
     blk[8] = '.';
     wr32(blk + 12, 2);
-    wr16(blk + 16, (uint16_t)(bs - 12u));
+    wr16(blk + 16, (uint16_t)(dir_lim - 12u));
     blk[18] = 2;
     blk[19] = SKY_EXT4_DE_DIR;
     blk[20] = '.';
     blk[21] = '.';
+    dseed = inode_csum_seed_raw(seed, 2u, root_gen);
+    dtail = blk + dir_lim;
+    wr32(dtail, 0);
+    wr16(dtail + 4, 12);
+    dtail[6] = 0x00u;
+    dtail[7] = 0xDEu;
+    wr32(dtail + 8, crc32c_update(dseed, blk, dir_lim));
     if (dev.write(dev.ctx, (uint64_t)root_data * spb, spb, blk) != 0)
         goto io_fail;
     /* 根 inode 2（组 0 inode 表第二项）。 */
     itable0 = meta0 + 2u;
     sf_memset(blk, 0, bs);
     ip = blk + (uint64_t)1u * inode_size;
-    now = ext4_now();
     wr16(ip + 0, (uint16_t)(S_IFDIR | 0755));
     wr16(ip + 26, 2);
+    wr32(ip + 100, root_gen);
     wr32(ip + 4, bs);
     wr32(ip + 8, (uint32_t)now);
     wr32(ip + 12, (uint32_t)now);
@@ -3114,8 +3441,42 @@ int skyext4_format(SkyBlkDev dev, uint32_t blocks_count)
     wr32(ip + 140, (uint32_t)(now >> 32) & 3u);
     wr32(ip + 144, (uint32_t)now);
     wr32(ip + 148, (uint32_t)(now >> 32) & 3u);
+    wr16(ip + 124, 0);
+    wr16(ip + 130, 0);
+    icrc = crc32c_update(inode_csum_seed_raw(seed, 2u, root_gen),
+                         ip, inode_size);
+    wr16(ip + 124, (uint16_t)(icrc & 0xFFFFu));
+    wr16(ip + 130, (uint16_t)(icrc >> 16));
     if (dev.write(dev.ctx, (uint64_t)itable0 * spb, spb, blk) != 0)
         goto io_fail;
+    /* 主块 0：前 1024 字节全零，超级块位于偏移 1024。 */
+    sf_memset(blk, 0, bs);
+    sf_memcpy(blk + 1024, sb, 1024);
+    if (dev.write(dev.ctx, 0, spb, blk) != 0) goto io_fail;
+    /* 主组描述符表。 */
+    for (uint32_t i = 0; i < gdt_blocks; i++) {
+        if (dev.write(dev.ctx, (uint64_t)(1u + i) * spb, spb,
+                      gdt + (size_t)i * bs) != 0)
+            goto io_fail;
+    }
+    /* 稀疏超级块备份：各自带正确的 s_block_group_nr 与校验和。 */
+    for (uint32_t g = 1; g < group_count; g++) {
+        if (!ext4_group_has_super(g)) continue;
+        uint32_t base = g * blocks_per_group;
+        uint8_t sb_copy[1024];
+        sf_memcpy(sb_copy, sb, 1024);
+        wr16(sb_copy + 90, (uint16_t)g);
+        wr32(sb_copy + 1020, crc32c_update(0xFFFFFFFFu, sb_copy, 1020));
+        sf_memset(blk, 0, bs);
+        sf_memcpy(blk, sb_copy, 1024);
+        if (dev.write(dev.ctx, (uint64_t)base * spb, spb, blk) != 0)
+            goto io_fail;
+        for (uint32_t i = 0; i < gdt_blocks; i++) {
+            if (dev.write(dev.ctx, (uint64_t)(base + 1u + i) * spb, spb,
+                          gdt + (size_t)i * bs) != 0)
+                goto io_fail;
+        }
+    }
     sf_free(blk);
     sf_free(sb);
     sf_free(gdt);

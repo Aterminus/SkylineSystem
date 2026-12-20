@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 struct HostDev {
     int fd;
@@ -45,13 +46,84 @@ static int fails = 0;
 static uint64_t g_clock_val = 0;
 static uint64_t test_clock(void) { return g_clock_val; }
 
+/* 返回 -1 表示宿主没有 e2fsck，0 表示只读检查通过，1 表示有问题。 */
+static int run_e2fsck(const char *image)
+{
+    if (system("command -v e2fsck >/dev/null 2>&1") != 0) return -1;
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "e2fsck -fn '%s' >/dev/null 2>&1", image);
+    return system(cmd) == 0 ? 0 : 1;
+}
+static void poke_byte(int fd, off_t off, uint8_t mask)
+{
+    uint8_t b = 0;
+    if (pread(fd, &b, 1, off) != 1) { fails++; return; }
+    b ^= mask;
+    if (pwrite(fd, &b, 1, off) != 1) fails++;
+}
+
+/* 构造一个没有 extra_isize、只在 inode 偏移 124 写低 16 位校验和的 inode，
+   模拟 e2tools/libext2fs 直接灌盘时的产物。 */
+static uint32_t test_crc32c(uint32_t crc, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
+    }
+    return crc;
+}
+static uint16_t test_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static uint32_t test_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static int make_low_only_inode(int fd, uint32_t ino)
+{
+    uint8_t sb[1024], gd[64], buf[256];
+    if (pread(fd, sb, sizeof(sb), 1024) != (ssize_t)sizeof(sb) ||
+        pread(fd, gd, sizeof(gd), 4096) != (ssize_t)sizeof(gd))
+        return -1;
+    uint32_t inode_size = test_le16(sb + 88);
+    uint64_t table = (uint64_t)test_le32(gd + 8);
+    if ((test_le32(sb + 96) & 0x80u) != 0 && inode_size >= 256)
+        table |= (uint64_t)test_le32(gd + 40) << 32;
+    if (inode_size != 256 || table == 0 || ino == 0) return -1;
+    off_t off = (off_t)(table * 4096u + (uint64_t)(ino - 1) * inode_size);
+    if (pread(fd, buf, sizeof(buf), off) != (ssize_t)sizeof(buf)) return -1;
+    buf[128] = 0;
+    buf[129] = 0;
+    memset(buf + 124, 0, 2);
+    memset(buf + 130, 0, 2);
+    uint32_t seed = test_le32(sb + 0x270);
+    uint8_t raw[4];
+    raw[0] = (uint8_t)(ino & 0xFFu);
+    raw[1] = (uint8_t)((ino >> 8) & 0xFFu);
+    raw[2] = (uint8_t)((ino >> 16) & 0xFFu);
+    raw[3] = (uint8_t)((ino >> 24) & 0xFFu);
+    uint32_t crc = test_crc32c(seed, raw, 4);
+    uint32_t gen = test_le32(buf + 100);
+    raw[0] = (uint8_t)(gen & 0xFFu);
+    raw[1] = (uint8_t)((gen >> 8) & 0xFFu);
+    raw[2] = (uint8_t)((gen >> 16) & 0xFFu);
+    raw[3] = (uint8_t)((gen >> 24) & 0xFFu);
+    crc = test_crc32c(crc, raw, 4);
+    crc = test_crc32c(crc, buf, sizeof(buf));
+    buf[124] = (uint8_t)(crc & 0xFFu);
+    buf[125] = (uint8_t)((crc >> 8) & 0xFFu);
+    return pwrite(fd, buf, sizeof(buf), off) == (ssize_t)sizeof(buf) ? 0 : -1;
+}
+
 /* 深度 2 extent 树、顺序写合并与截断回收。 */
 static void extent_tree_test(void)
 {
     char path[] = "/tmp/skyext4_tree_XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) { perror("mkstemp tree"); fails++; return; }
-    unlink(path);
     const uint32_t blocks = 2048;
     if (ftruncate(fd, (off_t)blocks * 4096u) != 0) {
         perror("ftruncate tree");
@@ -104,7 +176,7 @@ static void extent_tree_test(void)
     CHECK(skyext4_close(&f) == 0, "tree deep close");
     CHECK(skyext4_stat("/tree/deep.bin", &st, 1) == 0 &&
           st.size == 1360u * 2u * 4096u + 1u &&
-          st.blocks512 == 1361u * 8u, "tree deep stat");
+          st.blocks512 == (1361u + 9u) * 8u, "tree deep stat");
     SkyExt4Stats after_deep;
     CHECK(skyext4_stats("/tree", &after_deep) == 0, "tree deep stats");
     uint64_t deep_used = baseline_free - after_deep.free_blocks_count;
@@ -140,7 +212,8 @@ static void extent_tree_test(void)
     CHECK(skyext4_truncate("/tree/deep.bin", 700u * 2u * 4096u) == 0,
           "tree deep truncate half");
     CHECK(skyext4_stat("/tree/deep.bin", &st, 1) == 0 &&
-          st.size == 700u * 2u * 4096u && st.blocks512 == 700u * 8u,
+          st.size == 700u * 2u * 4096u &&
+          st.blocks512 == (700u + 6u) * 8u,
           "tree deep truncate stat");
     CHECK(skyext4_open(&f, "/tree/deep.bin", O_RDONLY) == 0,
           "tree deep truncate open");
@@ -161,7 +234,10 @@ static void extent_tree_test(void)
           after_deep.free_blocks_count == baseline_free,
           "depth2 extent tree frees all blocks");
     CHECK(skyext4_umount("/tree/") == 0, "tree umount");
+    int erc = run_e2fsck(path);
+    CHECK(erc <= 0, "e2fsck clean on depth2 extent metadata_csum image");
     close(fd);
+    unlink(path);
 }
 
 /* 多块组格式化与 64 位组描述符备份。 */
@@ -170,7 +246,6 @@ static void multigroup_test(void)
     char path[] = "/tmp/skyext4_mg_XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) { perror("mkstemp mg"); fails++; return; }
-    unlink(path);
     const uint32_t blocks = 33000;
     if (ftruncate(fd, (off_t)blocks * 4096u) != 0) {
         perror("ftruncate mg");
@@ -214,7 +289,244 @@ static void multigroup_test(void)
     CHECK(skyext4_unlink("/mg/file.bin") == 0, "mg unlink");
     CHECK(skyext4_stats("/mg", &st) == 0 &&
           st.free_blocks_count == 32927u, "mg free blocks restored");
+    CHECK((st.features_ro_compat & 0x0400u) != 0 &&
+          (st.features_incompat & 0x2000u) != 0,
+          "mg metadata_csum features");
     CHECK(skyext4_umount("/mg/") == 0, "mg umount");
+    int erc = run_e2fsck(path);
+    CHECK(erc <= 0, "e2fsck clean on multigroup metadata_csum image");
+    close(fd);
+    unlink(path);
+}
+
+/* metadata_csum：校验和落盘、e2fsck 交叉验证、损坏拒绝。 */
+static void metadata_csum_test(void)
+{
+    char path[] = "/tmp/skyext4_csum_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { perror("mkstemp csum"); fails++; return; }
+    const uint32_t blocks = 2048;
+    if (ftruncate(fd, (off_t)blocks * 4096u) != 0) {
+        perror("ftruncate csum");
+        close(fd);
+        unlink(path);
+        fails++;
+        return;
+    }
+    HostDev hd = { fd };
+    SkyBlkDev dev = { &hd, host_read, host_write, (uint64_t)blocks * 8u };
+    CHECK(skyext4_format(dev, blocks) == 0, "csum format");
+    CHECK(skyext4_mount(dev, "/cs/", 0) == 0, "csum mount");
+    SkyExt4Stats st;
+    CHECK(skyext4_stats("/cs", &st) == 0 &&
+          (st.features_ro_compat & 0x0400u) != 0 &&
+          (st.features_incompat & 0x2000u) != 0,
+          "metadata_csum and csum_seed enabled by default");
+
+    /* 常规文件、子目录、软链接、硬链接、重命名都写一遍。 */
+    SkyExt4File f;
+    size_t wcnt = 0, got = 0;
+    uint8_t payload[5000];
+    for (size_t i = 0; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(i * 29u + 3u);
+    CHECK(skyext4_open(&f, "/cs/a.bin",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0, "csum create file");
+    CHECK(skyext4_write(&f, payload, sizeof(payload), &wcnt) == 0 &&
+          wcnt == sizeof(payload), "csum write file");
+    CHECK(skyext4_close(&f) == 0, "csum close file");
+    CHECK(skyext4_dir_mk("/cs/sub") == 0, "csum mkdir");
+    CHECK(skyext4_open(&f, "/cs/sub/note.txt",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0, "csum create note");
+    CHECK(skyext4_write(&f, "csum-ok", 7, &wcnt) == 0 && wcnt == 7,
+          "csum write note");
+    CHECK(skyext4_close(&f) == 0, "csum close note");
+    CHECK(skyext4_symlink("a.bin", "/cs/link") == 0, "csum symlink");
+    CHECK(skyext4_link("/cs/a.bin", "/cs/a-hard.bin") == 0, "csum link");
+    CHECK(skyext4_rename("/cs/sub/note.txt", "/cs/sub/renamed.txt") == 0,
+          "csum rename");
+    CHECK(skyext4_unlink("/cs/a-hard.bin") == 0, "csum unlink link");
+    char target[64];
+    size_t tlen = 0;
+    CHECK(skyext4_readlink("/cs/link", target, sizeof(target), &tlen) == 0 &&
+          tlen == 5 && memcmp(target, "a.bin", 5) == 0, "csum readlink");
+
+    /* 350 个不连续 extent，强制生成外部 extent 叶块。 */
+    CHECK(skyext4_open(&f, "/cs/deep.bin",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0, "csum create deep");
+    for (uint64_t i = 0; i < 350; i++) {
+        uint8_t v = (uint8_t)(i * 13u + 9u);
+        CHECK(skyext4_seek(&f, i * 2u * 4096u, SKY_EXT4_SEEK_SET) == 0,
+              "csum deep seek");
+        CHECK(skyext4_write(&f, &v, 1, &wcnt) == 0 && wcnt == 1,
+              "csum deep write");
+    }
+    CHECK(skyext4_close(&f) == 0, "csum close deep");
+
+    /* 重挂并读回，确认 inode/dir/extent 校验和自洽。 */
+    CHECK(skyext4_umount("/cs/") == 0, "csum umount");
+    int erc = run_e2fsck(path);
+    CHECK(erc <= 0, "e2fsck clean on metadata_csum image");
+    CHECK(skyext4_mount(dev, "/cs/", 0) == 0, "csum remount");
+    CHECK(skyext4_open(&f, "/cs/a.bin", O_RDONLY) == 0, "csum open read");
+    uint8_t back[5000];
+    CHECK(skyext4_read(&f, back, sizeof(back), &got) == 0 &&
+          got == sizeof(back) && memcmp(back, payload, sizeof(back)) == 0,
+          "csum read back after remount");
+    CHECK(skyext4_close(&f) == 0, "csum close read");
+    SkyExt4Dir dir;
+    CHECK(skyext4_dir_open(&dir, "/cs/sub") == 0, "csum dir open");
+    int subcount = 0;
+    const SkyExt4DirEntry *de;
+    while ((de = skyext4_dir_next(&dir)) != nullptr) {
+        if (de->name_length == 1 && de->name[0] == '.') continue;
+        if (de->name_length == 2 && de->name[0] == '.' && de->name[1] == '.')
+            continue;
+        if (de->name_length == 11 &&
+            memcmp(de->name, "renamed.txt", 11) == 0)
+            subcount++;
+    }
+    CHECK(subcount == 1, "csum dir tail not exposed as entry");
+    CHECK(skyext4_dir_close(&dir) == 0, "csum dir close");
+    CHECK(skyext4_truncate("/cs/deep.bin", 200u * 2u * 4096u) == 0,
+          "csum partial truncate deep extents");
+    SkyExt4Stat deepst;
+    CHECK(skyext4_stat("/cs/deep.bin", &deepst, 1) == 0 &&
+          deepst.size == 200u * 2u * 4096u &&
+          deepst.blocks512 == (200u + 2u) * 8u,
+          "csum partial truncate blocks and extent metadata");
+    CHECK(skyext4_umount("/cs/") == 0, "csum umount after truncate");
+    CHECK(run_e2fsck(path) <= 0,
+          "e2fsck clean after partial truncate metadata_csum");
+
+    /* 低 16 位校验和 inode：模拟 e2tools 灌盘后的文件仍可读。 */
+    SkyExt4Stat lowst;
+    CHECK(skyext4_mount(dev, "/cs/", 0) == 0, "csum mount for low-only inode");
+    CHECK(skyext4_stat("/cs/a.bin", &lowst, 1) == 0 && lowst.inode != 0,
+          "stat a.bin before low-only rewrite");
+    CHECK(skyext4_umount("/cs/") == 0, "csum umount before low-only rewrite");
+    CHECK(make_low_only_inode(fd, lowst.inode) == 0,
+          "rewrite a.bin inode to low-only checksum");
+    CHECK(run_e2fsck(path) <= 0, "e2fsck accepts low-only inode checksum");
+    CHECK(skyext4_mount(dev, "/cs/", 0) == 0, "csum mount low-only inode");
+    CHECK(skyext4_open(&f, "/cs/a.bin", O_RDONLY) == 0,
+          "open low-only inode file");
+    memset(back, 0, sizeof(back));
+    CHECK(skyext4_read(&f, back, sizeof(back), &got) == 0 &&
+          got == sizeof(back) && memcmp(back, payload, sizeof(back)) == 0,
+          "read low-only inode file");
+    CHECK(skyext4_close(&f) == 0, "close low-only inode file");
+    CHECK(skyext4_umount("/cs/") == 0, "csum umount after low-only inode");
+
+    /* 超级块校验损坏 -> 挂载拒绝。 */
+    poke_byte(fd, 1024 + 12, 0x01);
+    CHECK(skyext4_mount(dev, "/bad_sb/", 0) != 0,
+          "corrupt superblock checksum rejected");
+    poke_byte(fd, 1024 + 12, 0x01);
+    /* 组描述符校验损坏 -> 挂载拒绝。 */
+    poke_byte(fd, 4096 + 8, 0x01);
+    CHECK(skyext4_mount(dev, "/bad_gd/", 0) != 0,
+          "corrupt group desc checksum rejected");
+    poke_byte(fd, 4096 + 8, 0x01);
+    /* 块位图校验损坏 -> 挂载拒绝。 */
+    poke_byte(fd, 2 * 4096 + 100, 0x01);
+    CHECK(skyext4_mount(dev, "/bad_bm/", 0) != 0,
+          "corrupt block bitmap checksum rejected");
+    poke_byte(fd, 2 * 4096 + 100, 0x01);
+    /* 根 inode 内容损坏 -> inode 校验拒绝。 */
+    poke_byte(fd, 4 * 4096 + 256 + 16, 0x01);
+    CHECK(skyext4_mount(dev, "/bad_ino/", 0) != 0,
+          "corrupt root inode checksum rejected");
+    poke_byte(fd, 4 * 4096 + 256 + 16, 0x01);
+
+    CHECK(skyext4_mount(dev, "/cs/", 0) == 0, "csum mount for live corruption");
+    /* 目录块损坏 -> 查目录项返回错误。 */
+    poke_byte(fd, 36 * 4096 + 8, 0x01);
+    SkyExt4Stat statbuf;
+    CHECK(skyext4_stat("/cs/a.bin", &statbuf, 1) != 0,
+          "corrupt directory checksum rejected");
+    poke_byte(fd, 36 * 4096 + 8, 0x01);
+    /* 外部 extent 叶块损坏 -> 读取返回错误。 */
+    uint8_t blk[4096];
+    uint64_t leaf_blk = 0;
+    for (uint64_t b = 36; b < blocks; b++) {
+        if (pread(fd, blk, sizeof(blk), (off_t)b * 4096) != (ssize_t)sizeof(blk))
+            break;
+        if (blk[0] == 0x0A && blk[1] == 0xF3 && blk[4] == 0x54 &&
+            blk[5] == 0x01 && blk[6] == 0 && blk[7] == 0) {
+            leaf_blk = b;
+            break;
+        }
+    }
+    CHECK(leaf_blk != 0, "found external extent leaf block");
+    if (leaf_blk != 0) {
+        poke_byte(fd, (off_t)leaf_blk * 4096 + 16, 0x01);
+        CHECK(skyext4_open(&f, "/cs/deep.bin", O_RDONLY) == 0,
+              "open deep for corrupt read");
+        uint8_t c = 0;
+        size_t r = 0;
+        CHECK(skyext4_read(&f, &c, 1, &r) != 0,
+              "corrupt extent leaf checksum rejected");
+        CHECK(skyext4_close(&f) == 0, "close deep after corrupt read");
+        poke_byte(fd, (off_t)leaf_blk * 4096 + 16, 0x01);
+    }
+    CHECK(skyext4_umount("/cs/") == 0, "csum umount final");
+    close(fd);
+    unlink(path);
+}
+
+/* 真实 mkfs.ext4 镜像联调：由 CI 生成后通过 SKYEXT4_REAL_IMAGE 传入。 */
+static void real_image_test(const char *path)
+{
+    int fd = open(path, O_RDWR);
+    if (fd < 0) { perror("open real image"); fails++; return; }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || sb.st_size < 4096) {
+        CHECK(false, "stat real image");
+        close(fd);
+        return;
+    }
+    HostDev hd = { fd };
+    SkyBlkDev dev = { &hd, host_read, host_write, (uint64_t)sb.st_size / 512u };
+    CHECK(skyext4_mount(dev, "/real/", 0) == 0, "mount real mkfs image");
+    SkyExt4Stats st;
+    CHECK(skyext4_stats("/real", &st) == 0 &&
+          (st.features_ro_compat & 0x0400u) != 0,
+          "real image has metadata_csum");
+    SkyExt4Dir dir;
+    CHECK(skyext4_dir_open(&dir, "/real/") == 0, "real root dir open");
+    bool saw_lost = false;
+    const SkyExt4DirEntry *de;
+    while ((de = skyext4_dir_next(&dir)) != nullptr) {
+        if (de->name_length == 10 &&
+            memcmp(de->name, "lost+found", 10) == 0)
+            saw_lost = true;
+    }
+    CHECK(saw_lost, "real root contains lost+found");
+    CHECK(skyext4_dir_close(&dir) == 0, "real root dir close");
+    SkyExt4File f;
+    size_t wcnt = 0, got = 0;
+    uint8_t data[9000];
+    for (size_t i = 0; i < sizeof(data); i++)
+        data[i] = (uint8_t)(i * 17u + 1u);
+    CHECK(skyext4_open(&f, "/real/sky_probe.bin",
+                       O_RDWR | O_CREAT | O_TRUNC) == 0,
+          "real create probe file");
+    CHECK(skyext4_write(&f, data, sizeof(data), &wcnt) == 0 &&
+          wcnt == sizeof(data), "real write probe file");
+    CHECK(skyext4_close(&f) == 0, "real close probe file");
+    CHECK(skyext4_dir_mk("/real/sky_probe_dir") == 0, "real mkdir");
+    CHECK(skyext4_rename("/real/sky_probe_dir", "/real/sky_renamed") == 0,
+          "real rename dir");
+    CHECK(skyext4_open(&f, "/real/sky_probe.bin", O_RDONLY) == 0,
+          "real open probe read");
+    uint8_t back[9000];
+    CHECK(skyext4_read(&f, back, sizeof(back), &got) == 0 &&
+          got == sizeof(back) && memcmp(back, data, sizeof(back)) == 0,
+          "real read probe back");
+    CHECK(skyext4_close(&f) == 0, "real close probe read");
+    CHECK(skyext4_unlink("/real/sky_probe.bin") == 0, "real unlink probe");
+    CHECK(skyext4_rmdir("/real/sky_renamed") == 0, "real rmdir probe");
+    CHECK(skyext4_umount("/real/") == 0, "real umount");
     close(fd);
 }
 
@@ -223,7 +535,6 @@ int main(void)
     char path[] = "/tmp/skyext4_test_XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) { perror("mkstemp"); return 2; }
-    unlink(path);
     const uint32_t blocks = 2048;
     if (ftruncate(fd, (off_t)blocks * 4096u) != 0) { perror("ftruncate"); return 2; }
     HostDev hd = { fd };
@@ -235,6 +546,9 @@ int main(void)
     CHECK(skyext4_stats("/mp/", &st) == 0, "stats");
     CHECK(st.block_size == 4096u, "block size 4096");
     CHECK(st.blocks_count == blocks, "blocks count");
+    CHECK((st.features_ro_compat & 0x0400u) != 0 &&
+          (st.features_incompat & 0x2000u) != 0,
+          "main image metadata_csum enabled");
     CHECK(skyext4_stats("/mp", &st) == 0, "stats without slash");
 
     CHECK(skyext4_dir_mk("/mp/system/apps") == 0, "mkdir recursive");
@@ -635,12 +949,18 @@ int main(void)
     CHECK(skyext4_stats("/mp/", &st3) == 0 && st3.free_blocks_count == free_before,
           "free block count stable after remount");
     CHECK(skyext4_umount("/mp/") == 0, "umount final");
+    int erc = run_e2fsck(path);
+    CHECK(erc <= 0, "e2fsck clean on full metadata_csum workload");
     extent_tree_test();
     multigroup_test();
+    metadata_csum_test();
+    const char *real_img = getenv("SKYEXT4_REAL_IMAGE");
+    if (real_img && real_img[0]) real_image_test(real_img);
 
     free(big);
     free(rb);
     close(fd);
+    unlink(path);
     if (fails == 0)
         printf("SKYEXT4 HOST TEST PASS\n");
     else

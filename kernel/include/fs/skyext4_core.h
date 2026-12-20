@@ -56,6 +56,7 @@ typedef struct SkyExt4Stat {
 typedef struct ext4_file {
     struct SkyExt4Mount *mp;
     uint32_t inode;
+    uint32_t inode_generation;
     uint32_t open_flags;
     uint64_t fsize;
     uint64_t fpos;
