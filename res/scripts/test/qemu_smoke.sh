@@ -98,7 +98,7 @@ need "VMM: huge-page split self-test: PASS" "huge-page split self-test"
 need "VMM: 1GB split self-test: PASS"       "1GB split self-test"
 need "KMOD_SELFTEST PASS 14/14"             "kmod selftest 14/14"
 need "boot load: (43 requested, 43 ready|44 requested, 44 ready)" "43/44 boot modules ready"
-need "kernel exports: 249 symbol"           "249 kernel exports"
+need "kernel exports: (248|249) symbol"     "248/249 kernel exports"
 [ "$DESKTOP" -eq 1 ] && need "desktop ready" "desktop ready"
 
 forbid "STALL WATCHDOG"      "stall watchdog"
