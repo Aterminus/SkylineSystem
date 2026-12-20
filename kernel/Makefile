@@ -37,13 +37,13 @@ KMOD_MCR_FILES := $(wildcard $(KMOD_MCR_DIR)/*.sources)
 KMOD_MOVED_SRCS := $(foreach f,$(KMOD_MCR_FILES),$(addprefix modules/,$(shell sed -e 's/#.*//' -e '/^[[:space:]]*$$/d' $(f))))
 
 # User controllable C++ compiler command.
- $(call USER_VARIABLE,KCXX,clang++)
+ $(call USER_VARIABLE,KCXX,g++)
 
 # User controllable C compiler command.
- $(call USER_VARIABLE,KCC,clang)
+ $(call USER_VARIABLE,KCC,gcc)
 
 # User controllable linker command.
- $(call USER_VARIABLE,KLD,ld.lld)
+ $(call USER_VARIABLE,KLD,ld)
 
 # User controllable C flags.
  $(call USER_VARIABLE,KCFLAGS,-g -pipe)
@@ -67,10 +67,10 @@ override KCC_IS_CLANG := $(shell ! $(KCC) --version 2>/dev/null | grep 'clang' >
 override KCXX_IS_CLANG := $(shell ! $(KCXX) --version 2>/dev/null | grep 'clang' >/dev/null 2>&1; echo $$?)
 
 ifndef NOStackCanary
-    KCFLAGS +=  -fstack-protector-strong \
+    override KCFLAGS += -fstack-protector-strong \
     -mstack-protector-guard=global 
 else
-    KCFLAGS +=  -fno-stack-protector 
+    override KCFLAGS += -fno-stack-protector
 endif
 
 # ==================== KASLR / DEBUG 控制 ====================
@@ -78,17 +78,19 @@ endif
 #   make                    → KASLR 构建 (-fPIE -pie, SkylineBoot KASLR=yes 生效)
 #   make DEBUG=1            → 调试构建 (无 KASLR, GDB 地址=链接地址)
 #
-# 依据: Clang 支持 -fPIE + -mcmodel=kernel 编译 (GCC 拒绝);
-#       -Bsymbolic + 内核在 2GB 窗口内 → lld 可将 32S 重定位 relax 成
-#       RELATIVE。链接后必须验证: readelf -r | grep 32S 为空。
+# GCC 不接受 -fPIE + -mcmodel=kernel（cc1: code model kernel does not
+# support PIC mode）。x86_64 Release 改用 GCC 支持的 -fPIE + -mcmodel=large：
+# 地址引用经 GOT 槽 + R_X86_64_RELATIVE 重定位，GNU ld 的 -pie -Bsymbolic
+# 输出 ET_DYN，SkylineBoot 加载时统一加随机 slide。DEBUG 仍用非 PIE 的
+# kernel 代码模型，GDB 地址就是链接地址。
 ifeq ($(KARCH),x86_64)
     ifndef DEBUG
         # Release: PIE + KASLR
-        KCFLAGS += -fPIE
-        KLDFLAGS += -pie
+        override KCFLAGS += -fPIE -fno-plt $(if $(filter 1,$(KCC_IS_CLANG)),-mcmodel=kernel,-mcmodel=large)
+        override KLDFLAGS += -pie
         $(info ============================================)
-        $(info  BUILD: Release (KASLR enabled))
-        $(info  Flags: -fPIE -pie -mcmodel=kernel)
+        $(info  BUILD: Release (KASLR enabled, GCC large PIE))
+        $(info  Flags: -fPIE -fno-plt -mcmodel=$(if $(filter 1,$(KCC_IS_CLANG)),kernel,large) -pie)
         $(info  NOTE:  verify with 'readelf -r bin-$(KARCH)/$(OUTPUT) | grep 32S')
         $(info        (empty output = OK; nonempty = add -fno-plt))
         $(info ============================================)
@@ -107,32 +109,42 @@ endif
 #   阶段 2: unused-parameter (需 -Wextra 语义审计)
 #   阶段 3: null-* / writable-strings 等 (需 API 语义变更)
 #   每阶段独立 PR + 金样门禁, 不做一次性大爆炸。
+ifeq ($(KCC_IS_CLANG),1)
 override KCFLAGS += \
-    -Wall -Wextra \
-    -Wno-implicit-function-declaration \
     -Wno-c++11-narrowing \
-    -Wno-macro-redefined \
-    -Wno-missing-field-initializers \
     -Wno-missing-declarations \
-    -Wno-unknown-pragmas \
-    -Wno-address-of-packed-member \
     -Wno-null-pointer-arithmetic \
     -Wno-null-pointer-subtraction \
     -Wno-null-conversion \
     -Wno-null-arithmetic \
+    -Wno-incompatible-pointer-types-discards-qualifiers \
+    -Wno-writable-strings \
+    -fno-stack-check
+else
+override KCFLAGS += \
+    -Wno-narrowing \
+    -Wno-deprecated-declarations \
+    -fno-stack-check
+endif
+override KCFLAGS += \
+    -Wall -Wextra \
+    -Wno-implicit-function-declaration \
+    -Wno-macro-redefined \
+    -Wno-missing-field-initializers \
+    -Wno-unknown-pragmas \
+    -Wno-address-of-packed-member \
     -Wno-unused-parameter \
     -Wno-unused-value \
     -Wno-unused-function \
-    -Wno-incompatible-pointer-types-discards-qualifiers \
-    -Wno-writable-strings \
     -I$(SS_BUILD_DIR)/kernel/include \
     -I$(SS_BUILD_DIR)/ablib \
     -nostdinc \
     -ffreestanding \
-    -fno-stack-check \
     -fno-lto \
     -ffunction-sections \
     -fdata-sections \
+    -fno-asynchronous-unwind-tables \
+    -fno-unwind-tables \
     -O2 \
     -g3 \
     -fpermissive \
@@ -151,8 +163,8 @@ override KCPPFLAGS := \
     -fno-rtti \
     -fno-exceptions
 
-KCC += -std=gnu17
-KCXX += -isystem  -std=gnu++17
+override KCC += -std=gnu17
+override KCXX += -std=gnu++17
 
 ifeq ($(KARCH),x86_64)
     # Internal nasm flags that should not be changed by the user.
@@ -170,13 +182,19 @@ ifeq ($(KARCH),x86_64)
         override KCXX += \
             -target x86_64-unknown-none
     endif
+    ifdef DEBUG
+    override KCFLAGS += -mcmodel=kernel
+    else
+    ifeq ($(KCC_IS_CLANG),1)
+    override KCFLAGS += -mcmodel=kernel
+    endif
+    endif
     override KCFLAGS += \
         -m64 \
         -march=x86-64 \
         -mno-80387 \
         -mno-mmx \
         -mno-red-zone \
-        -mcmodel=kernel \
         -mno-sse \
         -mno-sse2 \
         -DNOT_COMPILE_X86MEM=$(NOT_COMPILE_X86MEM) \
@@ -478,12 +496,12 @@ KMOD_HEADERS := $(wildcard include/kmod/*.h) $(wildcard include/kmod/contracts/*
 # 模块编译 flags 与内核主 flags 刻意分离：内核用 -fPIE/-mcmodel=kernel，
 # 模块必须 -fno-pie/-mcmodel=large 才能保持"绝对地址 + 加载期回填"的模型。
 KMOD_CXXFLAGS := -std=gnu++17 -O2 -g \
-    -target x86_64-unknown-none \
     -fno-pic -fno-pie -mcmodel=large \
     -mno-red-zone -mno-sse -mno-sse2 -mno-80387 -mno-mmx \
     -fno-stack-protector -fno-stack-check -fno-lto \
     -fno-exceptions -fno-rtti -ffreestanding -nostdinc \
-    -Wno-c++20-designator \
+    -fno-asynchronous-unwind-tables -fno-unwind-tables \
+    $(if $(filter 1,$(KCXX_IS_CLANG)),-target x86_64-unknown-none -Wno-c++20-designator,-Wno-narrowing) \
     -I$(KMOD_ROOT)/kernel/include \
     -I$(KMOD_ROOT)/kernel/src \
     -I$(KMOD_ROOT)/lib/include \

@@ -40,6 +40,33 @@ struct __attribute__((packed)) elf32_phdr {
 static uint64_t align_down(uint64_t v, uint64_t a) { return v & ~(a - 1); }
 static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
+/* 启动期 KASLR 熵源：RDTSC、CPUID 与 CMOS/UEFI 时间；CPUID 报告
+ * RDRAND 时再混入硬件随机数。不依赖 libc 或内核 RNG。 */
+static uint64_t boot_entropy64(void) {
+    uint64_t v = platform_get_boot_time() * 0x9E3779B97F4A7C15ULL;
+    uint32_t lo = 0, hi = 0;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    v ^= ((uint64_t)hi << 32) | lo;
+
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) :: "memory");
+    v ^= ((uint64_t)ebx << 32) ^ ((uint64_t)ecx << 16) ^ edx;
+    if (ecx & (1u << 30)) {
+        for (int i = 0; i < 8; i++) {
+            uint64_t r = 0;
+            uint8_t ok = 0;
+            __asm__ __volatile__("rdrand %0\n\tsetc %1" : "=r"(r), "=qm"(ok) :: "cc");
+            if (ok) { v ^= r; break; }
+        }
+    }
+    v ^= v >> 30;
+    v *= 0xBF58476D1CE4E5B9ULL;
+    v ^= v >> 27;
+    v *= 0x94D049BB133111EBULL;
+    v ^= v >> 31;
+    return v;
+}
+
 static int read_exact(struct fs_file *f, uint64_t off, uint64_t len, void *dst) {
     if (off > f->size || len > f->size - off) return -1;
     if (!len) return 0;
@@ -99,9 +126,16 @@ int elf64_load_native(struct fs_file *file, int kaslr, struct loaded_kernel *out
     uint64_t slide = 0;
     int is_dyn = (eh.type == 3);
     if (is_dyn && kaslr) {
-        /* Keep slide deterministic (0) for now; relocation application still
-         * supports a non-zero slide when a random source is wired in. */
-        slide = 0;
+        /* 内核虚拟窗口 0xffffffff80000000..0xffffffffc0000000 内随机放置。
+         * 2 MiB 对齐满足大页约定，也留出 256 个槽位。 */
+        const uint64_t kaslr_align = 0x200000ULL;
+        const uint64_t kaslr_slots = 256ULL;
+        if (image_size > 0x20000000ULL - kaslr_align) {
+            slide = 0;
+        } else {
+            slide = (boot_entropy64() % kaslr_slots) * kaslr_align;
+            if (slide == 0) slide = kaslr_align;
+        }
     }
 
     uint64_t phys_base = boot_alloc(image_size, SKYBOOT_MEMMAP_KERNEL_AND_MODULES, 0);
@@ -154,9 +188,18 @@ int elf64_load_native(struct fs_file *file, int kaslr, struct loaded_kernel *out
                 uint64_t cnt = rela_sz / sizeof(struct elf64_rela);
                 for (uint64_t k = 0; k < cnt; k++) {
                     uint32_t type = (uint32_t)(ra[k].info & 0xffffffffu);
-                    if (type == 8) { /* R_X86_64_RELATIVE */
+                    uint32_t sym = (uint32_t)(ra[k].info >> 32);
+                    if (type == 8 || type == 1 || type == 6) {
+                        /* GNU ld -pie -Bsymbolic：本地符号常用 RELATIVE(8)，
+                         * 64 位绝对槽位用 R_X86_64_64(1)（sym=0 + addend），
+                         * GLOB_DAT(6) 同样是 sym=0。均按基址 + addend 处理。 */
+                        if (sym != 0) {
+                            boot_log("elf: WARNING: unhandled symbol reloc type %u sym %u\n",
+                                     type, sym);
+                            continue;
+                        }
                         if (ra[k].offset < link_base || ra[k].offset - link_base + 8 > image_size) {
-                            boot_log("elf: relative reloc out of range\n");
+                            boot_log("elf: reloc out of range\n");
                             return -1;
                         }
                         uint64_t *slot = (uint64_t *)phys_to_ptr(phys_base + (ra[k].offset - link_base));

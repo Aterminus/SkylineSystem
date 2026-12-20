@@ -252,7 +252,7 @@ typedef struct kmod_manifest {
     int32_t (*drain)(void);         /* 返回剩余 in-flight 数；0 = 已排空 */
     uint32_t init_budget_ms;        /* 看门狗预算；0 = 用内核默认 */
     uint32_t quiesce_budget_ms;     /* 静默/排空预算；0 = 用内核默认 */
-    const char *const *requires;    /* 声明的私有契约需求（审计用，内核不解释） */
+    const char *const *contract_requires;    /* 声明的私有契约需求（审计用，内核不解释） */
     uint32_t n_requires;
     const char *const *provides;    /* 声明的私有契约提供（审计用） */
     uint32_t n_provides;

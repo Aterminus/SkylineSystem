@@ -16,6 +16,7 @@ PHDRS
     text            PT_LOAD;
     rodata          PT_LOAD;
     data            PT_LOAD;
+    dynamic         PT_DYNAMIC FLAGS(6);
 }
 
 SECTIONS
@@ -51,6 +52,8 @@ SECTIONS
 
     .rodata : {
         *(.rodata .rodata.*)
+        /* GCC -mcmodel=large 会把大只读对象放进 .lrodata */
+        *(.lrodata .lrodata.*)
     } :rodata
 
     /* Add a .note.gnu.build-id output section in case a build ID flag is added to the */
@@ -75,8 +78,14 @@ SECTIONS
 
     ld_data_start = .;
 
+    .dynamic : {
+        *(.dynamic)
+    } :data :dynamic
+
     .data : {
         *(.data .data.*)
+        /* GCC -mcmodel=large 的大对象数据节 */
+        *(.ldata .ldata.*)
         /* 内建组件 (kmod builtin component)：每个组件的 .in/.out 条目落在
            .kbuiltin.in.<ID>/.kbuiltin.out.<ID>；描述符表由 BEGIN/END 宏登记，
            段内 BEGIN/END 哨兵界定条目范围（见 include/kmod/kmod_component.h）。 */
@@ -102,6 +111,9 @@ SECTIONS
     /* above this. */
     .bss : {
         *(.bss .bss.*)
+        /* GCC -mcmodel=large 的大 BSS 节；必须落在 ld_data_end 之内，
+           否则 VMM::Init 切换页表后不会映射这些页。 */
+        *(.lbss .lbss.*)
         *(COMMON)
     } :data
 
@@ -112,5 +124,6 @@ SECTIONS
         *(.eh_frame*)
         *(.note .note.*)
         *(.comment)
+        *(.interp)
     }
 }

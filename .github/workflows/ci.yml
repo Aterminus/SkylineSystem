@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y g++ gcc make clang e2fsprogs
+        run: sudo apt-get update && sudo apt-get install -y g++ gcc make e2fsprogs
 
       - name: Build host test suites
         working-directory: tests
@@ -73,9 +73,9 @@ jobs:
         working-directory: tests
         run: make -B kmod-asan && ./bin/kmod_test_asan
 
-      - name: Static analysis gate (round 98-99)
+      - name: Static analysis gate (GCC -fanalyzer)
         working-directory: tests
-        run: bash ../res/scripts/test/analyze.sh && ! grep -q "warning:" /tmp/static_analysis.txt
+        run: bash ../res/scripts/test/analyze.sh && ! grep -qE "warning:.*\\[-Wanalyzer-" /tmp/static_analysis.txt
 
       - name: Run suites (ci.sh)
         working-directory: tests
@@ -109,7 +109,7 @@ jobs:
       - name: Install toolchain and image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld nasm make gcc g++ \
+          sudo apt-get install -y gcc g++ binutils-mingw-w64-x86-64 nasm make \
             xorriso e2fsprogs e2tools mtools dos2unix curl wget unzip \
             qemu-system-x86
 

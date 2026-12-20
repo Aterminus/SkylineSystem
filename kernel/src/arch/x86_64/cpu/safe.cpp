@@ -16,6 +16,16 @@ void enable_smep_smap() {
     cpuid(7,0,&eax, &ebx, &ecx, &edx);
     cpu_t *cpu = this_cpu();
     uint64_t cr4 = 0;
+
+    /* CR0.WP：内核态同样遵守页表只读位，配合 VMM::Init 的 .text/.rodata
+       只读保护，防止内核漏洞直接改写代码段或只读常量。 */
+    {
+        uint64_t cr0 = 0;
+        asm volatile("mov %%cr0, %0" : "=r"(cr0) : : "memory");
+        cr0 |= (1ULL << 16);
+        asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
+    }
+
     if (ebx & (1 << 7)) { // SMEP
         asm volatile("mov %%cr4, %0" :"=r"(cr4) : : "memory");
         asm volatile("mov %0, %%cr4" : : "r"(cr4 | (1 << 20)) : "memory");
@@ -28,6 +38,12 @@ void enable_smep_smap() {
         g_smap_enabled = true;
         /* Clear any stale RFLAGS.AC left by firmware/bootloader. */
         asm volatile("clac" ::: "memory");
+    }
+    /* UMIP (CPUID.07H:ECX[2])：禁止用户态执行 SGDT/SIDT/SLDT/STR/SMSW，
+       防止通过泄露内核 GDT/IDT 地址辅助绕过 KASLR。 */
+    if (ecx & (1u << 2)) {
+        asm volatile("mov %%cr4, %0" : "=r"(cr4) : : "memory");
+        asm volatile("mov %0, %%cr4" : : "r"(cr4 | (1u << 11)) : "memory");
     }
 
     /* 修复(B25/W^X): 启用 NX —— CPUID 0x80000001 EDX bit 20, EFER.NXE = bit 11。
@@ -51,8 +67,9 @@ int has_rdrand(void) {
 
 uint64_t rdrand64_retry(int retries) {
     uint64_t val;
-    int ok;
-    for (int i = 0; i < retries; i++) {
+    uint8_t ok;
+    int i;
+    for (i = 0; i < retries; i++) {
         __asm__ volatile(
             "rdrand %0\n\t"
             "setc %1"
@@ -62,6 +79,7 @@ uint64_t rdrand64_retry(int retries) {
         );
         if (ok) return val;
     }
+    (void)i;
     return 0; // 失败返回 0
 }
 

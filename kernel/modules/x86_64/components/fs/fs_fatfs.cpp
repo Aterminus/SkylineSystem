@@ -97,6 +97,28 @@ bool g_fatfs_registered = false;
 
 } /* namespace */
 
+KCOMPONENT_EXPORT_RAW(fs_fatfs, identify_fat, "_Z11IdentifyFat9VsDevTypejjb",
+    &IdentifyFat, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, dir_mk, "_Z12fatfs_dir_mkPKc",
+    &fatfs_dir_mk, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, dir_open, "_Z14fatfs_dir_openP9SkyFatDirPKc",
+    &fatfs_dir_open, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, dir_next, "_Z14fatfs_dir_nextP9SkyFatDir",
+    &fatfs_dir_next, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, dir_close, "_Z15fatfs_dir_closeP9SkyFatDir",
+    &fatfs_dir_close, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, stat_path, "_Z10fatfs_statPKcP10SkyFatStat",
+    &fatfs_stat, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, truncate_path, "_Z14fatfs_truncatePKcj",
+    &fatfs_truncate, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, unlink_path, "_Z12fatfs_unlinkPKc",
+    &fatfs_unlink, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, rmdir_path, "_Z11fatfs_rmdirPKc",
+    &fatfs_rmdir, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, rename_path, "_Z12fatfs_renamePKcS0_",
+    &fatfs_rename, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, utime_path, "_Z11fatfs_utimePKcmm",
+    &fatfs_utime, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
 KCOMPONENT_EXPORT_CONTRACT(fs_fatfs, KMOD_CONTRACT_FS_FATFS_V1, g_fatfs_ops, 1)
 
 /* ==================================================================== */

@@ -207,6 +207,28 @@ static void comp_fs_ext4_exit(void)
     g_ext4_registered = false;
 }
 
+KCOMPONENT_EXPORT_RAW(fs_ext4, stat_path, "_Z9ext4_statPKcP11SkyExt4Stati",
+    &ext4_stat, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, truncate_path, "_Z13ext4_truncatePKcm",
+    &ext4_truncate, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, unlink_path, "_Z11ext4_unlinkPKc",
+    &ext4_unlink, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, rmdir_path, "_Z10ext4_rmdirPKc",
+    &ext4_rmdir, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, rename_path, "_Z11ext4_renamePKcS0_",
+    &ext4_rename, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, link_path, "_Z9ext4_linkPKcS0_",
+    &ext4_link, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, symlink_path, "_Z12ext4_symlinkPKcS0_",
+    &ext4_symlink, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, readlink_path, "_Z13ext4_readlinkPKcPcmPm",
+    &ext4_readlink, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, chmod_path, "_Z10ext4_chmodPKcj",
+    &ext4_chmod, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, chown_path, "_Z10ext4_chownPKcjj",
+    &ext4_chown, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_ext4, utimens_path, "_Z12ext4_utimensPKcmm",
+    &ext4_utimens, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
 KCOMPONENT_EXPORT_RAW(fs_ext4, identify_extx,
     "_Z12IdentifyExtx9VsDevTypejjb", &IdentifyExtx, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
 KCOMPONENT_END(fs_ext4)

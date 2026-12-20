@@ -1286,8 +1286,9 @@ namespace VMM {
         if (likely(parent->vma_head)) {
             VMM::VMA::SetStart(pm, parent->vma_head->start, 0);
             vma_region_t *r = parent->vma_head;
+            const uint64_t user_ceiling = (uint64_t)hhdm_offset;
             do {
-                if (r->start >= (uint64_t)HIGHER_HALF(0)) { r = r->next; continue; }
+                if (r->start >= user_ceiling) { r = r->next; continue; }
                 uint64_t v = r->start, mapped = 0;
                 bool share_failed = false;   /* OOM 时中止 fork */
                 while (mapped < r->page_count) {
@@ -1368,7 +1369,7 @@ namespace VMM {
             while (r != pm->vma_head) {
                 vma_region_t *next = r->next;
                 if (likely(next != pm->vma_head)) PREFETCH_RH(next);
-                if (r->start < (uint64_t)HIGHER_HALF(0)) {
+                if (r->start < (uint64_t)hhdm_offset) {
                     uint64_t v = r->start, end = v + r->page_count * PAGE_SIZE;
                     if (r->flags & VMM_SHARED_BIT) FreeSharedRegion(pm, v, end);
                     else                            FreeOwnedRegion(pm, v, end);

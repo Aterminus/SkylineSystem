@@ -8,7 +8,7 @@
 # 仍是花括号初始化), 结果所有宿主测试编不过, CI 第一步 build 就挂。
 # 这里按顺序探测, 取第一个能编 <mutex> 的; 全都不行才退回 g++ (保留原错误)。
 CXX_PROBE := /tmp/sky_cxx_probe
-CXX := $(shell for c in g++ g++-14 g++-13 clang++-18 clang++; do \
+CXX := $(shell for c in g++ g++-15 g++-14 g++-13 g++-12; do \
 	command -v $$c >/dev/null 2>&1 || continue; \
 	printf '#include <mutex>\n#include <thread>\nint main(){}\n' > $(CXX_PROBE).cpp; \
 	if $$c -std=gnu++17 -pthread $(CXX_PROBE).cpp -o $(CXX_PROBE).out >/dev/null 2>&1; then echo $$c; break; fi; \

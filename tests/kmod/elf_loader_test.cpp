@@ -270,7 +270,7 @@ int32_t test_positive_a()
     KCHECK_EQ_U64(man.required_caps, KMOD_CAP_MEM_ALLOC);
     // 注意：Inspect 读的是文件里的原始清单（未重定位），函数指针字段是 0，
     // 真正的 init/exit 地址要等 LoadImage 重定位后才有效（下方断言）。
-    KCHECK(man.n_requires == 0u && man.requires == nullptr);
+    KCHECK(man.n_requires == 0u && man.contract_requires == nullptr);
     KCHECK(man.n_provides == 0u && man.provides == nullptr);
     KCHECK_EQ(KmodElfValidateManifest(&man, err, sizeof(err)), KMOD_OK);
     if (!live_ok("inspect fixture_a"))

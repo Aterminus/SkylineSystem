@@ -6,20 +6,23 @@ MAKEFLAGS += -rR
 
 ROOT ?= $(abspath ..)
 BUILD ?= build
-CLANG ?= clang
-LDLLD ?= ld.lld
-LLDLLD ?= $(shell command -v lld-link-18 || command -v lld-link)
-OBJCOPY ?= $(shell command -v llvm-objcopy-18 || command -v llvm-objcopy)
+CC := gcc
+LD := ld
+# 生成 UEFI PE/COFF 需要 GNU binutils 的 mingw-w64 目标链接器。
+MINGW_LD := x86_64-w64-mingw32-ld
+OBJCOPY := objcopy
 NASM ?= nasm
 
-CLANG_INC := -nostdinc -isystem $(shell $(CLANG) -print-resource-dir)/include
+GCC_INC := -nostdinc -isystem $(shell $(CC) -print-file-name=include)
 COMMON_INC := -I$(ROOT)/boot/include -I$(ROOT)/kernel/include
 CFLAGS_COMMON := -ffreestanding -O2 -fno-builtin -fno-stack-protector \
 	-fno-pic -fno-pie -fno-asynchronous-unwind-tables -fno-unwind-tables \
-	-mno-mmx -mno-sse -mno-sse2 -mno-80387 -Wall -Wextra -MMD -MP
-CFLAGS32 := $(CFLAGS_COMMON) --target=i386-elf -m32
-CFLAGS64 := $(CFLAGS_COMMON) --target=x86_64-unknown-windows -mno-red-zone \
-	-mno-stack-arg-probe
+	-fcf-protection=none -mno-mmx -mno-sse -mno-sse2 -mno-80387 \
+	-Wall -Wextra -Wno-unused-parameter -MMD -MP
+CFLAGS32 := $(CFLAGS_COMMON) -m32
+# GCC 在非 Windows 目标上通过 -mabi=ms 生成 Microsoft x64 调用约定，
+# 才能与 UEFI 固件和 boot/uefi/helpers.asm 的 win64 代码互操作。
+CFLAGS64 := $(CFLAGS_COMMON) -m64 -mabi=ms -mno-red-zone
 
 COMMON_SRCS := util.c font_data.c console.c memory.c fs.c config.c elf.c paging.c acpi.c ap.c multiboot.c handoff.c
 COMMON_OBJS32 := $(patsubst %.c,$(BUILD)/b32/%.o,$(COMMON_SRCS))
@@ -41,18 +44,18 @@ $(BUILD)/mb_stub.bin: $(ROOT)/boot/uefi/mb_stub.asm | $(BUILD)
 	$(NASM) -f bin $< -o $@
 
 $(BUILD)/b32/%.o: $(ROOT)/boot/common/%.c | $(BUILD)
-	$(CLANG) $(CFLAGS32) $(CLANG_INC) $(COMMON_INC) -c $< -o $@
+	$(CC) $(CFLAGS32) $(GCC_INC) $(COMMON_INC) -c $< -o $@
 
 $(BUILD)/b64/%.o: $(ROOT)/boot/common/%.c | $(BUILD)
-	$(CLANG) $(CFLAGS64) $(CLANG_INC) $(COMMON_INC) -c $< -o $@
+	$(CC) $(CFLAGS64) $(GCC_INC) $(COMMON_INC) -c $< -o $@
 
 -include $(wildcard $(BUILD)/b32/*.d $(BUILD)/b64/*.d)
 
 $(BUILD)/b32/platform_bios.o: $(ROOT)/boot/bios/platform_bios.c | $(BUILD)
-	$(CLANG) $(CFLAGS32) $(CLANG_INC) $(COMMON_INC) -c $< -o $@
+	$(CC) $(CFLAGS32) $(GCC_INC) $(COMMON_INC) -c $< -o $@
 
 $(BUILD)/b64/platform_uefi.o: $(ROOT)/boot/uefi/platform_uefi.c | $(BUILD)
-	$(CLANG) $(CFLAGS64) $(CLANG_INC) $(COMMON_INC) -c $< -o $@
+	$(CC) $(CFLAGS64) $(GCC_INC) $(COMMON_INC) -c $< -o $@
 
 $(BUILD)/b32/start32.o: $(ROOT)/boot/bios/start32.asm | $(BUILD)
 	$(NASM) -f elf32 $< -o $@
@@ -73,7 +76,7 @@ $(BUILD)/stage2_head.bin: $(ROOT)/boot/bios/stage2_head.asm | $(BUILD)
 	$(NASM) -f bin $< -o $@
 
 $(BUILD)/bios_loader.elf: $(COMMON_OBJS32) $(BIOS_OBJS) $(ROOT)/boot/bios/linker.ld | $(BUILD)
-	$(LDLLD) -m elf_i386 -T $(ROOT)/boot/bios/linker.ld --gc-sections -nostdlib -o $@ $(COMMON_OBJS32) $(BIOS_OBJS)
+	$(LD) -m elf_i386 -T $(ROOT)/boot/bios/linker.ld --gc-sections -nostdlib -o $@ $(COMMON_OBJS32) $(BIOS_OBJS)
 
 $(BUILD)/bios_loader.bin: $(BUILD)/bios_loader.elf | $(BUILD)
 	$(OBJCOPY) -O binary $< $@
@@ -88,8 +91,8 @@ $(BUILD)/skyboot-bios.bin: $(BUILD)/stage1.bin $(BUILD)/stage2.bin | $(BUILD)
 	cat $(BUILD)/stage2.bin >> $@
 
 $(BUILD)/BOOTX64.EFI: $(COMMON_OBJS64) $(BUILD)/b64/platform_uefi.o $(BUILD)/b64/helpers.o $(BUILD)/b64/ap_embed_uefi.o | $(BUILD)
-	$(LLDLLD) -subsystem:efi_application -entry:efi_main -nodefaultlib -base:0x10000000 \
-		-machine:x64 -out:$@ $(UEFI_OBJS)
+	$(MINGW_LD) -m i386pep --subsystem 10 --entry efi_main --image-base 0x10000000 \
+		-o $@ $(UEFI_OBJS)
 
 bios: $(BUILD)/skyboot-bios.bin
 uefi: $(BUILD)/BOOTX64.EFI

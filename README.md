@@ -285,8 +285,9 @@ OOM；低内存模式优先 DOOM，桌面应用延迟/独立启动。详见
   （2 MB CoW 整页复制；1 GB 页可分裂到 2 MB）、VMA、批量 TLB shootdown、W^X。
 - PMM：位图帧分配器 + 每 CPU 页缓存；内核堆 SLUB/SLAB（每 CPU magazine + 双重释放检测）。
 - 用户态分配器：epoch-QSBR 延迟回收。
-- 加固：bootloader 提供 KASLR slide、SMEP、SMAP、EFER.NXE、独立地址空间、
-  引用计数共享内存授权、用户态 W^X。
+- 加固：bootloader 随机选择 2 MiB 对齐的 KASLR slide，加载期处理 ELF64 相对重定位；
+  内核开启 SMEP、SMAP、EFER.NXE、CR0.WP，CPUID 支持时开 CR4.UMIP，
+  保留独立地址空间、引用计数共享内存授权和用户态 W^X。
 
 ### 3.4 I/O、文件系统与网络
 
@@ -299,7 +300,9 @@ OOM；低内存模式优先 DOOM，桌面应用延迟/独立启动。详见
 
 ### 3.5 工具链与构建
 
-- Freestanding C/C++，Clang target `x86_64-unknown-none` + `ld.lld`；传统 Makefile。
+- Freestanding C/C++，GCC/GNU binutils 工具链（`gcc`/`g++`/`ld`）；Release 内核用
+  `-fPIE -fno-plt -mcmodel=large -pie` 配合 SkylineBoot 的 KASLR；传统 Makefile。
+- 引导器源码用 `gcc`、GNU `ld`、`objcopy`、`x86_64-w64-mingw32-ld` 和 `nasm` 编译。
 - 内核使用 `-Wall -Wextra`；用户态 `lib/` 使用 `-Wall -Wextra -Werror`。
 - 单一 SkylineBoot 镜像（BIOS + UEFI + Multiboot1/2），同时可生成 HDD 镜像；`.ko` 由独立 `modules` 目标构建，
   默认不进入内核链接。
@@ -432,15 +435,15 @@ KMOD_MANIFEST("vendor.demo.me", "1.0.0", KMOD_TIER_DYN,
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git make curl clang lld nasm xorriso \
-    qemu-system-x86 qemu-utils e2fsprogs mtools e2tools dos2unix ovmf
+sudo apt-get install -y git make curl gcc g++ gcc-multilib binutils-mingw-w64-x86-64 \
+    nasm xorriso qemu-system-x86 qemu-utils e2fsprogs mtools e2tools dos2unix ovmf
 ```
 
-> 只需 x86_64 宿主；内核默认工具链为 `clang` / `clang++` / `ld.lld`
-> （可在命令行覆盖 `KCC=`/`KCXX=`/`KLD=`）。lwIP/flanterm 等第三方
+> 只需 x86_64 宿主；内核、模块、引导器和宿主测试的默认工具链是 GCC 与 GNU binutils
+> （`gcc` / `g++` / `ld`，可在命令行覆盖 `KCC=`/`KCXX=`/`KLD=`）。lwIP/flanterm 等第三方
 > 源码已 vendored 在仓库内；引导器由仓库内的 `boot/` 源码（SkylineBoot）直接编译，
-> 不再下载任何预编译引导器。构建 BIOS/UEFI 引导器需要 `nasm`、`clang`、`lld-link`
-> （LLVM 18+），把 `boot/build/` 产出打入 ISO/HDD；`make run` 另需系统安装 OVMF
+> 不再下载任何预编译引导器。构建 BIOS/UEFI 引导器需要 `gcc`、`nasm`、GNU `ld`、
+> `objcopy` 和 `x86_64-w64-mingw32-ld`，把 `boot/build/` 产出打入 ISO/HDD；`make run` 另需系统安装 OVMF
 > （`/usr/share/OVMF/OVMF_CODE_4M.fd` 等，可用 `OVMF_CODE`/`OVMF_VARS` 覆盖）。
 > `kernel/get-deps` 保留为兼容入口：它只校验 vendored 依赖是否齐全。
 

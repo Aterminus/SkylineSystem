@@ -40,4 +40,13 @@ KCOMPONENT_EXPORT_SYSCALL_LOCAL(syscall_proc, 19u, sys_kill)
    kernel/include/arch/x86_64/schedule/syscall.h + 用户 syscalln.h。 */
 KCOMPONENT_EXPORT_SYSCALL_LOCAL(syscall_proc, 31u, sys_child_event)
 
+/* SSFL 的 execve 兼容路径需要模块级调用既有 ELF 装载器与启动函数；
+ * 仅导出原符号，不新增系统调用槽位或内核机制。 */
+KCOMPONENT_EXPORT_RAW(syscall_proc, sys_load_raw,
+    "_Z8sys_loadmmmmmmP15syscall_frame_t", &sys_load, 0u, 1u,
+    KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(syscall_proc, sys_launch_raw,
+    "_Z10sys_launchmmmmmmP15syscall_frame_t", &sys_launch, 0u, 1u,
+    KMOD_SYM_FUNC, 0u, 0u);
+
 KCOMPONENT_END(syscall_proc)

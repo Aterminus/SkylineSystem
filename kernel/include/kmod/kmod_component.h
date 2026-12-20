@@ -81,7 +81,7 @@ typedef struct kmod_builtin_raw {
         .drain = (drain_fn_),                                                        \
         .init_budget_ms = (uint32_t)(init_budget_),                                  \
         .quiesce_budget_ms = (uint32_t)(quiesce_budget_),                            \
-        .requires = 0, .n_requires = 0, .provides = 0, .n_provides = 0 };            \
+        .contract_requires = 0, .n_requires = 0, .provides = 0, .n_provides = 0 };            \
     __attribute__((used, section(KMOD_COMP_SEC_IN(ID)), aligned(8)))                 \
     static uint64_t __kcomp_in_begin_##ID = KMOD_BUILTIN_BEGIN_MAGIC;          \
     __attribute__((used, section(KMOD_COMP_SEC_OUT(ID)), aligned(8)))                \

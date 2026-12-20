@@ -208,7 +208,7 @@ extern "C" {
         .drain = (drain_fn_),                                                   \
         .init_budget_ms = (uint32_t)(init_budget_),                             \
         .quiesce_budget_ms = (uint32_t)(quiesce_budget_),                       \
-        .requires = 0, .n_requires = 0, .provides = 0, .n_provides = 0 };
+        .contract_requires = 0, .n_requires = 0, .provides = 0, .n_provides = 0 };
 
 /* 常用简写 */
 #define KMOD_MANIFEST(nm_, ver_, tier_, flags_, req_caps_, init_fn_, exit_fn_) \

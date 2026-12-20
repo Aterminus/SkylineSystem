@@ -82,9 +82,10 @@ static int read_file_all(struct fs_file *f, void *dst) {
 static void boot_native(struct boot_entry *e, struct fs_vol *vol) {
     struct loaded_kernel lk;
     if (elf64_load_native(&g_kfile, e->kaslr, &lk) != 0) boot_fail("ELF64 kernel load failed");
-    boot_log("boot: kernel loaded entry=0x%llx virt_base=0x%llx phys=0x%llx size=%lu\n",
+    boot_log("boot: kernel loaded entry=0x%llx virt_base=0x%llx phys=0x%llx size=%lu slide=0x%llx\n",
              (unsigned long long)lk.entry, (unsigned long long)lk.virt_base,
-             (unsigned long long)lk.phys_base, (unsigned long)lk.image_size);
+             (unsigned long long)lk.phys_base, (unsigned long)lk.image_size,
+             (unsigned long long)lk.slide);
 
     int mod_total = 0;
     for (int i = 0; i < e->module_count && i < MAX_MODULES; i++) {
