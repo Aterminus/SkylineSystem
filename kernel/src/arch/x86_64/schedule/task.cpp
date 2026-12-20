@@ -1146,6 +1146,7 @@ namespace Schedule {
         proc->refcount = 1;                     /* 子进程表引用 */
         proc->id = atomic_add_fetch_8(&sched_pid,1,ATOMIC_RELAXED); proc->parent = parent;
         proc->IsTrusted = parent->IsTrusted;   // 修复: 原实现漏设, memset 后恒为 false
+        proc->eco = parent->eco;                /* 进程描述符 eco 编号随 fork 继承 */
         proc->pagemap = VMM::Fork(parent->pagemap);
         if (!proc->pagemap) { kfree(proc); return nullptr; }
         proc->FDMan = (fd_manager_t*)kmalloc(sizeof(fd_manager_t));

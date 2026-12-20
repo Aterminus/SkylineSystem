@@ -123,14 +123,18 @@ void KmodEpochExit(const char *name);
 /* ------------------------------------------------------------------ */
 /* syscall 固定入口挂钩（Tier0 dispatch 调用；见 syscall.cpp）          */
 /* ------------------------------------------------------------------ */
-typedef uint64_t (*kmod_syscall_fn)(uint64_t a0, uint64_t a1, uint64_t a2,
-                                    uint64_t a3, uint64_t a4, uint64_t a5,
-                                    void *frame);
-
 /* 固定入口在槽位上是"治理哨兵"时调用的唯一入口；frame 为 syscall_frame_t* */
 uint64_t KmodSyscallEntry(void *frame);
 /* Tier0 dispatch 用：返回哨兵指针，用于和 syscall_lists[slot] 比较 */
 void *KmodSyscallSentinel(void);
+
+/* 生态编号（eco）路由：proc_t::eco 为 0 时走 syscall_lists[]；非 0 时
+ * 由模块在 init 阶段通过 KmodEcoRegister 绑定的分发器处理原始 syscall 帧。
+ * eco=1 由 SSFL 注册为 Linux 兼容索引。 */
+int32_t KmodEcoRegister(uint32_t eco, const char *module_name,
+                        kmod_syscall_fn fn);
+int32_t KmodEcoAvailable(uint32_t eco);
+uint64_t KmodEcoDispatch(uint32_t eco, void *frame);
 
 /* SYSCALL_KMOD_INFO 的用户态快照布局（固定契约，只读） */
 typedef struct kmod_sysinfo_record {

@@ -137,6 +137,9 @@ typedef struct proc_t {
     fd_manager_t *FDMan;
     volatile int32_t exiting;
     bool IsTrusted;
+    /* 系统调用生态编号：0 = Skyline 原生系统调用表索引；1 = Linux 兼容索引。
+       默认 0，fork 与 sys_load 创建的子进程继承父进程；由 SYSCALL_ECO(33) 切换。 */
+    uint32_t eco;
     /* 引用计数 —— 根治 exiting 的 check-then-act。
        计数语义: 1 = 进程表引用; 每持指针跨锁/跨上下文的路径
        proc_get/proc_put 配对 (children 遍历、kill 对端、waitpid)。

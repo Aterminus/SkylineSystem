@@ -27,6 +27,7 @@ extern "C" {
 #define SYS_GETRANDOM           20
 #define SYS_DBGSOUT             24
 #define SYS_DEV_GETINFO         25
+#define SYS_ECO                 33
 
 typedef struct SysInfo {
 
@@ -106,6 +107,8 @@ uint64_t sys_gettid();
 uint64_t sys_sysinfo(uint64_t ARG);
 uint64_t sys_yield();
 uint64_t sys_thread_launch(uint64_t entry, uint64_t hint);
+uint64_t sys_eco_get(void);
+uint64_t sys_eco_set(uint64_t eco);
 
 #ifdef __cplusplus
 }

@@ -978,6 +978,74 @@ int32_t test_seats(void)
 }
 
 /* ================================================================== */
+/* 8) eco 编号分发器注册/分派/撤销                                      */
+/* ================================================================== */
+uint64_t eco_test_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                          uint64_t a4, uint64_t a5, void *frame)
+{
+    const TestFrame *f = reinterpret_cast<const TestFrame *>(frame);
+    if (!f)
+        return 0u;
+    return 0xEC00000000000000ull | ((f->r[14] & 0xFFull) << 0) |
+           ((a0 & 0xFFull) << 8) | ((a1 & 0xFFull) << 16) |
+           ((a2 & 0xFFull) << 24) | ((a3 & 0xFFull) << 32) |
+           ((a4 & 0xFFull) << 40) | ((a5 & 0xFFull) << 48);
+}
+
+int32_t test_eco_registry(void)
+{
+    reset_all();
+    const uint64_t kEcoEnosys =
+        static_cast<uint64_t>(static_cast<int64_t>(-38));
+    kmod_module_t *m = new_module(0, "test.ssfl.eco", KMOD_CAP_SYSCALL_IMPL);
+    kmod_module_t *nocap = new_module(1, "test.nocap.eco", 0ull);
+    kmod_module_t *m2 = new_module(2, "test.other.eco", KMOD_CAP_SYSCALL_IMPL);
+    KCHECK(m && nocap && m2);
+
+    KCHECK_EQ(KmodEcoRegister(0u, m->name, eco_test_handler),
+              (int32_t)KMOD_ERR_INVAL);
+    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_MAX, m->name, eco_test_handler),
+              (int32_t)KMOD_ERR_INVAL);
+    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, m->name, nullptr),
+              (int32_t)KMOD_ERR_INVAL);
+    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, "test.missing.eco",
+                              eco_test_handler),
+              (int32_t)KMOD_ERR_NOTFOUND);
+    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, nocap->name, eco_test_handler),
+              (int32_t)KMOD_ERR_CAP);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_NATIVE), 1);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 0);
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, nullptr), kEcoEnosys);
+
+    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, m->name, eco_test_handler),
+              (int32_t)KMOD_OK);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 1);
+    KCHECK_EQ(KmodEcoAvailable(9u), 0);
+    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, m2->name, eco_test_handler),
+              (int32_t)KMOD_ERR_EXISTS);
+
+    TestFrame f;
+    frame_reset(&f);
+    f.r[14] = 0x27u;
+    f.r[8] = 0x11u;
+    f.r[9] = 0x22u;
+    f.r[12] = 0x33u;
+    f.r[5] = 0x44u;
+    f.r[7] = 0x55u;
+    f.r[6] = 0x66u;
+    uint64_t r = KmodEcoDispatch(KMOD_ECO_LINUX, &f);
+    KCHECK_EQ_U64(r, 0xEC66554433221127ull);
+    KCHECK_EQ(KmodSyscallSlot(33u) != nullptr ? 1 : 0, 1);
+    KCHECK(KmodSyscallSlot(33u)->fn != nullptr);
+
+    KmodEcoUnregisterModule(m);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 0);
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, &f), kEcoEnosys);
+    KmodEcoUnregisterModule(m); /* 重复撤销幂等 */
+    return 0;
+}
+
+/* ================================================================== */
 /* 入口                                                                */
 /* ================================================================== */
 int32_t run_one(int32_t (*fn)(void), const char *name)
@@ -1010,6 +1078,9 @@ extern "C" int32_t test_syscall_run(void)
     if (rc != 0)
         return rc;
     rc = run_one(test_builtin_fixed_registration, "builtin-fixed");
+    if (rc != 0)
+        return rc;
+    rc = run_one(test_eco_registry, "eco-registry");
     if (rc != 0)
         return rc;
     rc = run_one(test_seats, "seats");

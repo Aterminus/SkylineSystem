@@ -9,6 +9,7 @@
 #include <arch/x86_64/vmm/vmm.h>
 #include <arch/x86_64/schedule/syscalln.h>
 #include <klib/stallwatch.h>
+#include <kmod/kmod.h>
 
 extern volatile bool IsPM5LVL;
 
@@ -76,16 +77,6 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
     const uint64_t sys_nr = frame->rax;
     const uint64_t sys_t0 = syscall_rdtsc();
 
-    if (frame->rax >= 512 || syscall_lists[frame->rax] == nullptr) {
-        stall_set_kernel_busy(0);
-        frame->rax = -ENOSYS;
-        syscall_report_slow(sys_nr, sys_t0);
-        /* 退出前消费同核唤醒抢占请求（mutex/timer 已把 need_resched
-         * 置位），否则要等下一个 timer tick 才切走。 */
-        Schedule::CheckPreempt(nullptr);
-        return;
-    }
-
     /* 用户 RCX 会由 sysret 直接装入 RIP：非规范或内核区的返回地址会在 CPL0
        触发 #GP，最终 hcf。合法程序不会构造这种值，按用户态 #GP 处理：
        直接终止当前进程（等价于 SIGSEGV），而不是把整机拖去停机。 */
@@ -103,6 +94,29 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
             Schedule::Exit(-1);
             return;
         }
+    }
+
+    /* 进程描述符里的 eco 编号选择系统调用表：
+       0 = Skyline 原生调用表（syscall_lists[] 固定/动态槽治理分派）；
+       非 0 = 模块注册的兼容索引分发器（1 = SSFL Linux 兼容索引）。 */
+    proc_t *cur_proc = Schedule::this_proc();
+    const uint32_t eco = cur_proc ? cur_proc->eco : 0u;
+    if (eco != 0u) {
+        frame->rax = KmodEcoDispatch(eco, frame);
+        stall_set_kernel_busy(0);
+        syscall_report_slow(sys_nr, sys_t0);
+        /* 退出前消费同核唤醒抢占请求（mutex/timer 已把 need_resched
+         * 置位），否则要等下一个 timer tick 才切走。 */
+        Schedule::CheckPreempt(nullptr);
+        return;
+    }
+
+    if (frame->rax >= 512 || syscall_lists[frame->rax] == nullptr) {
+        stall_set_kernel_busy(0);
+        frame->rax = -ENOSYS;
+        syscall_report_slow(sys_nr, sys_t0);
+        Schedule::CheckPreempt(nullptr);
+        return;
     }
 
     auto func = syscall_lists[frame->rax];

@@ -122,6 +122,7 @@ KMOD_KEXPORT(KmodLog, KMOD_CONTRACT_KERNEL_LOG, 1u, KMOD_SYM_FUNC);
 
 KMOD_KEXPORT(KmodEpochEnter, KMOD_CONTRACT_KERNEL_EPOCH, 1u, KMOD_SYM_FUNC);
 KMOD_KEXPORT(KmodEpochExit, KMOD_CONTRACT_KERNEL_EPOCH, 1u, KMOD_SYM_FUNC);
+KMOD_KEXPORT(KmodEcoRegister, KMOD_CONTRACT_KERNEL_ECO, 1u, KMOD_SYM_FUNC);
 
 KMOD_KEXPORT(memcpy, KMOD_CONTRACT_KERNEL_LIBC_V1, 1u, KMOD_SYM_FUNC);
 KMOD_KEXPORT(memset, KMOD_CONTRACT_KERNEL_LIBC_V1, 1u, KMOD_SYM_FUNC);
@@ -280,6 +281,8 @@ kmod_export_t g_host_kout[] = {
                       host_epoch_enter, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u),
     KMOD_EXPORT_ENTRY("KmodEpochExit", KMOD_CONTRACT_KERNEL_EPOCH,
                       host_epoch_exit, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u),
+    KMOD_EXPORT_ENTRY("KmodEcoRegister", KMOD_CONTRACT_KERNEL_ECO,
+                      KmodEcoRegister, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u),
     KMOD_EXPORT_ENTRY("memcpy", KMOD_CONTRACT_KERNEL_LIBC_V1, host_memcpy,
                       0u, 1u, KMOD_SYM_FUNC, 0u, 0u),
     KMOD_EXPORT_ENTRY("memset", KMOD_CONTRACT_KERNEL_LIBC_V1, host_memset,

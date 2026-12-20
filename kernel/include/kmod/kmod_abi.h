@@ -33,6 +33,11 @@
 extern "C" {
 #endif
 
+/* 系统调用实现/生态分发处理器签名（frame 为 syscall_frame_t*）。 */
+typedef uint64_t (*kmod_syscall_fn)(uint64_t a0, uint64_t a1, uint64_t a2,
+                                    uint64_t a3, uint64_t a4, uint64_t a5,
+                                    void *frame);
+
 /* ------------------------------------------------------------------ */
 /* 版本与魔数                                                          */
 /* ------------------------------------------------------------------ */
@@ -150,6 +155,7 @@ extern "C" {
 #define KMOD_CONTRACT_KERNEL_SYNC   "kernel.sync.v1"   /* 自旋锁/中断状态 (kmod_services.h) */
 #define KMOD_CONTRACT_KERNEL_EPOCH  "kernel.epoch.v1"
 #define KMOD_CONTRACT_KERNEL_SYSCALL "kernel.syscall.v1"
+#define KMOD_CONTRACT_KERNEL_ECO    "kernel.eco.v1"    /* 进程 eco 分发器注册 */
 #define KMOD_CONTRACT_KERNEL_KLIB   "kernel.klib.v1"   /* klib 工具面 ops (C++ 链接工具) */
 #define KMOD_CONTRACT_KERNEL_ALGO   "kernel.algo.v1"   /* klib 容器面 ops (hashmap/art/queue/fifo/list) */
 #define KMOD_CONTRACT_KERNEL_DYNLINK "kernel.dynlink.v1" /* 统一 DynModule 注入/解析服务 */
@@ -180,6 +186,12 @@ extern "C" {
 #define KMOD_SYSCALL_INFO        29u  /* SYSCALL_KMOD_INFO: 写模块表快照，返回项数 */
 #define KMOD_SYSCALL_PROBE       30u  /* SYSCALL_KMOD_PROBE: 诊断探针槽（实现可替换） */
 #define KMOD_SYSCALL_PROBE_MAGIC 0x4B4D4F44u
+
+/* 进程描述符 eco 编号：0 = Skyline 原生系统调用表；1 = Linux 兼容索引。
+ * 后续编号可继续由模块通过 KmodEcoRegister 绑定。 */
+#define KMOD_ECO_NATIVE          0u
+#define KMOD_ECO_LINUX           1u
+#define KMOD_ECO_MAX             16u
 
 /* 座位(seat)：内核固定机制 + 模块提供策略/实现。座位名即契约命名空间。 */
 #define KMOD_SEAT_RANDOM         "kernel.seat.random.v1"   /* 随机数提供者 */

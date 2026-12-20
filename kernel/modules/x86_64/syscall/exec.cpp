@@ -281,6 +281,8 @@ uint64_t sys_load(uint64_t u_pathname, uint64_t u_argv, uint64_t u_envp, \
         sys_load_fail(nullptr, nullptr, pathname, nullptr, argv, argc, envp, envc);
         return -ENOMEM;
     }
+    /* eco 编号继承调用者：Linux 兼容进程 execve 后仍按 Linux 索引路由。 */
+    parent->eco = caller->eco;
     /* 子进程退出事件（syscall 31）接线：客户端进程挂到调用者名下，退出时
        FinalizeProcExit/DeleteProc 会把 {pid, exit_code} 推给调用者的事件
        ring（desktop 每帧 sys_child_event 弹出 → 立即回收窗口）。所有失败

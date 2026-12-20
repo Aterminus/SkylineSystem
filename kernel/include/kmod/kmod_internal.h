@@ -347,6 +347,8 @@ uint32_t KmodSyscallContractCount(void);
  * 安装到治理表；失败时已安装部分回滚。 */
 int32_t KmodSyscallRegisterModule(kmod_module_t *m);
 void KmodSyscallUnregisterModule(kmod_module_t *m);
+/* eco 分发器随模块撤销（KmodRevertExports 调用） */
+void KmodEcoUnregisterModule(kmod_module_t *m);
 /* 热替换用：模块导出表切换后重新发布 syscall 实现 */
 int32_t KmodSyscallRepublishModule(kmod_module_t *m);
 /* 固定 dispatch 钩子实现（syscall.cpp 调用） */

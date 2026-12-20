@@ -1274,6 +1274,7 @@ void KmodRevertExports(kmod_module_t *m)
     if (!m)
         return;
     KmodSyscallUnregisterModule(m);
+    KmodEcoUnregisterModule(m);
     KmodSeatDetachModule(m);
 }
 

@@ -45,5 +45,7 @@
 /* 31: 子进程退出事件：buf = 用户 {int32 pid; int32 code;}
  *     返回 1=复制一条、0=无、负=-errno。替代 desktop 500ms kill 轮询。 */
 #define SYSCALL_CHILD_EVENT     31
+/* 33: 进程描述符 eco 编号控制：a0=0 GET，a0=1 SET(a1=eco)，a0=2 QUERY(a1=eco)。 */
+#define SYSCALL_ECO             33
 
 #endif

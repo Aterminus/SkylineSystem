@@ -52,3 +52,7 @@ uint64_t sys_sysinfo(uint64_t ARG)
 {return syscall(SYSCALL_SYSINFO,ARG,0,0,0,0,0);}
 uint64_t sys_yield()
 {return syscall(SYSCALL_YIELD,0,0,0,0,0,0);}
+uint64_t sys_eco_get(void)
+{return syscall(SYSCALL_ECO,0,0,0,0,0,0);}
+uint64_t sys_eco_set(uint64_t eco)
+{return syscall(SYSCALL_ECO,1,eco,0,0,0,0);}

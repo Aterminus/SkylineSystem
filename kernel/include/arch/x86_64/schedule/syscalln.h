@@ -46,5 +46,9 @@
  * 32: sched_ctl. a0=0 GET -> 解析后的进度反馈模式;
  *     a0=1 SET(a1=mode 0..3) -> 新解析模式; 其它 -EINVAL。 */
 #define SYSCALL_SCHED_CTL       32
+/* 33: eco 编号控制（0 = Skyline 原生调用表，1 = Linux 兼容索引）。
+ *     a0=0 GET -> 当前进程 eco；a0=1 SET(a1=eco) -> 0 / -errno；
+ *     a0=2 QUERY(a1=eco) -> 1/0（该 eco 是否可用）。 */
+#define SYSCALL_ECO             33
 
 #endif
