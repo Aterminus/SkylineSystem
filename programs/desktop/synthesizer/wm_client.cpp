@@ -11,6 +11,9 @@
 #include <string.h>
 
 /* Generic windowed-app spawn (defined in loader.cpp). */
+uint64_t SpawnLinuxApp(FrameBuffer* Fb, const char* elf, const char* title,
+                       uint32_t bodyW, uint32_t bodyH,
+                       SkyWinPlacement* place, uint32_t paperRGB);
 uint64_t SpawnWindowedApp(FrameBuffer* Fb, const char* elf, const char* title,
                           uint32_t bodyW, uint32_t bodyH,
                           SkyWinPlacement* place, uint32_t paperRGB);
@@ -198,7 +201,8 @@ static void wm_unmap_shared(const SkyWinPlacement* p) {
     if (p->desk_surf && p->w && p->h) {
         uint64_t bytes = (uint64_t)p->w * (uint64_t)p->h * sizeof(uint32_t);
         bytes = (bytes + WM_SHARE_PAGE - 1) & ~(uint64_t)(WM_SHARE_PAGE - 1);
-        sys_munmap(p->desk_surf, bytes);
+        if (p->proto == 0) free((void*)(uintptr_t)p->desk_surf);
+        else sys_munmap(p->desk_surf, bytes);
     }
     if (p->proto)
         sys_munmap(p->proto, WM_SHARE_PAGE);
@@ -375,6 +379,39 @@ WmClient* wm_client_spawn(Compositor& comp, FrameBuffer* fb, const char* elf,
         return nullptr;
     }
     wm_diag_str("spawn", title);
+    return c;
+}
+
+WmClient* wm_client_spawn_linux(Compositor& comp, FrameBuffer* fb, const char* elf,
+                                const char* title, uint32_t bodyW, uint32_t bodyH,
+                                uint32_t paperRGB, uint32_t dx, uint32_t dy) {
+    WmClient* c = nullptr;
+    for (int i = 0; i < WM_MAX_CLIENTS; i++)
+        if (!g_clients[i].used) { c = &g_clients[i]; break; }
+    if (!c) return nullptr;
+    memset(c, 0, sizeof(*c));
+    if (!SpawnLinuxApp(fb, elf, title, bodyW, bodyH, &c->place, paperRGB))
+        return nullptr;
+    if (!c->place.desk_surf) {
+        if (c->place.client_pid) sys_kill(c->place.client_pid, 9);
+        return nullptr;
+    }
+    c->used     = true;
+    c->title    = title;
+    c->paperRGB = paperRGB;
+    c->bodyW    = bodyW;
+    c->bodyH    = bodyH;
+    rz_apply(c, (int32_t)c->place.x + (int32_t)dx,
+             (int32_t)c->place.y + (int32_t)dy,
+             (int32_t)bodyW, (int32_t)bodyH, nullptr, 0);
+    c->layer = comp.RegisterWindowAuto(&c->win);
+    if (!c->layer) {
+        if (c->place.client_pid) sys_kill(c->place.client_pid, 9);
+        wm_unmap_shared(&c->place);
+        c->used = false;
+        return nullptr;
+    }
+    wm_diag_str("spawn-linux", title);
     return c;
 }
 

@@ -343,13 +343,13 @@ namespace VMM{
                               : (IsPM5LVL ? USER_SPACE_END_5LVL : 0x800000000000ULL);
             if (vma_unlikely(lo >= hi || need > hi - lo)) return 0;      /*  此后 hi-lo 恒正 */
 
-            // 1. Hint 路径:现有调用方(VMM::Alloc/EAlloc)全部传 0 → 结构性罕见
-            if (vma_unlikely(hint >= lo && hint <= hi - need)) {
+            // 1. Hint 路径:固定地址映射(MAP_FIXED)可低于 next-fit 水位 lo
+            //    (例如先装载高地址 PIE/ld.so, 再按链接地址 0x400000 映射 ET_EXEC)
+            if (vma_unlikely(hint >= 0x1000 && hint <= hi - need)) {
                 vma_region_t *prev_r = vma_tree_find_le(&pagemap->vma_tree, hint);
                 vma_region_t *next_r = vma_tree_find_gt(&pagemap->vma_tree, hint);
 
-                uint64_t prev_end  = prev_r ? region_end(prev_r) : lo;
-                if (prev_end < lo) prev_end = lo;    /*  ELF 镜像区域可低于 lo */
+                uint64_t prev_end  = prev_r ? region_end(prev_r) : 0;
                 uint64_t cur_start = next_r ? next_r->start : hi;
 
                 if (hint >= prev_end && hint + need <= cur_start) {

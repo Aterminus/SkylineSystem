@@ -255,7 +255,9 @@ uint64_t sys_load(uint64_t u_pathname, uint64_t u_argv, uint64_t u_envp, \
 
     proc_t *caller = Schedule::this_proc();
     if (unlikely(!caller)) return -EPERM;                  // 修复: 空指针防御
-    if (!caller->IsTrusted) return -EPERM;
+    /* Linux 兼容行 (eco=1) 的进程由 SSFL 模拟 execve，需要像 Linux 一样
+       允许自身再加载可执行文件；原生行仍只信任受信进程。 */
+    if (!caller->IsTrusted && caller->eco != 1u) return -EPERM;
 
     // 记住 syscall 进入时的地址空间(current_thread->pagemap 必为活跃 CR3)
     thread_t *my_thread = Schedule::this_thread();
@@ -401,6 +403,36 @@ uint64_t sys_load(uint64_t u_pathname, uint64_t u_argv, uint64_t u_envp, \
         return -ENOMEM;
     }
     thread->sig_stack = sig_stack;
+
+    if (parent->eco == 1u) {
+        /* Linux ELF 启动需要 AT_PHDR/AT_PHENT/AT_PHNUM；从加载缓冲重新解析
+           ELF64 头与程序头表，按实际 load_bias 折算成用户虚拟地址。 */
+        if (FSize >= 64u) {
+            const uint8_t *eh = buffer;
+            uint64_t e_phoff = 0; for (int i = 0; i < 8; i++) e_phoff |= ((uint64_t)eh[32 + i]) << (8 * i);
+            uint16_t e_phent = (uint16_t)(eh[54] | (eh[55] << 8));
+            uint16_t e_phnum = (uint16_t)(eh[56] | (eh[57] << 8));
+            uint64_t phdr_va = 0;
+            for (uint16_t i = 0; i < e_phnum; i++) {
+                uint64_t off = e_phoff + (uint64_t)i * e_phent;
+                if (e_phent < 40u || off + 40u > FSize) break;
+                const uint8_t *ph = eh + off;
+                uint32_t p_type = (uint32_t)ph[0] | ((uint32_t)ph[1] << 8) |
+                                  ((uint32_t)ph[2] << 16) | ((uint32_t)ph[3] << 24);
+                uint64_t p_offset = 0, p_vaddr = 0;
+                for (int k = 0; k < 8; k++) {
+                    p_offset |= ((uint64_t)ph[8 + k]) << (8 * k);
+                    p_vaddr  |= ((uint64_t)ph[16 + k]) << (8 * k);
+                }
+                if (p_type == 6u) { phdr_va = main_bias + p_vaddr; break; } /* PT_PHDR */
+                if (p_type == 1u && p_offset == 0u && phdr_va == 0u)
+                    phdr_va = main_bias + p_vaddr + e_phoff;                /* 首个 PT_LOAD */
+            }
+            thread->auxv_phdr = phdr_va;
+            thread->auxv_phent = e_phent;
+            thread->auxv_phnum = e_phnum;
+        }
+    }
 
     thread->ctx.cs = 0x23;
     thread->ctx.ss = 0x1b;

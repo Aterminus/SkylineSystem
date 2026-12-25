@@ -558,7 +558,12 @@ namespace VMM {
            a stale TLB entry for pm. Used before freeing a pagemap, replacing
            the old "spin until the queue looks empty" heuristic. */
         void ShootdownFence(pagemap_t *pm) {
-            if (unlikely(!pm || !smp_started)) return;
+            if (unlikely(!pm)) return;
+            /* 本地核同样可能持有旧的可写 TLB：Fork 把父进程 PTE 改成
+               COW 只读后必须立刻清掉当前 CPU 的缓存，否则父进程继续写
+               栈会绕过 COW 改写子进程快照。 */
+            LocalFullFlush(pm);
+            if (unlikely(!smp_started)) return;
             cpu_t* me = this_cpu();
             __atomic_store_n(&me->shootdown_acks, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&me->shootdown_ack_mask, 0, __ATOMIC_RELAXED);

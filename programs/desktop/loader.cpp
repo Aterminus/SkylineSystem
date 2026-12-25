@@ -26,6 +26,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <syscall.h>
 #include <base/arch/x86_64/syscalln.h>
 #include <graphic/fb.h>
@@ -636,4 +637,67 @@ uint64_t SpawnWindowedApp(FrameBuffer *Fb, const char* elf, const char* title,
 uint64_t TLoad(FrameBuffer *Fb, SkyWinPlacement *place) {
     return SpawnWindowedApp(Fb, "/mp/hw2.elf", "Skyline Console",
                             SKYWIN_W, SKYWIN_H, place, SkyRGBPaper());
+}
+
+
+/* 启动 Linux ABI ELF：经 SSFL 槽 400 由模块切 eco=1 加载并 launch。
+ * 动态链接的 gcc driver 必须由 /mp/linux_ld.so 加载；这里为桌面菜单
+ * “Linux GCC” 传入完整编译参数，真实调用 cc1 -> as -> collect2 -> ld
+ * 把 /mp/gcc_hello.c 编成 /mp/hello_linux。Linux 程序不参与 Skyline
+ * 窗口协议，窗口内容面由桌面提供一块普通内存，只显示 chrome/纸面，
+ * 编译器输出走串口；WM 仍用 sys_kill 探活回收窗口。 */
+uint64_t SpawnLinuxApp(FrameBuffer *Fb, const char* elf, const char* title,
+                       uint32_t bodyW, uint32_t bodyH,
+                       SkyWinPlacement *place, uint32_t paperRGB) {
+    if (!Fb || !Fb->BaseAddress) return 0;
+    static const char *const gcc_argv[] = {
+        "/mp/linux_ld.so", "/mp/gcc", "-B/mp/", "-O0", "-nostdinc",
+        "-nostdlib", "-static", "-no-pie", "-fno-stack-protector",
+        "-o", "/mp/hello_linux", "/mp/gcc_hello.c", nullptr
+    };
+    static const char *const gcc_envp[] = {
+        "LD_LIBRARY_PATH=/mp", "HOME=/mp", "PATH=/mp", "TMPDIR=/mp", nullptr
+    };
+    const char *load_path = elf;
+    const char *const *argv = nullptr;
+    const char *const *envp = nullptr;
+    if (strcmp(elf, "/mp/gcc") == 0) {
+        load_path = "/mp/linux_ld.so";
+        argv = gcc_argv;
+        envp = gcc_envp;
+    }
+    uint64_t pid = syscall(400u, (uint64_t)load_path,
+                           (uint64_t)argv, (uint64_t)envp, 0, 0, 0);
+    if ((int64_t)pid < 0) {
+        spawn_diag("[wm] spawn-linux: slot400(%s) rc=%lld\n",
+                   elf, (long long)(int64_t)pid);
+        return 0;
+    }
+    uint32_t surfW = bodyW + 2u * SKYWIN_SHADOW;
+    uint32_t surfH = bodyH + 2u * SKYWIN_SHADOW;
+    uint64_t winBytes = (uint64_t)surfW * surfH * sizeof(uint32_t);
+    uint32_t *surf = (uint32_t*)malloc((size_t)winBytes);
+    if (!surf) {
+        sys_kill(pid, 9);
+        return 0;
+    }
+    memset(surf, 0, (size_t)winBytes);
+    FrameBuffer wb;
+    wb.BaseAddress       = (void*)surf;
+    wb.BufferSize        = winBytes;
+    wb.Width             = surfW;
+    wb.Height            = surfH;
+    wb.PixelsPerScanLine = surfW;
+    SkyPaintChromeSized(&wb, (int32_t)surfW, (int32_t)surfH,
+                        (int32_t)bodyW, (int32_t)bodyH, 0, title, paperRGB);
+    if (place) {
+        place->desk_surf  = (uint64_t)(uintptr_t)surf;
+        place->client_pid = pid;
+        place->w = surfW;
+        place->h = surfH;
+        place->x = (Fb->Width  > surfW) ? (uint32_t)((Fb->Width  - surfW) / 2u) : 0u;
+        place->y = (Fb->Height > surfH) ? (uint32_t)((Fb->Height - surfH) / 2u) : 0u;
+        place->proto = 0;
+    }
+    return (uint64_t)(uintptr_t)surf;
 }

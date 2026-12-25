@@ -110,6 +110,11 @@ typedef struct thread_t {
     int32_t  rip_quantum_adj;     /* 有符号修正项, ±4 轨道 */
     uint8_t  rip_outlier_streak;  /* 连续离群计数 (≥4 → 基线重置) */
     char     rip_pad[3];
+    /* Linux ABI 辅助向量所需的程序头信息（仅 eco=1 进程使用，0 表示无）。 */
+    uint64_t auxv_phdr;
+    uint16_t auxv_phent;
+    uint16_t auxv_phnum;
+    uint16_t auxv_pad;
 } thread_t;
 
 /* ---- 子进程退出事件 ring (v1) ----------------------------------------

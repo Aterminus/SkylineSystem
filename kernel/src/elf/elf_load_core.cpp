@@ -126,6 +126,10 @@ static uint64_t elf_load_impl(uint8_t *data, pagemap_t *pagemap,
                     return 0;
                 }
                 VMM::Map(pagemap, p, page, flags);
+                /* 新分配的页必须整页清零: BSS 只清到 vaddr+memsz, 页尾
+                   (含 ld.so 自举堆使用的 _end 之后空间) 会残留 PMM 旧数据,
+                   同时也会把内核内存泄漏给用户态。 */
+                { SmapGuard zero_ug; _memset((void*)p, 0, PAGE_SIZE); }
                 /* 每页 kinfoln 为运行期噪音, 已降级移除 */
             }
             VMM::NewMapping(pagemap, start, (end - start) / PAGE_SIZE, flags);

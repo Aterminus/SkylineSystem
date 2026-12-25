@@ -376,17 +376,24 @@ int32_t vfs_seek(int32_t fd, uint64_t offset, uint32_t whence, uint64_t *pos_out
     if (!FD || !FD->FSOPS || !FD->filedesc)
         return -EBADF;
 
-    int32_t lr = FD->FSOPS->lseek(FD->filedesc, offset, whence);
+    /* 计算绝对偏移后再交给底层文件系统。Linux 允许 lseek 越过当前 EOF
+     * （随后 write 会扩展文件），因此绝不能把结果夹回 file_size：BFD 生成
+     * 目标文件时会先 seek 到尚未写到的位置，再按 4096 字节重读文件镜像；
+     * 夹回旧大小会让 as 把各段写到错误偏移，产出的 .o 缺节头表。 */
+    int64_t off = (int64_t)offset;
+    int64_t base = (whence == KMOD_VFS_SEEK_SET)    ? 0
+                   : (whence == KMOD_VFS_SEEK_CUR) ? (int64_t)FD->offset
+                                                   : (int64_t)FD->file_size;
+    if (off > 0 && base > INT64_MAX - off) return -EOVERFLOW;
+    if (off < 0 && base < INT64_MIN - off) return -EOVERFLOW;
+    int64_t target = base + off;
+    if (target < 0) return -EINVAL;
+    int32_t lr = FD->FSOPS->lseek(FD->filedesc, (uint64_t)target,
+                                  KMOD_VFS_SEEK_SET);
     if (lr != 0)
         return lr > 0 ? -lr : lr;
-    uint64_t base = (whence == KMOD_VFS_SEEK_SET)   ? 0u
-                    : (whence == KMOD_VFS_SEEK_CUR) ? FD->offset
-                                                    : FD->file_size;
-    uint64_t np = base + offset;
-    if (np > FD->file_size)
-        np = FD->file_size;
-    FD->offset = np;
-    *pos_out = np;
+    FD->offset = (uint64_t)target;
+    *pos_out = (uint64_t)target;
     return 0;
 }
 
