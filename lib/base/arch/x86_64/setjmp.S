@@ -4,7 +4,7 @@
 /*
  * lib/base/arch/x86_64/setjmp.S
  *
- * SkylineSystem 用户态 libc 的 setjmp/longjmp (x86_64 SysV 调用约定)。
+ * SkylineSystem 用户态 libc 的 setjmp/longjmp（Skyline x86_64 调用约定）。
  *
  * jmp_buf 布局 (与 lib/include/stdc/setjmp.h 保持一致):
  *    0(%rdi) rbx

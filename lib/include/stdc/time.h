@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-/* x86_64 SysV: long 为 64 位, 与内核 sys_time 的 time_t 一致 */
+/* x86_64 LP64：long 为 64 位，与内核 sys_time 的 time_t 一致 */
 typedef long int time_t;
 typedef long int clock_t;
 

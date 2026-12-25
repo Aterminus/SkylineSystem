@@ -89,7 +89,7 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
 
     /* 进程描述符的 eco 编号是二维全局系统调用表的行号：
        0 = Skyline 原生行（治理哨兵/固定槽/动态槽），
-       1 = SSFL Linux 兼容行（由模块整行注册）。
+       非 0 行由具备能力的模块整行注册。
        两条路径都走 KmodEcoDispatch(eco, frame)，这里不再保留旧的一维表。 */
     proc_t *cur_proc = Schedule::this_proc();
     const uint32_t eco = cur_proc ? cur_proc->eco : 0u;

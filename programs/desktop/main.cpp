@@ -268,7 +268,7 @@ static const StartItem kStartItems[SKY_START_ITEMS] = {
      * 248 实测只给 200px，放不下 8px 状态栏 + 25*8=200px 文本屏（末行被裁）。
      * 272 给 224px，状态栏/文本屏都能完整居中显示。 */
     {"DOS Console",       "DOS",       "/mp/dos.elf",       660u, 272u, 0xFF000000u,  90u, 60u, 0, false},
-    {"Linux GCC",         "Linux GCC", "/mp/gcc",           600u, 360u, 0xFF0F0F12u,120u, 80u, 3, false},
+    {"GCC Toolchain",     "GCC Toolchain", nullptr,        600u, 360u, 0xFF0F0F12u,120u, 80u, 3, false},
     {"Console",           nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 1, false},
     {"About...",          nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 2, false},
 };
@@ -2442,11 +2442,11 @@ int main(){
        所以即使当前焦点在 Notepad/DOOM 上也能用快捷键切回设置界面。 */
     auto raise_or_spawn = [&](const char* title, const char* elf,
                               uint32_t bw, uint32_t bh, uint32_t paper,
-                              uint32_t dx, uint32_t dy, bool linuxApp = false) -> bool {
+                              uint32_t dx, uint32_t dy, bool externalTool = false) -> bool {
         WmClient* c = wm_client_find_title(title);
-        if (!c && elf) {
-            c = linuxApp ? wm_client_spawn_linux(comp, &fb, elf, title, bw, bh, paper, dx, dy)
-                         : wm_client_spawn(comp, &fb, elf, title, bw, bh, paper, dx, dy);
+        if (!c && (elf || externalTool)) {
+            c = externalTool ? wm_client_spawn_external(comp, &fb, title, bw, bh, paper, dx, dy)
+                             : wm_client_spawn(comp, &fb, elf, title, bw, bh, paper, dx, dy);
         }
         if (!c) return false;
         if (c->minimized) {

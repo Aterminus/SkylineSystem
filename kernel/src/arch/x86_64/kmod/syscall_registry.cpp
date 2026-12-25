@@ -412,7 +412,7 @@ uint64_t sc_sched_ctl_impl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 }
 
 /* 33: eco 编号控制（0..63 保留区调试槽，不进 0..31 固定契约表）。
- *   a0 = 0: GET -> 当前进程 eco（0 = Skyline 原生表，1 = Linux 兼容索引）
+ *   a0 = 0: GET -> 当前进程 eco（0 = Skyline 原生表，非 0 为外部生态行）
  *   a0 = 1: SET(a1 = eco) -> 0；目标未注册返回 -ENOSYS
  *   a0 = 2: QUERY(a1 = eco) -> 1/0
  *   宿主测试不链接调度器，返回 -ENOSYS。 */
@@ -1138,7 +1138,7 @@ extern "C" void KmodEcoUnregisterModule(kmod_module_t *m)
     if (midx < 0)
         return;
     uint64_t flags = kmod_lock_acquire(&g_sc_lock);
-    for (uint32_t eco = KMOD_ECO_LINUX; eco < KMOD_ECO_MAX; eco++) {
+    for (uint32_t eco = KMOD_ECO_EXTERNAL; eco < KMOD_ECO_MAX; eco++) {
         if (__atomic_load_n(&g_eco_row_owner[eco], __ATOMIC_ACQUIRE) != midx)
             continue;
         eco_clear_row_locked(eco);

@@ -45,7 +45,7 @@
 #include <flanterm/flanterm.h>
 
 // Tries to implement this standard for terminfo
-// https://man7.org/linux/man-pages/man4/console_codes.4.html
+// 终端私有控制序列解析（ECMA-48 扩展）
 
 static const uint32_t col256[] = {
     0x000000, 0x00005f, 0x000087, 0x0000af, 0x0000d7, 0x0000ff, 0x005f00, 0x005f5f,
@@ -430,13 +430,13 @@ static void dec_private_parse(struct flanterm_context *ctx, uint8_t c) {
     }
 }
 
-static void linux_private_parse(struct flanterm_context *ctx) {
+static void csi_private_parse(struct flanterm_context *ctx) {
     if (ctx->esc_values_i == 0) {
         return;
     }
 
     if (ctx->callback != NULL) {
-        ctx->callback(ctx, FLANTERM_CB_LINUX, ctx->esc_values_i, (uintptr_t)ctx->esc_values, 0);
+        ctx->callback(ctx, FLANTERM_CB_PRIVATE, ctx->esc_values_i, (uintptr_t)ctx->esc_values, 0);
     }
 }
 
@@ -783,7 +783,7 @@ static void control_sequence_parse(struct flanterm_context *ctx, uint8_t c) {
             mode_toggle(ctx, c);
             break;
         case ']':
-            linux_private_parse(ctx);
+            csi_private_parse(ctx);
             break;
     }
 

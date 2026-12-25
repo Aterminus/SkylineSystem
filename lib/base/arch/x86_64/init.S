@@ -36,7 +36,7 @@ _start:
     mov rdi, [rsp]        # RDI = argc
     lea rsi, [rsp + 8]    # RSI = argv
 
-    # 16字节栈对齐 (SysV 调用约定要求)
+    # 16 字节栈对齐（Skyline x86_64 调用约定）
     and rsp, 0xFFFFFFFFFFFFFFF0
 
     # 把参数暂时保存到对齐后的栈上，防止接下来的初始化冲爆寄存器

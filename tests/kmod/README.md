@@ -3,7 +3,7 @@
 
 # tests/kmod/ — kmod 子系统宿主测试门禁
 
-把 `kernel/src/arch/x86_64/kmod/` 的真实源码搬到 WSL/Linux 宿主编译运行，
+把 `kernel/src/arch/x86_64/kmod/` 的真实源码搬到 WSL 或宿主环境编译运行，
 对私有契约型 DynModule（组件 .ko / demo .ko / resident 核心节点）与统一注入层
 （kdll）做正确性 + 负向 + fuzz + ASAN 门禁。内核实际启动路径是
 modules.saf -> KmodSafIngest；宿主测试覆盖同一份 governance/elf_loader/builtin

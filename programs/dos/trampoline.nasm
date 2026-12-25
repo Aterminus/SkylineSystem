@@ -1073,8 +1073,7 @@ p32_return:
     mov cr0, eax
     jmp short .flush
 .flush:
-    ; Far JUMP to an L=1 code segment -> 64-bit long mode.  This is the same
-    ; sequence Linux uses (ljmpl $__KERNEL_CS, $startup_64): a ptr16:32 far
+    ; Far JUMP to an L=1 code segment -> 64-bit long mode.  A ptr16:32 far
     ; jump from compatibility mode loading an L=1 CS.  Using a far jump rather
     ; than RETF avoids the ambiguity of far-return operand size when leaving
     ; compatibility mode (Intel SDM 9.8.5).

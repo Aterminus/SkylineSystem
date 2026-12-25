@@ -131,8 +131,8 @@ void *KmodSyscallSentinel(void);
 /* 生态编号（eco）路由：全局二维系统调用表 [eco][syscall_nr]。
  * eco=0 是内核原生行，由 KmodSyscallInit 安装治理哨兵；非 0 行由具备
  * KMOD_CAP_SYSCALL_IMPL 的模块在 init 阶段通过 KmodEcoRegisterTable 整行
- * 注册，entries[i] 对应调用号 i，空项返回 -ENOSYS。eco=1 由 SSFL 注册为
- * Linux 兼容索引。同一行只允许一个模块持有；模块撤销导出时整行清空。 */
+ * 注册，entries[i] 对应调用号 i，空项返回 -ENOSYS。同一行只允许一个模块
+ * 持有；具体生态编号由注册模块自行约定，模块撤销导出时整行清空。 */
 int32_t KmodEcoRegisterTable(uint32_t eco, const char *module_name,
                              const kmod_syscall_fn *entries, uint32_t count);
 int32_t KmodEcoAvailable(uint32_t eco);

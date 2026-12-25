@@ -29,14 +29,14 @@
 [![kmod](https://img.shields.io/badge/kernel-modular%20%C2%B7%20private--contract%20kmod-orange)](./docs/kernel-modules.md)
 [![Lua](https://img.shields.io/badge/desktop-Lua%205.4%20theme%20scripting-yellow)](./docs/lua-desktop.md)
 
-> SkylineSystem 是个 x86_64 SMP 的业余系统，既不是 Linux 发行版，也没打算兼容
-> POSIX/Linux ABI。调度器、虚拟内存、syscall 边界、合成器、窗口管理器都是自己写的。
+> SkylineSystem 是个 x86_64 SMP 的业余系统。内核、libc 和系统调用都是自有语义，
+> 外部 ABI 兼容交给独立模块。调度器、虚拟内存、syscall 边界、合成器、窗口管理器都是自己写的。
 > 在这之上做了私有契约的可加载内核模块（kmod），并把内核拆成组件：Tier 0 固定核心之外，
 > 驱动、文件系统、网络栈、平台组件、syscall 实现都由同一套拓扑/能力/事务/生命周期治理，
 > 内建时静态链接，运行时可以被 `.ko` 接管或热替换。
 
-> English TL;DR — SkylineSystem 是个业余的 x86_64 SMP 系统（不是 Linux 发行版，也不兼容
-> POSIX），自带 deadline 调度器、CPU 并行软件合成器 + 窗口管理器、4 级页表与 CoW、
+> English TL;DR — SkylineSystem 是个业余的 x86_64 SMP 系统，内核和用户态都走自有语义，
+> 自带 deadline 调度器、CPU 并行软件合成器 + 窗口管理器、4 级页表与 CoW、
 > ext4 与 lwIP 网络栈，以及一套私有契约的动态内核模块：Tier 0 固定，40 个组件
 > `.ko` 与 18 个 demo/扩展 `.ko` 打进一个 modules.saf，共用同一套拓扑 / 能力 /
 > 事务加载 / 热替换 / 注入模型。
@@ -533,7 +533,7 @@ syscall 注册表/座位、事务回滚、内建组件模型，以及 kernel 导
 
 ### 6.2 QEMU 串口门禁
 
-跨平台（Linux / macOS / WSL）的串口门禁，不需要 PowerShell：
+宿主机和 WSL 通用的串口门禁，不需要 PowerShell：
 
 ```bash
 sh res/scripts/test/qemu_smoke.sh --wait 90 --disk disk.img
@@ -654,8 +654,8 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 
 1. 仅 QEMU 验证：未在真机运行；测试内存 512 MB – 2 GB，默认 2 GB / 4 vCPU。
 2. 仅 x86_64：aarch64/riscv64/loongarch64 只有构建配置，未实现。
-3. 无 POSIX/Linux ABI：系统调用、libc 均为自有语义；不要期望 Linux 二进制兼容。
-4. kmod 无内存隔离：模块与内核同地址空间（与 Linux 内核模块同一信任级）；
+3. 内核和 libc 使用自有语义；外部 ABI 兼容由可选的外部模块提供。
+4. kmod 无内存隔离：模块与内核同地址空间（和可加载内核模块处于同一信任级）；
    能力位/拓扑/事务/看门狗是治理边界，不是安全沙箱。quiesce 为协作式，错误模块可绕过。
 5. 组件化仍在收敛：FAT 仅基础接线、ATA/ATAPI 未注册；`kernel.netdev.v1` 已导出但
    e1000/lwIP 胶水仍直接调用；`kernel.input.v1` 为草案；分配策略仅接冷路径。

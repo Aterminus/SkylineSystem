@@ -56,7 +56,7 @@ static inline slub_slab_t *slub_page_of(void *obj) {
    测试有效, 但内核 HHDM 地址(0xFFFF_8xxx...)高 16 位=0xFFFF, 打包会截断
    地址 → 解包出非规范指针, QEMU 实测 #GP(slub_stack_pop, 核数扫描复现)。
    已回滚为裸指针 CAS。跨 CPU 同 slab 的 ABA 理论风险与上游一致
-   (Linux 以 per-CPU freelist 规避), 本内核当前经 4 线程 TSAN 混沌未复现,
+   （常见内核用 per-CPU freelist 规避），本内核当前经 4 线程 TSAN 混沌未复现,
    记为已知限制, 路线图: per-CPU freelist 重构。 */
 static inline void slub_stack_push(void **head, void *obj) {
     void *cur;

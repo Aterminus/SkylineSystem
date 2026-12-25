@@ -51,9 +51,9 @@ struct WmClient {
 WmClient* wm_client_spawn   (Compositor& comp, FrameBuffer* fb, const char* elf,
                              const char* title, uint32_t bodyW, uint32_t bodyH,
                              uint32_t paperRGB, uint32_t dx, uint32_t dy);
-WmClient* wm_client_spawn_linux(Compositor& comp, FrameBuffer* fb, const char* elf,
-                             const char* title, uint32_t bodyW, uint32_t bodyH,
-                             uint32_t paperRGB, uint32_t dx, uint32_t dy);
+WmClient* wm_client_spawn_external(Compositor& comp, FrameBuffer* fb,
+                                const char* title, uint32_t bodyW, uint32_t bodyH,
+                                uint32_t paperRGB, uint32_t dx, uint32_t dy);
 WmClient* wm_client_hit     (int32_t x, int32_t y);  /* topmost client body at point */
 
 /* ---- interactive resize (8 directions, same model as the console) -------

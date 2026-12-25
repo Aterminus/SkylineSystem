@@ -29,7 +29,6 @@
 #define KILL_RETRY_TIMEOUT_MS  1000ULL   // 修复: kill_thread_batch 重试上限
 
 extern uint32_t sched_prio_to_weight[16];
-extern "C" void KmodSeatRandomFill(uint8_t *buf, uint64_t len);
 
 art_tree *pid2proc_tree = nullptr;
 spinlock_t PID2PROC_TREE_LOCK = 0;
@@ -770,14 +769,12 @@ namespace Schedule {
     void PrepareUserStack(thread_t *thread, int32_t argc, char *argv[], char *envp[]) {
         /* 修复: envp 允许 NULL (空环境) —— 原实现 !envp 直接 return,
            连 argv/argc 都不写, 用户程序拿到垃圾栈帧 */
-        /* A no-argument process (argc==0 / argv==NULL) still needs a valid
-           SysV initial stack frame: RSP must point INSIDE the mapped stack at
-           argc, followed by NULL-terminated argv[]/envp[]. The old early return
-           left RSP exactly on the stack region's upper boundary (an unmapped
-           page); it only worked because the sig-stack was allocated immediately
-           above under deterministic placement. ASLR moves the sig-stack away,
-           turning that page into a hole and faulting on the first pop in _start.
-           Normalize to argc=0 and fall through to build the minimal frame. */
+        /* 无参数进程（argc==0 / argv==NULL）同样需要合法的初始栈帧：RSP 必须
+           落在已映射栈内并指向 argc，后面紧跟以 NULL 结尾的 argv[]/envp[]。
+           原实现在这里提前返回，RSP 恰好停在栈区上边界（未映射页），只因为
+           当时 sig-stack 按确定布局紧挨着分配在上方才没暴露；启用 ASLR 后
+           sig-stack 移走，该页变成空洞，_start 第一次 pop 就缺页。
+           归一化为 argc=0 后继续走最小栈帧构建路径。 */
         if (argc < 0) return;
         if (argc == 0 || !argv) argc = 0;
         char **kernel_argv = nullptr, **kernel_envp = nullptr;
@@ -861,35 +858,6 @@ namespace Schedule {
             }
         }
 
-        /* eco=1 的 Linux 进程按 SysV ABI 在 envp 之后追加辅助向量。
-           每项两 qword 成对出现，不改变栈对齐奇偶性；AT_RANDOM 指向
-           栈上一段 16 字节内核随机数，供 glibc 栈保护与指针加密播种。 */
-        if (thread->parent && thread->parent->eco == 1u) {
-            offset += 16;
-            uint8_t *rnd = (uint8_t*)(stack_top - offset);
-            KmodSeatRandomFill(rnd, 16);
-            struct { uint64_t t, v; } aux[16];
-            int naux = 0;
-            if (thread->auxv_phdr) {
-                aux[naux].t = 3; aux[naux].v = thread->auxv_phdr; naux++;
-                aux[naux].t = 4; aux[naux].v = thread->auxv_phent; naux++;
-                aux[naux].t = 5; aux[naux].v = thread->auxv_phnum; naux++;
-            }
-            aux[naux].t = 6;  aux[naux].v = PAGE_SIZE; naux++;
-            aux[naux].t = 9;  aux[naux].v = thread->ctx.rip; naux++;
-            aux[naux].t = 11; aux[naux].v = 0; naux++;
-            aux[naux].t = 12; aux[naux].v = 0; naux++;
-            aux[naux].t = 13; aux[naux].v = 0; naux++;
-            aux[naux].t = 14; aux[naux].v = 0; naux++;
-            aux[naux].t = 23; aux[naux].v = 0; naux++; /* AT_SECURE */
-            aux[naux].t = 25; aux[naux].v = (uint64_t)rnd; naux++; /* AT_RANDOM */
-            aux[naux].t = 31; aux[naux].v = (argc > 0 && thread_argv) ? thread_argv[0] : 0; naux++;
-            aux[naux].t = 0;  aux[naux].v = 0; naux++;
-            for (int32_t i = naux - 1; i >= 0; i--) {
-                offset += 8; *(uint64_t*)(stack_top - offset) = aux[i].v;
-                offset += 8; *(uint64_t*)(stack_top - offset) = aux[i].t;
-            }
-        }
         offset += 8; *(uint64_t*)(stack_top - offset) = 0;
         for (int32_t i = envc - 1; i >= 0; i--) { offset += 8; *(uint64_t*)(stack_top - offset) = thread_envp[i]; }
         offset += 8; *(uint64_t*)(stack_top - offset) = 0;

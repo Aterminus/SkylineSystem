@@ -94,7 +94,7 @@ These are design decisions, not bugs waiting to be fixed.
 5. Module images are loaded into ordinary kernel heap (`kmod_alloc`) and mapped RWX: there is no
    per-section page protection for `.ko` text/rodata/data, and no W^X for module code. Anything that
    can load a module can write its own code and the kernel's writable data; this is the same trust
-   level as a Linux kernel module, not a sandbox.
+   level as a loadable kernel module, not a sandbox.
 6. `KdllResolve(name, sym)` returns a raw address without pinning the provider. It is only safe while
    the caller also holds a `KMOD_INJ_PIN` (or a consumer import edge) on that module; otherwise an
    unload/hot-replace can free the code behind the pointer.

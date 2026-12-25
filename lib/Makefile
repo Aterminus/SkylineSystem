@@ -121,8 +121,8 @@ SOBJS += $(X86MEM_PIC_OBJ)
 # 关键点: **-fPIE 会覆盖 -ftls-model**, 把静态 __thread 退化成 local-exec。
 # 因此共享库的编译里绝不能带 -fPIE (主程序本来就是固定的 EXEC, 也不需要它)。
 SO_CFLAGS = $(CFLAGS) -fPIC -ftls-model=initial-exec
-# -z noexecstack: 明确的栈不可执行; --hash-style=sysv: 减少对 GNU hash 的依赖
-SO_LDFLAGS = -shared -m elf_x86_64 -z noexecstack --hash-style=sysv \
+# -z noexecstack：明确的栈不可执行；--hash-style=gnu：使用 GNU 哈希表
+SO_LDFLAGS = -shared -m elf_x86_64 -z noexecstack --hash-style=gnu \
              -soname libsky.so
 
 SO_DEPS = $(SOBJS:.o=.d)

@@ -57,7 +57,7 @@ using Elf64::Elf64_Rela;
 #define DT_NULL            0
 #define DT_NEEDED          1
 #define DT_PLTRELSZ        2
-#define DT_HASH            4
+#define DT_GNU_HASH        0x6ffffef5u
 #define DT_STRTAB          5
 #define DT_SYMTAB          6
 #define DT_RELA            7
@@ -140,7 +140,6 @@ struct dl_obj {
     uint32_t *htab;
     uint32_t  htab_sz;      /* 表长 (2 的幂); 0 表示尚未构建 */
     uint32_t  htab_cap;     /* htab 已分配的表长, 复用它避免反复 kmalloc */
-    uint64_t hash_tab;      /* DT_HASH 的**链接期虚拟地址** */
     bool     is_so;         /* true = 共享库 (用于区分 TPOFF 修正) */
 };
 
@@ -152,14 +151,12 @@ static inline uint64_t dl_align_up(uint64_t v, uint64_t a) {
     return a ? ((v + a - 1) & ~(a - 1)) : v;
 }
 
-/* GNU/SysV ELF 符号名哈希 (与 ld 的 --hash-style=sysv 一致) */
-static uint32_t dl_elf_hash(const char *s) {
-    uint32_t h = 0, g;
+/* 内部导出表使用的符号名哈希（FNV-1a 32 位，仅用于加载器自己的开放寻址表）。 */
+static uint32_t dl_name_hash(const char *s) {
+    uint32_t h = 2166136261u;
     while (*s) {
-        h = (h << 4) + (uint8_t)*s++;
-        g = h & 0xF0000000u;
-        if (g) h ^= g >> 24;
-        h &= ~g;
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
     }
     return h;
 }
@@ -329,7 +326,7 @@ static void dl_add_export(dl_obj *o, const char *name, uint64_t value) {
         return;
     }
     dl_sym *e = &o->exports[o->nexports++];
-    e->hash = dl_elf_hash(name);
+    e->hash = dl_name_hash(name);
     e->value = value;
     uint32_t k = 0;
     while (name[k] && k < DL_NAME_MAX - 1) { e->name[k] = name[k]; k++; }
@@ -344,7 +341,7 @@ static void dl_add_export(dl_obj *o, const char *name, uint64_t value) {
 static uint64_t dl_lookup_except(dl_obj *objs, int nobj, const char *name,
                                  const dl_obj *skip) {
     if (!name || !name[0]) return 0;
-    const uint32_t h = dl_elf_hash(name);       /* 只算一次, 各对象共用 */
+    const uint32_t h = dl_name_hash(name);      /* 只算一次, 各对象共用 */
     for (int k = 0; k < nobj; k++) {
         if (skip && &objs[k] == skip) continue;
         const dl_sym *s = dl_obj_find(&objs[k], name, h);
@@ -386,7 +383,7 @@ static void dl_parse_dynamic(dl_obj *o) {
             d = (Elf64_Dyn*)phdr_va_to_ptr(ph[i].p_vaddr);
     if (!d) return;
 
-    uint64_t dt_strtab = 0, dt_symtab = 0, dt_hash = 0;
+    uint64_t dt_strtab = 0, dt_symtab = 0, dt_gnu_hash = 0;
     uint64_t dt_rela = 0, dt_relasz = 0, dt_relaent = 24, dt_relacount = 0;
     uint64_t dt_jmprel = 0, dt_pltrelsz = 0;
     for (Elf64_Dyn *e = d; e->d_tag != DT_NULL; e++) {
@@ -394,7 +391,7 @@ static void dl_parse_dynamic(dl_obj *o) {
         case DT_STRTAB:   dt_strtab   = e->d_un; break;
         case DT_SYMTAB:   dt_symtab   = e->d_un; break;
         case DT_SYMENT:   o->syment   = e->d_un; break;
-        case DT_HASH:     dt_hash     = e->d_un; break;
+        case DT_GNU_HASH: dt_gnu_hash = e->d_un; break;
         case DT_RELA:     dt_rela     = e->d_un; break;
         case DT_RELASZ:   dt_relasz   = e->d_un; break;
         case DT_RELAENT:  dt_relaent  = e->d_un; break;
@@ -421,12 +418,27 @@ static void dl_parse_dynamic(dl_obj *o) {
         return;
     }
 
-    /* 符号表长度: 优先用 DT_HASH 的 nchain, 否则退化为"扫描到空名" */
+    /* 符号表长度：优先从 DT_GNU_HASH 的桶与链推算，缺失时退化为扫描到空名。 */
     uint64_t nsym = 0;
-    uint8_t *hp = phdr_va_to_ptr(dt_hash);
-    if (hp) {
-        uint32_t *h = (uint32_t*)hp;
-        nsym = h[1];    /* [0]=nbucket, [1]=nchain(=符号数) */
+    uint8_t *gp = phdr_va_to_ptr(dt_gnu_hash);
+    if (gp) {
+        const uint32_t *h = (const uint32_t*)gp;
+        uint32_t nbuckets = h[0], symoffset = h[1], bloom_size = h[2];
+        if (nbuckets > 0 && nbuckets <= 65536u && symoffset <= 65536u) {
+            const uint64_t *bloom = (const uint64_t*)(h + 4);
+            const uint32_t *buckets = (const uint32_t*)(bloom + bloom_size);
+            const uint32_t *chains = buckets + nbuckets;
+            uint32_t maxidx = 0;
+            for (uint32_t i = 0; i < nbuckets; i++)
+                if (buckets[i] > maxidx) maxidx = buckets[i];
+            if (maxidx < symoffset) {
+                nsym = symoffset;
+            } else {
+                uint32_t idx = maxidx;
+                while (idx < 65536u && (chains[idx - symoffset] & 1u) == 0u) idx++;
+                if (idx < 65536u) nsym = (uint64_t)idx + 1u;
+            }
+        }
     }
     if (nsym == 0 || nsym > 65536) {
         Elf64_Sym *s = (Elf64_Sym*)o->symtab;

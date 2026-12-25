@@ -3304,7 +3304,7 @@ int skyext4_format(SkyBlkDev dev, uint32_t blocks_count)
     wr16(sb + 64, 0);
     wr16(sb + 66, 0);
     wr16(sb + 68, 0);
-    wr32(sb + 72, 0);            /* Linux */
+    wr32(sb + 72, 0);            /* 创建者系统编号（ext4 兼容值 0） */
     wr32(sb + 76, 1);            /* 动态 rev */
     wr32(sb + 84, 11);           /* 首个非保留 inode */
     wr16(sb + 88, (uint16_t)inode_size);

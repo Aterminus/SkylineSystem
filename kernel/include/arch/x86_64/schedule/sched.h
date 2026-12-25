@@ -83,7 +83,7 @@ typedef struct thread_t {
     uint64_t vruntime_rem;    // 整型除法余数进位 (长跑精确)
     uint64_t min_vruntime_subtree; // 子树最小 vruntime (Pick 加速增广)
     int64_t  vlag;                 // 睡眠时保存的加权 lag = (avg - vruntime) * weight;
-                                   // 唤醒放置用 (Linux place_entity 对齐), 用后清零
+                                   // 唤醒放置用（EEVDF place_entity 对齐），用后清零
     struct thread_t *zombie_next;
 
     /* ==== RIP 速率反馈 ====
@@ -110,11 +110,6 @@ typedef struct thread_t {
     int32_t  rip_quantum_adj;     /* 有符号修正项, ±4 轨道 */
     uint8_t  rip_outlier_streak;  /* 连续离群计数 (≥4 → 基线重置) */
     char     rip_pad[3];
-    /* Linux ABI 辅助向量所需的程序头信息（仅 eco=1 进程使用，0 表示无）。 */
-    uint64_t auxv_phdr;
-    uint16_t auxv_phent;
-    uint16_t auxv_phnum;
-    uint16_t auxv_pad;
 } thread_t;
 
 /* ---- 子进程退出事件 ring (v1) ----------------------------------------
@@ -142,8 +137,9 @@ typedef struct proc_t {
     fd_manager_t *FDMan;
     volatile int32_t exiting;
     bool IsTrusted;
-    /* 系统调用生态编号：0 = Skyline 原生系统调用表索引；1 = Linux 兼容索引。
-       默认 0，fork 与 sys_load 创建的子进程继承父进程；由 SYSCALL_ECO(33) 切换。 */
+    /* 系统调用生态编号：0 = Skyline 原生系统调用表索引；非 0 行由注册该行
+       的外部模块提供。默认 0，fork 与 sys_load 创建的子进程继承父进程；
+       由 SYSCALL_ECO(33) 切换。 */
     uint32_t eco;
     /* 引用计数 —— 根治 exiting 的 check-then-act。
        计数语义: 1 = 进程表引用; 每持指针跨锁/跨上下文的路径

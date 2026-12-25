@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 # SPDX-License-Identifier: MIT
 
-# P4-87: 回归门禁 —— 宿主测试套件 + 金样比对 (Linux runner)
+# P4-87: 回归门禁 —— 宿主测试套件 + 金样比对 (宿主 runner)
 # net_smoke (QEMU 网络冒烟) 依赖 Windows PowerShell + 桌面 QEMU,
 # 保留为手动门禁 (见 tests/net_smoke.ps1, 已参数化 -Root/-Qemu)。
 # kmod_smoke (QEMU kmod/组件化串口冒烟) 同为手动门禁,

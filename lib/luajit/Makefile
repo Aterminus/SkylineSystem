@@ -88,7 +88,7 @@ TCFLAGS += -I../include/stdc -I../include \
 TCFLAGS += -I$(GEN) -I$(LJ)
 TCFLAGS += $(LJ_CONFIG)
 
-SO_LDFLAGS := -shared -m elf_x86_64 -z noexecstack --hash-style=sysv \
+SO_LDFLAGS := -shared -m elf_x86_64 -z noexecstack --hash-style=gnu \
               --no-dynamic-linker -soname luajit.so
 
 # ---- dynasm 参数：全部从 lj_arch.h 的预处理结果推导，避免手抄漂移 -----------

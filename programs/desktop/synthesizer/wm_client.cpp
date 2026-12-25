@@ -11,9 +11,9 @@
 #include <string.h>
 
 /* Generic windowed-app spawn (defined in loader.cpp). */
-uint64_t SpawnLinuxApp(FrameBuffer* Fb, const char* elf, const char* title,
-                       uint32_t bodyW, uint32_t bodyH,
-                       SkyWinPlacement* place, uint32_t paperRGB);
+uint64_t SpawnExternalTool(FrameBuffer* Fb, const char* title,
+                           uint32_t bodyW, uint32_t bodyH,
+                           SkyWinPlacement* place, uint32_t paperRGB);
 uint64_t SpawnWindowedApp(FrameBuffer* Fb, const char* elf, const char* title,
                           uint32_t bodyW, uint32_t bodyH,
                           SkyWinPlacement* place, uint32_t paperRGB);
@@ -382,7 +382,7 @@ WmClient* wm_client_spawn(Compositor& comp, FrameBuffer* fb, const char* elf,
     return c;
 }
 
-WmClient* wm_client_spawn_linux(Compositor& comp, FrameBuffer* fb, const char* elf,
+WmClient* wm_client_spawn_external(Compositor& comp, FrameBuffer* fb,
                                 const char* title, uint32_t bodyW, uint32_t bodyH,
                                 uint32_t paperRGB, uint32_t dx, uint32_t dy) {
     WmClient* c = nullptr;
@@ -390,7 +390,7 @@ WmClient* wm_client_spawn_linux(Compositor& comp, FrameBuffer* fb, const char* e
         if (!g_clients[i].used) { c = &g_clients[i]; break; }
     if (!c) return nullptr;
     memset(c, 0, sizeof(*c));
-    if (!SpawnLinuxApp(fb, elf, title, bodyW, bodyH, &c->place, paperRGB))
+    if (!SpawnExternalTool(fb, title, bodyW, bodyH, &c->place, paperRGB))
         return nullptr;
     if (!c->place.desk_surf) {
         if (c->place.client_pid) sys_kill(c->place.client_pid, 9);
@@ -411,7 +411,7 @@ WmClient* wm_client_spawn_linux(Compositor& comp, FrameBuffer* fb, const char* e
         c->used = false;
         return nullptr;
     }
-    wm_diag_str("spawn-linux", title);
+    wm_diag_str("spawn-external", title);
     return c;
 }
 

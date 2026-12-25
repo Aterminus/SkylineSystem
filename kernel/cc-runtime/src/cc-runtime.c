@@ -301,7 +301,7 @@
 #define INT_TYPES_H
 
 
-// si_int is defined in Linux sysroot's asm-generic/siginfo.h
+// si_int comes from the conventional siginfo layout
 #ifdef si_int
 #undef si_int
 #endif

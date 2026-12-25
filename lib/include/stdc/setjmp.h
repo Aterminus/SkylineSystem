@@ -4,7 +4,7 @@
 /*
  * setjmp.h — ISO C 非局部跳转 (SkylineSystem 用户态 libc)
  *
- * x86_64 SysV 调用约定下的最小 jmp_buf 布局 (实现: lib/base/arch/x86_64/setjmp.S):
+ * Skyline x86_64 调用约定下的最小 jmp_buf 布局（实现：lib/base/arch/x86_64/setjmp.S）：
  *   [0] rbx   [1] rbp   [2] r12   [3] r13   [4] r14   [5] r15
  *   [6] rsp   (setjmp 返回之后的栈指针, 即 ret 之后的 rsp)
  *   [7] rip   (setjmp 调用点的返回地址)

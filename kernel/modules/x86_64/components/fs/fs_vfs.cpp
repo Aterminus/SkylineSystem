@@ -376,10 +376,10 @@ int32_t vfs_seek(int32_t fd, uint64_t offset, uint32_t whence, uint64_t *pos_out
     if (!FD || !FD->FSOPS || !FD->filedesc)
         return -EBADF;
 
-    /* 计算绝对偏移后再交给底层文件系统。Linux 允许 lseek 越过当前 EOF
-     * （随后 write 会扩展文件），因此绝不能把结果夹回 file_size：BFD 生成
-     * 目标文件时会先 seek 到尚未写到的位置，再按 4096 字节重读文件镜像；
-     * 夹回旧大小会让 as 把各段写到错误偏移，产出的 .o 缺节头表。 */
+    /* 计算绝对偏移后再交给底层文件系统。文件偏移允许越过当前 EOF（随后
+     * write 会扩展文件），因此绝不能把结果夹回 file_size：BFD 生成目标文件
+     * 时会先 seek 到尚未写到的位置，再按 4096 字节重读文件镜像；夹回旧大小
+     * 会让 as 把各段写到错误偏移，产出的 .o 缺节头表。 */
     int64_t off = (int64_t)offset;
     int64_t base = (whence == KMOD_VFS_SEEK_SET)    ? 0
                    : (whence == KMOD_VFS_SEEK_CUR) ? (int64_t)FD->offset

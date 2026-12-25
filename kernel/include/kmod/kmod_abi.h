@@ -187,11 +187,11 @@ typedef uint64_t (*kmod_syscall_fn)(uint64_t a0, uint64_t a1, uint64_t a2,
 #define KMOD_SYSCALL_PROBE       30u  /* SYSCALL_KMOD_PROBE: 诊断探针槽（实现可替换） */
 #define KMOD_SYSCALL_PROBE_MAGIC 0x4B4D4F44u
 
-/* 进程描述符 eco 编号：0 = Skyline 原生系统调用表；1 = Linux 兼容索引。
- * 每个 eco 对应全局二维表 g_eco_syscall_table[eco][nr] 的一行，行由
- * 模块通过 KmodEcoRegisterTable 整行注册。 */
+/* 进程描述符 eco 编号：0 = Skyline 原生系统调用表；非 0 行为外部生态行，
+ * 由模块通过 KmodEcoRegisterTable 整行注册，内核不限定具体生态名称。
+ * 每个 eco 对应全局二维表 g_eco_syscall_table[eco][nr] 的一行。 */
 #define KMOD_ECO_NATIVE          0u
-#define KMOD_ECO_LINUX           1u
+#define KMOD_ECO_EXTERNAL        1u
 #define KMOD_ECO_MAX             16u
 #define KMOD_ECO_SYSCALL_MAX     KMOD_SYSCALL_MAX
 

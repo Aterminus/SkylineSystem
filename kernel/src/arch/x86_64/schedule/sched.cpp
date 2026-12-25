@@ -507,7 +507,7 @@ static inline uint64_t sched_quantum_for_timers(uint64_t q) {
 }
 
 static inline void calibrate_and_set_deadline(thread_t *thread, cpu_t *cpu) {
-    /* 完整 EEVDF (Linux place_entity / update_deadline):
+    /* 完整 EEVDF（place_entity / update_deadline）:
      * ① 虚拟 deadline = ve + slice/weight —— 权重缩放的是"虚拟"截止时间
      *    (vruntime 单位), 不是墙钟 quantum。高权重线程 deadline 更近,
      *    因而被更频繁选中, 份额 ∝ weight。旧实现的常数偏移会让按

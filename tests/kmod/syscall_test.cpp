@@ -1009,7 +1009,7 @@ int32_t test_eco_registry(void)
     reset_all();
     const uint64_t kEcoEnosys =
         static_cast<uint64_t>(static_cast<int64_t>(-38));
-    kmod_module_t *m = new_module(0, "test.ssfl.eco", KMOD_CAP_SYSCALL_IMPL);
+    kmod_module_t *m = new_module(0, "test.external.eco", KMOD_CAP_SYSCALL_IMPL);
     kmod_module_t *nocap = new_module(1, "test.nocap.eco", 0ull);
     kmod_module_t *m2 = new_module(2, "test.other.eco", KMOD_CAP_SYSCALL_IMPL);
     KCHECK(m && nocap && m2);
@@ -1029,29 +1029,29 @@ int32_t test_eco_registry(void)
               (int32_t)KMOD_ERR_INVAL);
     KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_MAX, m->name, tbl, 8u),
               (int32_t)KMOD_ERR_INVAL);
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, nullptr, 8u),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, m->name, nullptr, 8u),
               (int32_t)KMOD_ERR_INVAL);
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, tbl, 0u),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, m->name, tbl, 0u),
               (int32_t)KMOD_ERR_INVAL);
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, tbl,
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, m->name, tbl,
                                    KMOD_ECO_SYSCALL_MAX + 1u),
               (int32_t)KMOD_ERR_INVAL);
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, empty, 8u),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, m->name, empty, 8u),
               (int32_t)KMOD_ERR_INVAL);
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, "test.missing.eco", tbl,
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, "test.missing.eco", tbl,
                                    8u),
               (int32_t)KMOD_ERR_NOTFOUND);
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, nocap->name, tbl, 8u),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, nocap->name, tbl, 8u),
               (int32_t)KMOD_ERR_CAP);
     KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_NATIVE), 1);
-    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 0);
-    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, nullptr), kEcoEnosys);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_EXTERNAL), 0);
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_EXTERNAL, nullptr), kEcoEnosys);
 
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, tbl, 8u),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, m->name, tbl, 8u),
               (int32_t)KMOD_OK);
-    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 1);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_EXTERNAL), 1);
     KCHECK_EQ(KmodEcoAvailable(9u), 0);
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m2->name, tbl, 8u),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, m2->name, tbl, 8u),
               (int32_t)KMOD_ERR_EXISTS);
 
     TestFrame f;
@@ -1063,14 +1063,14 @@ int32_t test_eco_registry(void)
     f.r[5] = 0x44u;
     f.r[7] = 0x55u;
     f.r[6] = 0x66u;
-    KCHECK_EQ_U64(KmodEcoDispatch(KMOD_ECO_LINUX, &f),
+    KCHECK_EQ_U64(KmodEcoDispatch(KMOD_ECO_EXTERNAL, &f),
                   0xEC66554433221107ull);
 
     /* 同一行未注册的列直接为空；越界调用号同样拒绝。 */
     f.r[14] = 8u;
-    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, &f), kEcoEnosys);
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_EXTERNAL, &f), kEcoEnosys);
     f.r[14] = KMOD_ECO_SYSCALL_MAX;
-    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, &f), kEcoEnosys);
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_EXTERNAL, &f), kEcoEnosys);
 
     /* 原生行同样经由二维表：槽 30 的哨兵进入治理表并返回默认探针值。 */
     f.r[14] = KMOD_SYSCALL_PROBE;
@@ -1080,27 +1080,27 @@ int32_t test_eco_registry(void)
     KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_NATIVE, &f), kEcoEnosys);
 
     /* 同一模块重注册整行覆盖：旧表项清空，新表项生效。 */
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, tbl2, 8u),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, m->name, tbl2, 8u),
               (int32_t)KMOD_OK);
     f.r[14] = 7u;
     f.r[8] = 0x5Au;
-    KCHECK_EQ_U64(KmodEcoDispatch(KMOD_ECO_LINUX, &f),
+    KCHECK_EQ_U64(KmodEcoDispatch(KMOD_ECO_EXTERNAL, &f),
                   0xEC0200000000005Aull);
     KCHECK_EQ(KmodSyscallSlot(33u) != nullptr ? 1 : 0, 1);
     KCHECK(KmodSyscallSlot(33u)->fn != nullptr);
 
     KmodEcoUnregisterModule(m);
-    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 0);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_EXTERNAL), 0);
     f.r[14] = 7u;
-    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, &f), kEcoEnosys);
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_EXTERNAL, &f), kEcoEnosys);
     KmodEcoUnregisterModule(m); /* 重复撤销幂等 */
 
     /* 行清空后其他模块可以接管该 eco。 */
-    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m2->name, tbl, 8u),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, m2->name, tbl, 8u),
               (int32_t)KMOD_OK);
-    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 1);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_EXTERNAL), 1);
     KmodEcoUnregisterModule(m2);
-    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 0);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_EXTERNAL), 0);
     return 0;
 }
 

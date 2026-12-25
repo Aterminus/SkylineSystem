@@ -529,10 +529,10 @@ static void dec_private_parse(struct flanterm_context *ctx, uint8_t c) {
     }
 }
 
-static void linux_private_parse(struct flanterm_context *ctx) {
+static void csi_private_parse(struct flanterm_context *ctx) {
     if (unlikely(!ctx->esc_values_i)) return;
     if (likely(ctx->callback != NULL)) {
-        ctx->callback(ctx, FLANTERM_CB_LINUX, ctx->esc_values_i, (uintptr_t)ctx->esc_values, 0);
+        ctx->callback(ctx, FLANTERM_CB_PRIVATE, ctx->esc_values_i, (uintptr_t)ctx->esc_values, 0);
     }
 }
 
@@ -819,7 +819,7 @@ static void control_sequence_parse(struct flanterm_context *ctx, uint8_t c) {
             mode_toggle(ctx, c);
             break;
         case ']':
-            linux_private_parse(ctx);
+            csi_private_parse(ctx);
             break;
     }
 

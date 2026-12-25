@@ -21,7 +21,7 @@ extern "C" {
 /* ISO C: 可以在信号处理器中原子访问的整型 */
 typedef int sig_atomic_t;
 
-/* ISO C 标准信号编号 (x86_64 Linux 取值) */
+/* ISO C 标准信号编号（x86_64 常规取值） */
 #define SIGABRT   6
 #define SIGFPE    8
 #define SIGILL    4

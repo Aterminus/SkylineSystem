@@ -54,7 +54,7 @@ constexpr uint32_t R_X86_64_32S    = 11;
 /* 段对齐上限：kbd 的共享事件页要求 4K 对齐；镜像按 max_align 分配。 */
 constexpr uint64_t LOADER_MAX_ALIGN = 4096;
 
-/* 头部/表项布局（与 x86_64 SysV ELF64 一致；packed 避免对齐假设??*/
+/* 标准 ELF64 头与节/表项布局（packed，按字节读取避免对齐假设）。 */
 struct Ehdr {
     uint8_t  ident[16];
     uint16_t type;
