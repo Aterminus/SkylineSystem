@@ -125,14 +125,16 @@ void KmodEpochExit(const char *name);
 /* ------------------------------------------------------------------ */
 /* 固定入口在槽位上是"治理哨兵"时调用的唯一入口；frame 为 syscall_frame_t* */
 uint64_t KmodSyscallEntry(void *frame);
-/* Tier0 dispatch 用：返回哨兵指针，用于和 syscall_lists[slot] 比较 */
+/* Tier0 二维系统调用表的原生行使用：返回治理哨兵指针 */
 void *KmodSyscallSentinel(void);
 
-/* 生态编号（eco）路由：proc_t::eco 为 0 时走 syscall_lists[]；非 0 时
- * 由模块在 init 阶段通过 KmodEcoRegister 绑定的分发器处理原始 syscall 帧。
- * eco=1 由 SSFL 注册为 Linux 兼容索引。 */
-int32_t KmodEcoRegister(uint32_t eco, const char *module_name,
-                        kmod_syscall_fn fn);
+/* 生态编号（eco）路由：全局二维系统调用表 [eco][syscall_nr]。
+ * eco=0 是内核原生行，由 KmodSyscallInit 安装治理哨兵；非 0 行由具备
+ * KMOD_CAP_SYSCALL_IMPL 的模块在 init 阶段通过 KmodEcoRegisterTable 整行
+ * 注册，entries[i] 对应调用号 i，空项返回 -ENOSYS。eco=1 由 SSFL 注册为
+ * Linux 兼容索引。同一行只允许一个模块持有；模块撤销导出时整行清空。 */
+int32_t KmodEcoRegisterTable(uint32_t eco, const char *module_name,
+                             const kmod_syscall_fn *entries, uint32_t count);
 int32_t KmodEcoAvailable(uint32_t eco);
 uint64_t KmodEcoDispatch(uint32_t eco, void *frame);
 

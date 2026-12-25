@@ -97,8 +97,9 @@
 - **统一注入**：`KdllInject(name, PIN)`（LoadLibrary）、`KdllResolve`（GetProcAddress）、
   `KdllEject`（FreeLibrary）、`KdllInjectFile(path)`（按路径注入）；resident 与
   relocatable 走同一条绑定路径。tier 只剩一个 `KMOD_TIER_DYN`，旧线值 2 作为兼容别名。
-- 固定 syscall 边界：0..63 固定契约槽（参数/返回/错误码/语义固定；可替换的是实现），
-  128..511 动态命名空间；入口表使用治理哨兵，未注册槽返回 `ENOSYS`。
+- 系统调用边界：全局二维表 `g_eco_syscall_table[eco][nr]` 按进程 `eco` 分行、每行 512 槽；
+  `eco=0` 原生行保留 0..63 固定契约槽与 128..511 动态命名空间槽，治理哨兵把调用送进治理表，
+  未注册槽返回 `ENOSYS`；非 0 行由模块用 `KmodEcoRegisterTable` 整行注册，空槽返回 `ENOSYS`。
 - 座位（Seat）：开放策略、不开放机制。已落地 `kernel.seat.random.v1`（随机源）、
   `kernel.seat.sched.policy.v1`（调度策略）、`kernel.seat.alloc.policy.v1`（分配策略，
   large-alloc/OOM 冷路径），默认实现与旧行为逐位等价。

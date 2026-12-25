@@ -1,21 +1,27 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 //SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 /* ============================================================================
- * syscall_registry.cpp —— 固定 syscall 契约表 + 动态命名空间 + 治理哨兵
+ * syscall_registry.cpp —— 二维全局系统调用表 + 治理哨兵
  * ============================================================================
  * 边界（https://aterminus.github.io/docs/skylinesystem/kernel-modules "syscall 治理"）：
- *   - 固定契约槽 0..63：编号/参数/返回/错误码/语义固定，Tier0 不变。
+ *   - 全局表按 eco 分行：g_eco_syscall_table[eco][nr]，每行 512 项。
+ *     proc_t::eco 既是行号也是生态编号；syscall_handler 统一走
+ *     KmodEcoDispatch(eco, frame)，不存在绕开表的第二入口。
+ *   - eco=0 是 Skyline 原生行：
+ *     固定契约槽 0..63：编号/参数/返回/错误码/语义固定，Tier0 不变。
  *     其中 0..28 与 31 的实现由 Tier1 内建组件 (kernel.syscall.<family>)
  *     注册；29(SYSCALL_KMOD_INFO)、30(SYSCALL_KMOD_PROBE) 由 Tier0 治理层
  *     内部实现（30 标记 SWAPPABLE，允许模块在能力(KMOD_CAP_SYSCALL_OVERRIDE)
  *     约束下替换"实现"，语义不变）。32 为 Tier0 调试槽 sched_ctl，
  *     33 为 Tier0 调试槽 eco（进程系统调用生态编号控制），34..63 保留未定义。
- *   - 128..511 是动态命名空间槽：模块声明各自命名空间 + 能力
+ *     128..511 是动态命名空间槽：模块声明各自命名空间 + 能力
  *     (KMOD_CAP_SYSCALL_IMPL) 才能注册实现；内核只做机械校验。
- *   - syscall.cpp 的固定 dispatch 在治理槽（0..63 + 128..511）上安装
- *     KmodSyscallSentinel() 指针；哨兵本身是一个可调用的 trampoline
- *     （签名与 dispatch 表一致），因此 dispatch 走普通调用路径即可抵达
- *     KmodSyscallEntry(frame)，也便于和 KmodSyscallSentinel() 做指针比较。
+ *   - KmodSyscallInit 在原生行治理槽（0..63 + 128..511）安装
+ *     KmodSyscallSentinel() trampoline 指针；KmodEcoDispatch 遇到哨兵就
+ *     进入 KmodSyscallEntry(frame) 走治理注册表。原生行哨兵指针也是
+ *     KmodSyscallSentinel() 指针比较的依据。
+ *   - 非 0 行由模块用 KmodEcoRegisterTable 整行覆盖注册；表行所有权、
+ *     非空项数由治理层登记，分派期间持有模块 epoch，空项返回 -ENOSYS。
  *   - 内建组件（KMOD_MODF_BUILTIN）可注册 FIXED 槽实现（Tier0 构建产物
  *     可信）；.ko 只能注册动态槽或覆写 SWAPPABLE 固定槽。
  *   - 模块实现调用期间持有 epoch（KmodEpochEnterInternal/ExitInternal），
@@ -77,11 +83,6 @@ extern "C" void SchedCtlResetIpiLat(void);
    避免把 klib 巨型头引入 syscall 治理层。 */
 extern "C" void *__memcpy(void *d, const void *s, uint64_t n);
 
-/* syscall.cpp 的固定 dispatch 表（Tier0 全局；定义在 schedule/syscall.cpp）。
-   类型与 syscall.cpp 中的定义逐字段一致。 */
-extern uint64_t (*syscall_lists[KMOD_SYSCALL_MAX])(
-    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-    syscall_frame_t *);
 #endif
 
 /* 用户可见错误码（固定语义，不能换成 kmod 内部错误码） */
@@ -159,14 +160,13 @@ volatile int32_t g_sc_lock = 0;
 uint32_t g_governed_count = 0u;
 uint64_t g_ns_audit_count = 0u;
 
-/* 生态编号分发器表：eco=0 固定走 Skyline 原生 syscall_lists[]；
- * eco=1 起由可信模块通过 KmodEcoRegister 绑定（例如 SSFL Linux 兼容索引）。 */
-struct kmod_eco_slot {
-    volatile int32_t in_use;
-    kmod_syscall_fn fn;
-    char owner[KMOD_NAME_MAX];
-};
-kmod_eco_slot g_eco_slots[KMOD_ECO_MAX];
+/* 全局二维系统调用表：g_eco_syscall_table[eco][nr]。
+ * 行 0 是 Skyline 原生表，初始化时装治理哨兵；非 0 行由具备
+ * KMOD_CAP_SYSCALL_IMPL 的模块整行注册，同一行只能有一个持有者。
+ * row_owner 保存模块下标（-1 表示空行），row_count 是该行非空项数。 */
+kmod_syscall_fn g_eco_syscall_table[KMOD_ECO_MAX][KMOD_ECO_SYSCALL_MAX];
+int32_t g_eco_row_owner[KMOD_ECO_MAX];
+uint32_t g_eco_row_count[KMOD_ECO_MAX];
 
 /* ---- 帧布局适配（rax = 第 15 个 u64 / offset 112） ---- */
 #ifdef __KERNEL_TEST_HOST__
@@ -239,8 +239,8 @@ static inline uint64_t sc_err(int32_t e)
 
 /* 组件化阶段：固定契约槽 0..63 全部纳入治理（实现由内建组件注册；
  * 29 INFO / 30 PROBE 仍由 Tier0 syscall_registry 内部分派）。
- * 64..127 是 .ko 不可用的空洞，syscall_lists 保持 NULL -> syscall_handler
- * 直接 -ENOSYS；128..511 动态命名空间槽同样走治理哨兵。 */
+ * 64..127 是 .ko 不可用的空洞，原生行保持空项 -> dispatch 直接 -ENOSYS；
+ * 128..511 动态命名空间槽同样走治理哨兵。 */
 static inline bool slot_governed(uint32_t nr)
 {
     return nr < KMOD_SYSCALL_CORE_MAX ||
@@ -722,10 +722,12 @@ extern "C" int32_t KmodSyscallInit(void)
     g_slots[KMOD_SYSCALL_SCHED_CTL].fn = sc_sched_ctl_impl;
     g_slots[KMOD_SYSCALL_ECO].fn = sc_eco_impl;
     for (uint32_t e = 0; e < KMOD_ECO_MAX; e++) {
-        __atomic_store_n(&g_eco_slots[e].in_use, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_eco_slots[e].fn, (kmod_syscall_fn)nullptr,
-                         __ATOMIC_RELEASE);
-        g_eco_slots[e].owner[0] = '\0';
+        g_eco_row_owner[e] = -1;
+        g_eco_row_count[e] = 0u;
+        for (uint32_t nr = 0; nr < KMOD_ECO_SYSCALL_MAX; nr++) {
+            __atomic_store_n(&g_eco_syscall_table[e][nr],
+                             (kmod_syscall_fn)nullptr, __ATOMIC_RELEASE);
+        }
     }
 
     g_governed_count = KMOD_SYSCALL_CORE_MAX +
@@ -733,19 +735,18 @@ extern "C" int32_t KmodSyscallInit(void)
                         1u);
     g_ns_audit_count = 0u;
 
-#ifndef __KERNEL_TEST_HOST__
-    /* 在 Tier0 固定 dispatch 表上安装治理哨兵：固定槽 0..63 全部 + 动态槽。
-       固定槽实现由内建组件（kernel.syscall.<family>）注册；29/30 由 Tier0
-       内部分派。syscall.cpp 的固定入口若走普通调用路径会进入 trampoline；
-       若做 "syscall_lists[nr] == KmodSyscallSentinel()" 比较分支也成立。 */
+    /* 原生行安装治理哨兵：固定槽 0..63 全部 + 动态槽 128..511。
+       64..127 保持空项，dispatch 直接返回 -ENOSYS。宿主测试同样安装，
+       这样 KmodEcoDispatch(0, frame) 与真机走同一条表路径。 */
     for (uint32_t nr = 0; nr < KMOD_SYSCALL_CORE_MAX; nr++) {
-        syscall_lists[nr] = sentinel_trampoline;
+        __atomic_store_n(&g_eco_syscall_table[KMOD_ECO_NATIVE][nr],
+                         &sentinel_trampoline, __ATOMIC_RELEASE);
     }
     for (uint32_t nr = KMOD_SYSCALL_DYNAMIC_MIN;
          nr <= KMOD_SYSCALL_DYNAMIC_MAX; nr++) {
-        syscall_lists[nr] = sentinel_trampoline;
+        __atomic_store_n(&g_eco_syscall_table[KMOD_ECO_NATIVE][nr],
+                         &sentinel_trampoline, __ATOMIC_RELEASE);
     }
-#endif
 
     kmod_lock_release(&g_sc_lock, flags);
 
@@ -1026,6 +1027,7 @@ extern "C" uint64_t KmodSyscallProbeValue(void)
 /* ================================================================== */
 /* 进程 eco 编号路由：注册、查询、原始 syscall 帧分发                    */
 /* ================================================================== */
+
 namespace {
 bool eco_str_eq(const char *a, const char *b)
 {
@@ -1051,13 +1053,47 @@ kmod_module_t *eco_find_module(const char *name)
     }
     return nullptr;
 }
+
+int32_t eco_module_index(kmod_module_t *m)
+{
+    if (!m)
+        return -1;
+    uint32_t n = g_kmod_module_count;
+    if (n > KMOD_MAX_MODULES)
+        n = KMOD_MAX_MODULES;
+    for (uint32_t i = 0; i < n; i++) {
+        if (&g_kmod_modules[i] == m)
+            return (int32_t)i;
+    }
+    return -1;
+}
+
+void eco_clear_row_locked(uint32_t eco)
+{
+    for (uint32_t nr = 0; nr < KMOD_ECO_SYSCALL_MAX; nr++) {
+        __atomic_store_n(&g_eco_syscall_table[eco][nr],
+                         (kmod_syscall_fn)nullptr, __ATOMIC_RELEASE);
+    }
+    g_eco_row_owner[eco] = -1;
+    g_eco_row_count[eco] = 0u;
+}
 } /* namespace */
 
-extern "C" int32_t KmodEcoRegister(uint32_t eco, const char *module_name,
-                                   kmod_syscall_fn fn)
+extern "C" int32_t KmodEcoRegisterTable(uint32_t eco, const char *module_name,
+                                        const kmod_syscall_fn *entries,
+                                        uint32_t count)
 {
     if (eco == KMOD_ECO_NATIVE || eco >= KMOD_ECO_MAX ||
-        !module_name || !module_name[0] || !fn)
+        !module_name || !module_name[0] || !entries || count == 0u ||
+        count > KMOD_ECO_SYSCALL_MAX)
+        return KMOD_ERR_INVAL;
+
+    uint32_t nonnull = 0u;
+    for (uint32_t nr = 0; nr < count; nr++) {
+        if (entries[nr])
+            nonnull++;
+    }
+    if (nonnull == 0u)
         return KMOD_ERR_INVAL;
 
     uint64_t flags = kmod_lock_acquire(&g_sc_lock);
@@ -1066,41 +1102,46 @@ extern "C" int32_t KmodEcoRegister(uint32_t eco, const char *module_name,
         kmod_lock_release(&g_sc_lock, flags);
         return KMOD_ERR_NOTFOUND;
     }
+    int32_t midx = eco_module_index(m);
+    if (midx < 0) {
+        kmod_lock_release(&g_sc_lock, flags);
+        return KMOD_ERR_NOTFOUND;
+    }
     if ((__atomic_load_n(&m->caps_granted, __ATOMIC_ACQUIRE) &
          KMOD_CAP_SYSCALL_IMPL) == 0ull) {
         kmod_lock_release(&g_sc_lock, flags);
         return KMOD_ERR_CAP;
     }
-    kmod_eco_slot *slot = &g_eco_slots[eco];
-    if (__atomic_load_n(&slot->in_use, __ATOMIC_ACQUIRE) &&
-        !eco_str_eq(slot->owner, module_name)) {
+    int32_t owner = __atomic_load_n(&g_eco_row_owner[eco], __ATOMIC_ACQUIRE);
+    if (owner >= 0 && owner != midx) {
         kmod_lock_release(&g_sc_lock, flags);
         return KMOD_ERR_EXISTS;
     }
-    copy_str_fixed(slot->owner, KMOD_NAME_MAX, module_name);
-    __atomic_store_n(&slot->fn, fn, __ATOMIC_RELEASE);
-    __atomic_store_n(&slot->in_use, 1, __ATOMIC_RELEASE);
+
+    eco_clear_row_locked(eco);
+    for (uint32_t nr = 0; nr < count; nr++) {
+        __atomic_store_n(&g_eco_syscall_table[eco][nr], entries[nr],
+                         __ATOMIC_RELEASE);
+    }
+    g_eco_row_count[eco] = nonnull;
+    __atomic_store_n(&g_eco_row_owner[eco], midx, __ATOMIC_RELEASE);
     kmod_lock_release(&g_sc_lock, flags);
 
-    kmod_log("[kmod] eco %u -> %s\n", (unsigned)eco, module_name);
+    kmod_log("[kmod] eco[%u] table <- %s (%u/%u)\n", (unsigned)eco,
+             module_name, (unsigned)nonnull, (unsigned)count);
     return KMOD_OK;
 }
 
 extern "C" void KmodEcoUnregisterModule(kmod_module_t *m)
 {
-    if (!m)
+    int32_t midx = eco_module_index(m);
+    if (midx < 0)
         return;
     uint64_t flags = kmod_lock_acquire(&g_sc_lock);
     for (uint32_t eco = KMOD_ECO_LINUX; eco < KMOD_ECO_MAX; eco++) {
-        kmod_eco_slot *slot = &g_eco_slots[eco];
-        if (!__atomic_load_n(&slot->in_use, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(&g_eco_row_owner[eco], __ATOMIC_ACQUIRE) != midx)
             continue;
-        if (!eco_str_eq(slot->owner, m->name))
-            continue;
-        __atomic_store_n(&slot->fn, (kmod_syscall_fn)nullptr,
-                         __ATOMIC_RELEASE);
-        __atomic_store_n(&slot->in_use, 0, __ATOMIC_RELEASE);
-        slot->owner[0] = '\0';
+        eco_clear_row_locked(eco);
     }
     kmod_lock_release(&g_sc_lock, flags);
 }
@@ -1112,12 +1153,15 @@ extern "C" int32_t KmodEcoAvailable(uint32_t eco)
     if (eco >= KMOD_ECO_MAX)
         return 0;
     char owner[KMOD_NAME_MAX];
+    bool ok = false;
     uint64_t flags = kmod_lock_acquire(&g_sc_lock);
-    kmod_eco_slot *slot = &g_eco_slots[eco];
-    bool ok = __atomic_load_n(&slot->in_use, __ATOMIC_ACQUIRE) != 0 &&
-              __atomic_load_n(&slot->fn, __ATOMIC_ACQUIRE) != nullptr;
-    if (ok)
-        copy_str_fixed(owner, KMOD_NAME_MAX, slot->owner);
+    int32_t idx = __atomic_load_n(&g_eco_row_owner[eco], __ATOMIC_ACQUIRE);
+    if (idx >= 0 && (uint32_t)idx < KMOD_MAX_MODULES &&
+        (uint32_t)idx < g_kmod_module_count &&
+        __atomic_load_n(&g_eco_row_count[eco], __ATOMIC_ACQUIRE) > 0u) {
+        copy_str_fixed(owner, KMOD_NAME_MAX, g_kmod_modules[idx].name);
+        ok = true;
+    }
     kmod_lock_release(&g_sc_lock, flags);
     if (!ok)
         return 0;
@@ -1131,29 +1175,47 @@ extern "C" int32_t KmodEcoAvailable(uint32_t eco)
 
 extern "C" uint64_t KmodEcoDispatch(uint32_t eco, void *frame)
 {
-    if (!frame || eco == KMOD_ECO_NATIVE || eco >= KMOD_ECO_MAX)
+    if (!frame || eco >= KMOD_ECO_MAX)
         return sc_err(KMOD_SC_ENOSYS);
+    const uint64_t raw_nr = frame_nr(frame);
+    if (raw_nr >= KMOD_ECO_SYSCALL_MAX)
+        return sc_err(KMOD_SC_ENOSYS);
+    const uint32_t nr = (uint32_t)raw_nr;
+
+    /* 原生行：固定槽/动态槽都装治理哨兵，直接槽若被填了实现也照常调用。 */
+    if (eco == KMOD_ECO_NATIVE) {
+        kmod_syscall_fn fn = __atomic_load_n(
+            &g_eco_syscall_table[KMOD_ECO_NATIVE][nr], __ATOMIC_ACQUIRE);
+        if (!fn)
+            return sc_err(KMOD_SC_ENOSYS);
+        if (fn == (kmod_syscall_fn)KmodSyscallSentinel())
+            return KmodSyscallEntry(frame);
+        return fn(frame_rdi(frame), frame_rsi(frame), frame_rdx(frame),
+                  frame_r10(frame), frame_r8(frame), frame_r9(frame), frame);
+    }
+
     char owner[KMOD_NAME_MAX];
+    int32_t owner_idx = -1;
     kmod_syscall_fn fn = nullptr;
     uint64_t flags = kmod_lock_acquire(&g_sc_lock);
-    kmod_eco_slot *slot = &g_eco_slots[eco];
-    if (__atomic_load_n(&slot->in_use, __ATOMIC_ACQUIRE)) {
-        fn = __atomic_load_n(&slot->fn, __ATOMIC_ACQUIRE);
+    owner_idx = __atomic_load_n(&g_eco_row_owner[eco], __ATOMIC_ACQUIRE);
+    if (owner_idx >= 0 && (uint32_t)owner_idx < KMOD_MAX_MODULES &&
+        (uint32_t)owner_idx < g_kmod_module_count) {
+        fn = __atomic_load_n(&g_eco_syscall_table[eco][nr],
+                             __ATOMIC_ACQUIRE);
         if (fn)
-            copy_str_fixed(owner, KMOD_NAME_MAX, slot->owner);
+            copy_str_fixed(owner, KMOD_NAME_MAX, g_kmod_modules[owner_idx].name);
     }
     kmod_lock_release(&g_sc_lock, flags);
-    if (!fn)
+    if (!fn || owner_idx < 0)
         return sc_err(KMOD_SC_ENOSYS);
 
     if (KmodEpochEnterInternal(owner) != KMOD_OK)
         return sc_err(KMOD_SC_EAGAIN);
 
     flags = kmod_lock_acquire(&g_sc_lock);
-    slot = &g_eco_slots[eco];
-    if (__atomic_load_n(&slot->in_use, __ATOMIC_ACQUIRE) &&
-        eco_str_eq(slot->owner, owner))
-        fn = __atomic_load_n(&slot->fn, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_eco_row_owner[eco], __ATOMIC_ACQUIRE) == owner_idx)
+        fn = __atomic_load_n(&g_eco_syscall_table[eco][nr], __ATOMIC_ACQUIRE);
     else
         fn = nullptr;
     kmod_lock_release(&g_sc_lock, flags);

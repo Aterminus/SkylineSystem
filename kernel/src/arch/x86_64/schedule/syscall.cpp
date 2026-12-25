@@ -46,19 +46,10 @@ extern "C" uint64_t SchedCtlSlowSyscallCount(void)
     return __atomic_load_n(&g_slow_syscall_count, __ATOMIC_RELAXED);
 }
 
-static uint64_t 
-SYSCALL_NULL(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,syscall_frame_t*){return NULL;}
-
-/* kmod 治理哨兵（Tier0 固定入口 + Tier1 可注册实现）：
- * syscall 编号/参数/返回/错误码/语义固定；syscall_lists[] 只决定"实现"。
- * 治理槽上的条目统一指向哨兵，由 KmodSyscallEntry 按帧内编号查治理表，
- * 并负责模块 epoch（热替换/卸载期间排空在飞调用）与状态检查。 */
-extern "C" void *KmodSyscallSentinel(void);
-extern "C" uint64_t KmodSyscallEntry(void *frame);
-
-__attribute__((aligned(64)))
-uint64_t (*syscall_lists[512])(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,syscall_frame_t*) = \
-    {SYSCALL_NULL};
+/* 系统调用统一走 syscall_registry.cpp 的全局二维表 g_eco_syscall_table[eco][nr]：
+ * eco=0 是 Skyline 原生行，固定槽/动态槽条目统一指向治理哨兵，由
+ * KmodSyscallEntry 查治理表并处理模块 epoch 与状态；eco=1 起是兼容层模块
+ * 注册的整行表项，调度入口只做 [eco][nr] 查表并调用。 */
 
 void dump_REG(syscall_frame_t *frame){
     kinfoln("START DUMP REG");
@@ -96,48 +87,17 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
         }
     }
 
-    /* 进程描述符里的 eco 编号选择系统调用表：
-       0 = Skyline 原生调用表（syscall_lists[] 固定/动态槽治理分派）；
-       非 0 = 模块注册的兼容索引分发器（1 = SSFL Linux 兼容索引）。 */
+    /* 进程描述符的 eco 编号是二维全局系统调用表的行号：
+       0 = Skyline 原生行（治理哨兵/固定槽/动态槽），
+       1 = SSFL Linux 兼容行（由模块整行注册）。
+       两条路径都走 KmodEcoDispatch(eco, frame)，这里不再保留旧的一维表。 */
     proc_t *cur_proc = Schedule::this_proc();
     const uint32_t eco = cur_proc ? cur_proc->eco : 0u;
-    if (eco != 0u) {
-        frame->rax = KmodEcoDispatch(eco, frame);
-        stall_set_kernel_busy(0);
-        syscall_report_slow(sys_nr, sys_t0);
-        /* 退出前消费同核唤醒抢占请求（mutex/timer 已把 need_resched
-         * 置位），否则要等下一个 timer tick 才切走。 */
-        Schedule::CheckPreempt(nullptr);
-        return;
-    }
-
-    if (frame->rax >= 512 || syscall_lists[frame->rax] == nullptr) {
-        stall_set_kernel_busy(0);
-        frame->rax = -ENOSYS;
-        syscall_report_slow(sys_nr, sys_t0);
-        Schedule::CheckPreempt(nullptr);
-        return;
-    }
-
-    auto func = syscall_lists[frame->rax];
-
-    //kinfoln("Attempting to call index %ld at addr 0x%p", frame->rax, func);
-    /* kmod 治理槽：入口/编号/参数/返回/错误码固定，只有"实现"可注册/替换。
-       哨兵统一入口负责治理表查找、模块 epoch 与 -ENOSYS/-EAGAIN 语义。 */
-    if (__builtin_expect(func == (decltype(func))KmodSyscallSentinel(), 0)) {
-        frame->rax = KmodSyscallEntry(frame);
-        stall_set_kernel_busy(0);
-        syscall_report_slow(sys_nr, sys_t0);
-        Schedule::CheckPreempt(nullptr);
-        return;
-    }
-    /* 返回值只写进**帧槽** —— user.asm 的收尾是从帧槽读回 %rax 交给用户态
-       (不再依赖"函数返回时 %rax 还是返回值"; %rax 是 caller-saved, 本函数
-       返回前的任何一步都会踩掉它, 那正是"内核返回 0x320、用户态收到 0/1"
-       这个 bug 的根源, 详见 https://aterminus.github.io/docs/skylinesystem/debug-hang-2026-10-11 第 11 节)。 */
-    frame->rax = func(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9, frame);
+    frame->rax = KmodEcoDispatch(eco, frame);
     stall_set_kernel_busy(0);
     syscall_report_slow(sys_nr, sys_t0);
+    /* 退出前消费同核唤醒抢占请求（mutex/timer 已把 need_resched
+     * 置位），否则要等下一个 timer tick 才切走。 */
     Schedule::CheckPreempt(nullptr);
 
     //kinfoln("Syscall returned %ld", frame->rax);
@@ -155,8 +115,8 @@ extern "C" void syscall_entry();
 #define RFLAGS_AC   (1 << 18) // Alignment Check
 
 /*
-syscall_lists[x] = sys_xxxx //! <---- it means some feature in this syscall doesn't complete!
-syscall_lists[x] = sys_xxxx //? <---- it means i don't know how to impl this syscall
+g_eco_syscall_table[0][x] //! <---- 原生行上某些槽位语义还不完整
+g_eco_syscall_table[0][x] //? <---- 原生行上尚未实现的调用
 */
 /* time.cpp: wall-clock seconds derived from the RTC; exposed to userspace as
    syscall 17 (SYSCALL_TIME). Calling it with a null buffer just returns the
@@ -173,8 +133,6 @@ void syscall_init() {
      * 29(SYSCALL_KMOD_INFO)/30(SYSCALL_KMOD_PROBE) 的实现仍在 Tier0
      * syscall_registry.cpp 内部分派。 */
 
-    __builtin_prefetch((const void*)syscall_lists,0,0);
-    
 
     uint64_t efer = rdmsr(IA32_EFER);
     efer |= (1 << 0);

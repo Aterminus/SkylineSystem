@@ -978,7 +978,7 @@ int32_t test_seats(void)
 }
 
 /* ================================================================== */
-/* 8) eco 编号分发器注册/分派/撤销                                      */
+/* 8) eco 二维全局系统调用表：整行注册/查表/分派/撤销                    */
 /* ================================================================== */
 uint64_t eco_test_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                           uint64_t a4, uint64_t a5, void *frame)
@@ -992,6 +992,18 @@ uint64_t eco_test_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
            ((a4 & 0xFFull) << 40) | ((a5 & 0xFFull) << 48);
 }
 
+uint64_t eco_test_handler2(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                           uint64_t a4, uint64_t a5, void *frame)
+{
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    (void)frame;
+    return 0xEC02000000000000ull | (a0 & 0xFFull);
+}
+
 int32_t test_eco_registry(void)
 {
     reset_all();
@@ -1002,46 +1014,93 @@ int32_t test_eco_registry(void)
     kmod_module_t *m2 = new_module(2, "test.other.eco", KMOD_CAP_SYSCALL_IMPL);
     KCHECK(m && nocap && m2);
 
-    KCHECK_EQ(KmodEcoRegister(0u, m->name, eco_test_handler),
+    kmod_syscall_fn tbl[KMOD_ECO_SYSCALL_MAX];
+    kmod_syscall_fn tbl2[KMOD_ECO_SYSCALL_MAX];
+    kmod_syscall_fn empty[KMOD_ECO_SYSCALL_MAX];
+    for (uint32_t i = 0; i < KMOD_ECO_SYSCALL_MAX; i++) {
+        tbl[i] = nullptr;
+        tbl2[i] = nullptr;
+        empty[i] = nullptr;
+    }
+    tbl[7u] = eco_test_handler;
+    tbl2[7u] = eco_test_handler2;
+
+    KCHECK_EQ(KmodEcoRegisterTable(0u, m->name, tbl, 8u),
               (int32_t)KMOD_ERR_INVAL);
-    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_MAX, m->name, eco_test_handler),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_MAX, m->name, tbl, 8u),
               (int32_t)KMOD_ERR_INVAL);
-    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, m->name, nullptr),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, nullptr, 8u),
               (int32_t)KMOD_ERR_INVAL);
-    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, "test.missing.eco",
-                              eco_test_handler),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, tbl, 0u),
+              (int32_t)KMOD_ERR_INVAL);
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, tbl,
+                                   KMOD_ECO_SYSCALL_MAX + 1u),
+              (int32_t)KMOD_ERR_INVAL);
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, empty, 8u),
+              (int32_t)KMOD_ERR_INVAL);
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, "test.missing.eco", tbl,
+                                   8u),
               (int32_t)KMOD_ERR_NOTFOUND);
-    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, nocap->name, eco_test_handler),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, nocap->name, tbl, 8u),
               (int32_t)KMOD_ERR_CAP);
     KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_NATIVE), 1);
     KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 0);
     KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, nullptr), kEcoEnosys);
 
-    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, m->name, eco_test_handler),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, tbl, 8u),
               (int32_t)KMOD_OK);
     KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 1);
     KCHECK_EQ(KmodEcoAvailable(9u), 0);
-    KCHECK_EQ(KmodEcoRegister(KMOD_ECO_LINUX, m2->name, eco_test_handler),
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m2->name, tbl, 8u),
               (int32_t)KMOD_ERR_EXISTS);
 
     TestFrame f;
     frame_reset(&f);
-    f.r[14] = 0x27u;
+    f.r[14] = 7u;
     f.r[8] = 0x11u;
     f.r[9] = 0x22u;
     f.r[12] = 0x33u;
     f.r[5] = 0x44u;
     f.r[7] = 0x55u;
     f.r[6] = 0x66u;
-    uint64_t r = KmodEcoDispatch(KMOD_ECO_LINUX, &f);
-    KCHECK_EQ_U64(r, 0xEC66554433221127ull);
+    KCHECK_EQ_U64(KmodEcoDispatch(KMOD_ECO_LINUX, &f),
+                  0xEC66554433221107ull);
+
+    /* 同一行未注册的列直接为空；越界调用号同样拒绝。 */
+    f.r[14] = 8u;
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, &f), kEcoEnosys);
+    f.r[14] = KMOD_ECO_SYSCALL_MAX;
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, &f), kEcoEnosys);
+
+    /* 原生行同样经由二维表：槽 30 的哨兵进入治理表并返回默认探针值。 */
+    f.r[14] = KMOD_SYSCALL_PROBE;
+    KCHECK_EQ_U64(KmodEcoDispatch(KMOD_ECO_NATIVE, &f),
+                  (uint64_t)KMOD_SYSCALL_PROBE_MAGIC);
+    f.r[14] = 127u;
+    KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_NATIVE, &f), kEcoEnosys);
+
+    /* 同一模块重注册整行覆盖：旧表项清空，新表项生效。 */
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m->name, tbl2, 8u),
+              (int32_t)KMOD_OK);
+    f.r[14] = 7u;
+    f.r[8] = 0x5Au;
+    KCHECK_EQ_U64(KmodEcoDispatch(KMOD_ECO_LINUX, &f),
+                  0xEC0200000000005Aull);
     KCHECK_EQ(KmodSyscallSlot(33u) != nullptr ? 1 : 0, 1);
     KCHECK(KmodSyscallSlot(33u)->fn != nullptr);
 
     KmodEcoUnregisterModule(m);
     KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 0);
+    f.r[14] = 7u;
     KCHECK_EQ(KmodEcoDispatch(KMOD_ECO_LINUX, &f), kEcoEnosys);
     KmodEcoUnregisterModule(m); /* 重复撤销幂等 */
+
+    /* 行清空后其他模块可以接管该 eco。 */
+    KCHECK_EQ(KmodEcoRegisterTable(KMOD_ECO_LINUX, m2->name, tbl, 8u),
+              (int32_t)KMOD_OK);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 1);
+    KmodEcoUnregisterModule(m2);
+    KCHECK_EQ(KmodEcoAvailable(KMOD_ECO_LINUX), 0);
     return 0;
 }
 
