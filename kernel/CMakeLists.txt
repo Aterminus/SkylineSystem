@@ -282,7 +282,7 @@ set(GEN_EXPORTS "${SKY_ROOT_DIR}/tools/bin/gen_component_exports")
 add_custom_command(
   OUTPUT "${KOUT_SRC}"
   COMMAND "${GEN_EXPORTS}" --ko-root "${SKY_KERNEL_BIN}/components" --out "${KOUT_SRC}"
-  DEPENDS ${COMP_KOS}
+  DEPENDS gen_component_exports ${COMP_KOS}
   COMMENT "Generating kernel component export table"
   VERBATIM)
 add_custom_command(
@@ -345,7 +345,7 @@ add_custom_command(
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${SKY_KERNEL_BIN}/components"
           "${CMAKE_BINARY_DIR}/kernel/saf-stage/components"
   COMMAND "${MAKE_SAF}" "${CMAKE_BINARY_DIR}/kernel/saf-stage" "${MODULES_SAF}"
-  DEPENDS ${COMP_KOS} ${LOADABLE_KOS}
+  DEPENDS make_modules_saf ${COMP_KOS} ${LOADABLE_KOS}
   COMMENT "Packing modules.saf"
   VERBATIM)
 

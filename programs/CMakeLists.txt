@@ -72,10 +72,13 @@ function(sky_program PROJ ELF_NAME)
             --no-dynamic-linker
             ${_objs} --no-as-needed -L "${SKY_LIB_BIN}" -l:libsky.so ${ARG_EXTRA_LIBS}
             -o "${_elf}"
-    DEPENDS ${_objs} lib_so
+    DEPENDS ${_objs} lib_so "${SKY_LIB_BIN}/libsky.so"
     COMMENT "LD(dyn) ${ELF_NAME}.elf"
     VERBATIM)
   add_custom_target("prog_${PROJ}" DEPENDS "${_elf}")
+  if(ARG_EXTRA_LIBS MATCHES "luajit")
+    add_dependencies("prog_${PROJ}" luajit_so)
+  endif()
 endfunction()
 
 # ---------------------------------------------------------------------------
@@ -139,8 +142,12 @@ add_custom_command(
   OUTPUT "${PROGRAMS_SAF}"
   COMMAND "${SKY_ROOT_DIR}/res/saf/saf-make" "${SKY_PROGRAMS_BIN}"
           "${PROGRAMS_SAF}" -q
-  DEPENDS prog_desktop prog_helloworld prog_helloworld2 prog_notepad
-          prog_installer prog_settings prog_explorer prog_dos prog_PureDOOM
+  DEPENDS saf-make
+          "${SKY_PROGRAMS_BIN}/desktop.elf" "${SKY_PROGRAMS_BIN}/hw.elf"
+          "${SKY_PROGRAMS_BIN}/hw2.elf" "${SKY_PROGRAMS_BIN}/notepad.elf"
+          "${SKY_PROGRAMS_BIN}/installer.elf" "${SKY_PROGRAMS_BIN}/settings.elf"
+          "${SKY_PROGRAMS_BIN}/explorer.elf" "${SKY_PROGRAMS_BIN}/dos.elf"
+          "${SKY_PROGRAMS_BIN}/doom.elf" ${DOS_COMS}
   COMMENT "Packing programs.saf"
   VERBATIM)
 
