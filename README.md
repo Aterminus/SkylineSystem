@@ -543,7 +543,7 @@ sh res/scripts/test/qemu_smoke.sh --wait 90 --disk disk.img
 它启动 QEMU（`-display none -serial file:`），等到 `desktop ready`（或
 `--no-desktop` 时等到 43 个 BOOT 模块就绪）就提前结束，然后逐项校验：
 `VMM: huge-page split self-test: PASS`、`KMOD_SELFTEST PASS 14/14`、
-`boot load: 43/43`、`kernel exports: 249/250`、桌面就绪，并拒绝 `STALL WATCHDOG` /
+`boot load: 43/43`、`kernel exports: 249..252`、桌面就绪，并拒绝 `STALL WATCHDOG` /
 `PANIC` / `Unhandled Exception` / `SYSTEM HALTED`。PASS 时退出 0。
 
 鼠标/多核合成门禁（同样跨平台，HMP 注入相对移动并做帧差）：
@@ -577,7 +577,7 @@ pwsh -File res/scripts/test/kmod_smoke.ps1 `
 
 期望：`KMOD SMOKE: PASS`，串口包含 `KMOD_SELFTEST PASS 14/14`、
 `[kmod] saf: 58 .ko accepted`、`[kmod] boot load: 43 requested, 43 ready, 0 failed`、
-`[kmod] kernel exports: 249/250 symbol(s)`、桌面 `PROCESS: 7`，且无异常/STALL。
+`[kmod] kernel exports: 249..252 symbol(s)`、桌面 `PROCESS: 7`，且无异常/STALL。
 另外检查 `[kdll] dynlink ready` 与 `[dosvm] dynlink: inject ... rc=0` 两行，
 它们证明统一模块类别与 DLL 式注入真的在跑。
 
