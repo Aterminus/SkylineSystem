@@ -32,6 +32,10 @@ struct KbdEvent;
  * 返回 >0 为子进程 pid，<0 为负 errno。幂等：重复调用由 SSFL 侧裁决。 */
 int linuxgui_start_demo(void);
 
+/* 开机自动拉起 X11 / Wayland 两套协议栈：先 tool 2/3（服务端），再 tool 4/5
+ * （客户端）。子进程连接失败自行重试；返回 0。 */
+void linuxgui_start_protocol_stacks(void);
+
 /* 主循环每帧调用：PING 就绪探测 + ENUM 枚举 + 新窗口挂载 + 脏带镜像。
  * 把本轮 Linux 窗口造成的损伤行带并入 [*py0, *py1)，有变化时置 *dirty。 */
 void linuxgui_tick(Compositor& comp, FrameBuffer* fb, bool* dirty,

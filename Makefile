@@ -223,6 +223,17 @@ endif
 linuxgui-demo:
 	bash res/scripts/pack_linuxgui_demo.sh
 
+# ---------------------------------------------------------------------------
+# X11 / Wayland 协议栈增量入盘: 先构建 SSFL/gui 下四个协议静态 ELF（源缺则
+# 跳过），再由 res/scripts/pack_linux_protocols.sh 增量打进 disk.img 根目录
+# （客体内 /mp/x11_server、/mp/x11_demo、/mp/wayland_server、/mp/wayland_demo）。
+# 不影响既有 linuxgui-demo 目标；源 ELF 缺失时脚本自行跳过。
+# ---------------------------------------------------------------------------
+.PHONY: linux-protocols
+linux-protocols:
+	@if [ -f SSFL/gui/Makefile ]; then $(MAKE) -C SSFL/gui; fi
+	bash res/scripts/pack_linux_protocols.sh
+
 .PHONY: clean
 clean:
 ifeq ($(KARCH),x86_64)

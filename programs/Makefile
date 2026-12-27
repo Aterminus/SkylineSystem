@@ -48,6 +48,11 @@ all: ../res/saf/saf-make
 	@# 缺源时脚本自行跳过，不打断 programs 打包。详见 res/scripts/pack_linuxgui_demo.sh。
 	@bash ../res/scripts/pack_linuxgui_demo.sh || echo "WARN: linuxgui_demo 打包跳过"
 
+	@# X11 / Wayland 协议栈四个静态 ELF（eco=1 经槽 402 tool_id=2..5 拉起）：
+	@# 源 ELF 存在才增量入盘到 /mp/<name>；干净检出 / 协议栈未构建时脚本自行跳过，
+	@# 不打断 programs 打包。详见 res/scripts/pack_linux_protocols.sh。
+	@bash ../res/scripts/pack_linux_protocols.sh || echo "WARN: linux protocol ELFs 打包跳过"
+
 	@# 共享库 (动态链接): 内核从 /mp/libsky.so 加载, 所以必须进盘。
 	@# 动态链接现在是**默认**产物, 所以缺这个库就是硬错误 —— 早点报出来,
 	@# 别等到程序链接时才莫名其妙地 "cannot find -l:libsky.so"。

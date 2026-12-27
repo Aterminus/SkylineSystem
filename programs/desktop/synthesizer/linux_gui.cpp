@@ -21,6 +21,10 @@
 /* 402 通用外部工具入口：tool_id=1 启动 /mp/linuxgui_demo（SSFL 侧实现）。 */
 #define LINUXGUI_TOOL_SLOT   402u
 #define LINUXGUI_TOOL_ID     1u
+#define LINUXGUI_TOOL_X11_SERVER     2u
+#define LINUXGUI_TOOL_WL_SERVER      3u
+#define LINUXGUI_TOOL_X11_DEMO       4u
+#define LINUXGUI_TOOL_WL_DEMO        5u
 
 /* 经原生桥（槽 403）发起一次调用。a1/a2/a3 为 op 对应的入参。 */
 static int64_t bridge(uint32_t op, uint64_t a1, uint64_t a2, uint64_t a3) {
@@ -59,6 +63,12 @@ bool linuxgui_is_linux(const WmClient* c) {
     return c != nullptr && c->is_linux;
 }
 
+/* 经 402 槽启动指定 tool_id 的外部 ELF；返回子 pid 或负 errno。 */
+static int64_t start_tool(uint32_t tool_id) {
+    return (int64_t)syscall(LINUXGUI_TOOL_SLOT, tool_id,
+                            0ull, 0ull, 0ull, 0ull, 0ull);
+}
+
 int linuxgui_start_demo(void) {
     int64_t pid = (int64_t)syscall(LINUXGUI_TOOL_SLOT, LINUXGUI_TOOL_ID,
                                    0ull, 0ull, 0ull, 0ull, 0ull);
@@ -69,6 +79,19 @@ int linuxgui_start_demo(void) {
     linuxgui_log("[linuxgui] demo launched pid=%llu\n",
                  (unsigned long long)pid);
     return (int)pid;
+}
+
+void linuxgui_start_protocol_stacks(void) {
+    /* 服务端先于客户端拉起：2 X11 服务端、3 Wayland 服务端，再 4/5 客户端。
+     * 客户端连接失败由其自身重试；这里不阻塞等待。 */
+    int64_t x11_server = start_tool(LINUXGUI_TOOL_X11_SERVER);
+    int64_t wl_server  = start_tool(LINUXGUI_TOOL_WL_SERVER);
+    int64_t x11_demo   = start_tool(LINUXGUI_TOOL_X11_DEMO);
+    int64_t wl_demo    = start_tool(LINUXGUI_TOOL_WL_DEMO);
+    linuxgui_log("[linuxgui] x11 stack launched server_pid=%lld demo_pid=%lld\n",
+                 (long long)x11_server, (long long)x11_demo);
+    linuxgui_log("[linuxgui] wayland stack launched server_pid=%lld demo_pid=%lld\n",
+                 (long long)wl_server, (long long)wl_demo);
 }
 
 /* KBD_* 键码 -> skygui 特殊键码；可打印 ASCII 原样透传。 */

@@ -2216,6 +2216,10 @@ int main(){
          * SSFL 桥 ENUM 上报后才由 linuxgui_tick 挂载；此处只负责启动进程。
          * 便于 QEMU 冒烟自动化：串口关键字 "[linuxgui] demo launched"。 */
         linuxgui_start_demo();
+        /* 演示之后自动拉起 X11 / Wayland 两套协议栈（tool 2/3 服务端，4/5
+         * 客户端）；串口打点 "[linuxgui] x11 stack launched" 与
+         * "[linuxgui] wayland stack launched"。 */
+        linuxgui_start_protocol_stacks();
     } else {
         char dm[112];
         int dn = snprintf(dm, sizeof(dm),

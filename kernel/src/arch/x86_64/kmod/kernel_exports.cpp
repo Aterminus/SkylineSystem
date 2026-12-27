@@ -32,6 +32,7 @@
 #include <stdarg.h>
 #include <klib/kprintf.h>
 #include <mem/heap.h>
+#include <arch/x86_64/vmm/vmm.h>
 #endif
 
 /* ================================================================== */
@@ -114,6 +115,12 @@ extern "C" kmod_export_t __kout_end[];
 
 KMOD_KEXPORT(kmalloc, KMOD_CONTRACT_KERNEL_MEM, 1u, KMOD_SYM_FUNC);
 KMOD_KEXPORT(kfree, KMOD_CONTRACT_KERNEL_MEM, 1u, KMOD_SYM_FUNC);
+/* 共享物理页引用计数：供 SSFL memfd/共享映射等独立模块按 kernel.mem.v1
+ * 契约管理跨进程共享帧的生命周期。 */
+KMOD_KEXPORT_STR("_Z13RefSharedPhysm", RefSharedPhys,
+                 KMOD_CONTRACT_KERNEL_MEM, 1u, KMOD_SYM_FUNC);
+KMOD_KEXPORT_STR("_Z15UnrefSharedPhysm", UnrefSharedPhys,
+                 KMOD_CONTRACT_KERNEL_MEM, 1u, KMOD_SYM_FUNC);
 
 KMOD_KEXPORT_AS(kprintf_, printf_, KMOD_CONTRACT_KERNEL_LOG, 1u,
                 KMOD_SYM_FUNC);
