@@ -128,10 +128,13 @@ extern "C" int32_t test_perm_run(void)
         }
     }
 
-    /* ---- P11: Linux 373 条需求表抽检 ---- */
-    KCHECK_EQ(KmodPermLinuxKnownCount(), 373u);
+    /* ---- P11: Linux 需求表抽检（373 条 SSFL + 335 skygui_ctl） ---- */
+    KCHECK_EQ(KmodPermLinuxKnownCount(), 374u);
     {
         int known = 0;
+        const uint64_t g = KmodPermLinuxReq(335, &known); /* skygui_ctl */
+        KCHECK(known);
+        KCHECK((g & kCompat) == g);                     /* GUI 桥在兼容集内 */
         const uint64_t r0 = KmodPermLinuxReq(0, &known);
         KCHECK(known);
         KCHECK((r0 & kCompat) == r0);                    /* read 在兼容集内 */

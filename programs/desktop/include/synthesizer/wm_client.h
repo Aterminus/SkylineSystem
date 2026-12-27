@@ -46,6 +46,18 @@ struct WmClient {
     int32_t         savedX, savedY;
     uint8_t         rzDir;           /* bit0 L, bit1 R, bit2 T, bit3 B          */
     int32_t         rsX, rsY, rsW, rsH, rsMX, rsMY;
+
+    /* ---- Linux GUI（skygui）接入态（linux_gui.cpp 填充） -----------------
+     * Linux 窗口复用本结构挂到通用 WM 链路；place.proto 恒为 0（无协议页
+     * 握手）。下面这些字段只在 is_linux == true 时有效。 */
+    bool            is_linux;
+    uint32_t        linux_win_id;
+    uint64_t        linux_surface_va;  /* 对端内容表面在 desktop 地址空间的 VA */
+    uint32_t        linux_w, linux_h, linux_pitch;
+    uint64_t        linux_last_seq;    /* 已消费的最近 commit_seq              */
+    bool            linux_mirrored;    /* 首帧内容是否已镜像过                 */
+    uint32_t        linux_buttons;     /* 上一次样本按键位图（边沿判定用）      */
+    char            linux_title[48];    /* 标题自有拷贝（desc.title 寿命不保证） */
 };
 
 WmClient* wm_client_spawn   (Compositor& comp, FrameBuffer* fb, const char* elf,
@@ -54,6 +66,21 @@ WmClient* wm_client_spawn   (Compositor& comp, FrameBuffer* fb, const char* elf,
 WmClient* wm_client_spawn_external(Compositor& comp, FrameBuffer* fb,
                                 const char* title, uint32_t bodyW, uint32_t bodyH,
                                 uint32_t paperRGB, uint32_t dx, uint32_t dy);
+
+/* 挂载一个由 SSFL 桥枚举出来的 Linux 窗口：desktop 自有 surfW×surfH 阴影表面，
+ * chrome 由 SkyPaintChromeSized 绘制；内容表面 / 协议页均不由外部进程共享。
+ * 失败返回 nullptr（不登记 layer）。 */
+WmClient* wm_client_attach_linux(Compositor& comp, FrameBuffer* fb,
+                                uint32_t win_id, uint32_t pid,
+                                uint32_t w, uint32_t h, uint32_t pitch,
+                                uint64_t surface_va, const char* title,
+                                uint32_t paperRGB, uint32_t dx, uint32_t dy);
+
+/* 把 Linux 内容表面按 commit_seq / 脏带镜像到自有阴影表面的内容区。
+ * 损伤行带并入 [*py0,*py1)，有变化时置 *dirty。seq 跳变或脏带非法时整窗镜像。 */
+void wm_client_linux_mirror(WmClient* c, uint32_t commit_seq,
+                            uint32_t dirty_y0, uint32_t dirty_y1,
+                            int32_t* py0, int32_t* py1, bool* dirty);
 WmClient* wm_client_hit     (int32_t x, int32_t y);  /* topmost client body at point */
 
 /* ---- interactive resize (8 directions, same model as the console) -------

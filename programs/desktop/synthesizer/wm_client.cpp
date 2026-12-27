@@ -4,8 +4,10 @@
 // synthesizer/wm_client.cpp — generic windowed-client management.
 #include <synthesizer/wm_client.h>
 #include <graphic/fb.h>
+#include <graphic/skygui_abi.h>
 #include "sky_style.h"
 #include "sky_policy.h"
+#include "linux_gui.h"
 #include <syscall.h>
 #include <stdlib.h>
 #include <string.h>
@@ -210,6 +212,7 @@ static void wm_unmap_shared(const SkyWinPlacement* p) {
 
 static void wm_drop(Compositor& comp, WmClient* c) {
     wm_diag_str("drop", c->title);
+    if (c->is_linux) linuxgui_on_drop(c);   /* 通知 SSFL 桥回收对端窗口对象 */
     comp.UnregisterWindow(&c->win);
     /* 归还桌面 pagemap 里为这个窗口映射的两张共享页 (surface + 协议页)。
        为什么必须有: SpawnWindowedApp 成功路径**从不** sys_munmap —— 只有它的
@@ -239,6 +242,12 @@ static void wm_drop(Compositor& comp, WmClient* c) {
 
 void wm_client_close(Compositor& comp, WmClient* c) {
     if (!c || !c->used) return;
+    if (c->is_linux) {
+        /* Linux 窗口：优先投递 CLOSE 请求优雅退出，不在此处强杀；窗口等属主
+         * 退出事件 / sweep 探活兜底摘除（见 linuxgui_on_close）。 */
+        linuxgui_on_close(c);
+        return;
+    }
     if (c->place.client_pid) sys_kill(c->place.client_pid, 9);
     wm_drop(comp, c);
 }
@@ -413,6 +422,140 @@ WmClient* wm_client_spawn_external(Compositor& comp, FrameBuffer* fb,
     }
     wm_diag_str("spawn-external", title);
     return c;
+}
+
+/* ---- Linux GUI（skygui）挂载与镜像 ------------------------------------- */
+WmClient* wm_client_attach_linux(Compositor& comp, FrameBuffer* fb,
+                                uint32_t win_id, uint32_t pid,
+                                uint32_t w, uint32_t h, uint32_t pitch,
+                                uint64_t surface_va, const char* title,
+                                uint32_t paperRGB, uint32_t dx, uint32_t dy) {
+    WmClient* c = nullptr;
+    for (int i = 0; i < WM_MAX_CLIENTS; i++)
+        if (!g_clients[i].used) { c = &g_clients[i]; break; }
+    if (!c) return nullptr;
+    memset(c, 0, sizeof(*c));
+
+    /* 防御性几何钳制：下限跟既有窗口最小尺寸，上限跟 ABI 允许范围。 */
+    if (w < SKYWIN_MIN_W) w = SKYWIN_MIN_W;
+    if (h < SKYWIN_MIN_H) h = SKYWIN_MIN_H;
+    if (w > SKYGUI_MAX_W) w = SKYGUI_MAX_W;
+    if (h > SKYGUI_MAX_H) h = SKYGUI_MAX_H;
+
+    const uint32_t surfW = w + 2u * SKYWIN_SHADOW;
+    const uint32_t surfH = h + 2u * SKYWIN_SHADOW;
+    uint64_t winBytes = (uint64_t)surfW * surfH * sizeof(uint32_t);
+    uint32_t* surf = (uint32_t*)malloc((size_t)winBytes);
+    if (!surf) return nullptr;
+    memset(surf, 0, (size_t)winBytes);
+
+    /* 标题自有拷贝（desc.title 寿命由 SSFL 持有，不保证跨帧稳定）。 */
+    c->linux_title[0] = '\0';
+    if (title) {
+        uint32_t t = 0;
+        for (; t < sizeof(c->linux_title) - 1u && title[t]; t++)
+            c->linux_title[t] = title[t];
+        c->linux_title[t] = '\0';
+    }
+
+    FrameBuffer wb;
+    wb.BaseAddress       = (void*)surf;
+    wb.BufferSize        = winBytes;
+    wb.Width             = surfW;
+    wb.Height            = surfH;
+    wb.PixelsPerScanLine = surfW;
+    SkyPaintChromeSized(&wb, (int32_t)surfW, (int32_t)surfH,
+                        (int32_t)w, (int32_t)h, 0,
+                        c->linux_title[0] ? c->linux_title : "Linux", paperRGB);
+
+    c->used       = true;
+    c->is_linux      = true;
+    c->linux_win_id  = win_id;
+    c->linux_surface_va = surface_va;
+    c->linux_w    = w;
+    c->linux_h    = h;
+    c->linux_pitch = pitch ? pitch : w * 4u;
+    c->linux_last_seq = 0;
+    c->linux_mirrored = false;
+    c->linux_buttons = 0;
+    c->title      = c->linux_title;
+    c->paperRGB   = paperRGB;
+    c->bodyW      = w;
+    c->bodyH      = h;
+
+    c->place.desk_surf  = (uint64_t)(uintptr_t)surf;
+    c->place.client_pid = pid;
+    c->place.w = surfW;
+    c->place.h = surfH;
+    c->place.x = (fb && fb->Width  > surfW)
+                     ? (uint32_t)((fb->Width  - surfW) / 2u) : 0u;
+    c->place.y = (fb && fb->Height > surfH)
+                     ? (uint32_t)((fb->Height - surfH) / 2u) : 0u;
+    c->place.proto = 0;     /* 无协议页握手 */
+
+    rz_apply(c, (int32_t)c->place.x + (int32_t)dx,
+             (int32_t)c->place.y + (int32_t)dy,
+             (int32_t)w, (int32_t)h, nullptr, 0);
+
+    c->layer = comp.RegisterWindowAuto(&c->win);
+    if (!c->layer) {
+        free(surf);
+        c->place.desk_surf = 0;
+        c->used = false;
+        return nullptr;
+    }
+    wm_diag_str("spawn-linux", c->title);
+    return c;
+}
+
+void wm_client_linux_mirror(WmClient* c, uint32_t commit_seq,
+                            uint32_t dirty_y0, uint32_t dirty_y1,
+                            int32_t* py0, int32_t* py1, bool* dirty) {
+    if (!c || !c->is_linux || c->minimized) return;
+    const uint32_t* src = (const uint32_t*)c->linux_surface_va;
+    if (!src) return;
+
+    const bool first = !c->linux_mirrored;
+    /* 脏带可用前提：seq 连续（仅 +1）且带非空、落在内容区内。否则整窗镜像，
+     * 保证漏帧不留残影。 */
+    const bool exact = !first &&
+        commit_seq == c->linux_last_seq + 1u &&
+        dirty_y1 > dirty_y0 && dirty_y1 <= c->linux_h &&
+        dirty_y0 < c->linux_h;
+    uint32_t r0, r1;
+    if (exact) { r0 = dirty_y0; r1 = dirty_y1; }
+    else       { r0 = 0u;       r1 = c->linux_h; }
+
+    const int32_t M    = (int32_t)SKYWIN_SHADOW;
+    const uint32_t contentX = (uint32_t)M + SKYWIN_CONTENT_INSET;
+    const uint32_t contentY = (uint32_t)M + SKYWIN_TITLE_H;
+    int32_t copyW = (int32_t)c->linux_w;
+    const int32_t bodyContentW = (int32_t)c->bodyW -
+                                 2 * (int32_t)SKYWIN_CONTENT_INSET;
+    if (copyW > bodyContentW) copyW = bodyContentW;
+    if (copyW <= 0) return;
+
+    uint32_t* dst = (uint32_t*)c->place.desk_surf;
+    const int32_t dstPitch   = (int32_t)c->place.w;
+    const int32_t srcPitchPx = (int32_t)(c->linux_pitch / 4u);
+    for (uint32_t r = r0; r < r1; r++) {
+        const uint32_t* sp = src + (uint64_t)r * (uint64_t)srcPitchPx;
+        uint32_t* dp = dst + (uint64_t)(contentY + r) * (uint64_t)dstPitch + contentX;
+        memcpy(dp, sp, (size_t)copyW * sizeof(uint32_t));
+    }
+
+    c->linux_mirrored = true;
+    c->linux_last_seq = commit_seq;
+
+    /* 内容坐标 -> 屏幕行带（上下各留 4px 余量，吸收圆角/投影/光标跨行）。 */
+    int32_t top    = c->bodyY + (int32_t)SKYWIN_TITLE_H + (int32_t)r0 - 4;
+    int32_t bottom = c->bodyY + (int32_t)SKYWIN_TITLE_H + (int32_t)r1 + 4;
+    if (top < c->bodyY) top = c->bodyY;
+    if (bottom > c->bodyY + (int32_t)c->bodyH)
+        bottom = c->bodyY + (int32_t)c->bodyH;
+    if (py0 && top < *py0)   *py0 = top;
+    if (py1 && bottom > *py1) *py1 = bottom;
+    if (dirty) *dirty = true;
 }
 
 WmClient* wm_client_hit(int32_t x, int32_t y) {

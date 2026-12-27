@@ -215,6 +215,14 @@ $(IMAGE_NAME).iso $(IMAGE_NAME).hdd:
 	@echo "error: SkylineBoot currently builds only for x86_64 (KARCH=$(KARCH))" >&2; exit 1
 endif
 
+# ---------------------------------------------------------------------------
+# skygui Linux 演示程序增量入盘: 把 SSFL/gui/linux_gui_demo 打进 disk.img 根目录
+# （客体内 /mp/linuxgui_demo）。源 ELF 缺失时脚本自行跳过, 不影响 kernel/ISO 构建。
+# ---------------------------------------------------------------------------
+.PHONY: linuxgui-demo
+linuxgui-demo:
+	bash res/scripts/pack_linuxgui_demo.sh
+
 .PHONY: clean
 clean:
 ifeq ($(KARCH),x86_64)

@@ -22,6 +22,7 @@
 #include <mouse/ps2.h>
 #include <synthesizer/window.h>
 #include <synthesizer/wm_client.h>
+#include <synthesizer/linux_gui.h>
 /* __thread 消除全局缓冲的非重入问题 (合成器 worker 线程
    并行调用 to_string 时互不踩踏) */
 static __thread char intTo_stringOutput[128];
@@ -2211,6 +2212,10 @@ int main(){
         bootSettingsClient =
             wm_client_spawn(comp, &fb, "/mp/settings.elf", "Settings",
                             620u, 360u, 0xFF121218u, 40u, 40u);
+        /* Linux GUI 演示：开机自动拉起一次（syscall 402 tool_id=1）。窗口要等
+         * SSFL 桥 ENUM 上报后才由 linuxgui_tick 挂载；此处只负责启动进程。
+         * 便于 QEMU 冒烟自动化：串口关键字 "[linuxgui] demo launched"。 */
+        linuxgui_start_demo();
     } else {
         char dm[112];
         int dn = snprintf(dm, sizeof(dm),
@@ -2780,7 +2785,28 @@ int main(){
 
                     if (ctrl && alt) {
                         const char k = (char)ke.key;
-                        if (k == 'b' || k == 'B')
+                        if (k == 'g' || k == 'G') {
+                            /* Linux GUI 演示：先确保进程已启动，再把已挂载的
+                             * Linux 窗口置顶 / 聚焦；窗口本体由 ENUM 挂载。 */
+                            linuxgui_start_demo();
+                            WmClient* lc = nullptr;
+                            const int nc = wm_client_count();
+                            for (int li = 0; li < nc; li++) {
+                                WmClient* x = wm_client_by_order(li);
+                                if (x && x->is_linux) { lc = x; break; }
+                            }
+                            if (lc) {
+                                if (lc->minimized) {
+                                    bool ld = false;
+                                    wm_client_restore(comp, lc, fb_width,
+                                        fb_height, (int32_t)barH, &ld);
+                                }
+                                comp.RaiseWindow(&lc->win);
+                                wm_focus_immediate(lc->place.client_pid);
+                            }
+                            shortcutDirty = true;
+                        }
+                        else if (k == 'b' || k == 'B')
                             shortcutDirty |= start_menu_toggle();
                         else if (k == 'e' || k == 'E') {
                             /* 无鼠标/无头门禁的直达入口；菜单开着时先关掉，
@@ -2871,6 +2897,10 @@ int main(){
                         }
                     }
                 }
+                /* Linux 窗口键盘转发：焦点在 Linux 窗口时经 403 INPUT 投递；
+                 * 对话框 / 开始菜单独占期间不转发，避免快捷键泄漏到对端。 */
+                if (!g_dlg.open && !g_startOpen)
+                    linuxgui_keyboard(&ke);
                 wmKbdCursor++;
             }
             if (wmKbdSlot >= 0) kbd_reader_setpos(wmKbd, wmKbdSlot, wmKbdCursor);
@@ -3018,14 +3048,18 @@ int main(){
             static int32_t  lastMx = -1, lastMy = -1;
             static uint32_t lastBtn = 0xFFFFFFFFu;
             static uint64_t lastMlog = 0;
-            const uint32_t btn = (uint32_t)((ml ? 1u : 0u) | (mr ? 2u : 0u));
+            const uint32_t btn = (uint32_t)((ml ? 1u : 0u) | (mr ? 2u : 0u) |
+                                            (p->middle ? 4u : 0u));
             WmClient* mc = wm_client_hit(mx, my);
             if (!mc) {
                 lastMx = -1; lastMy = -1; lastBtn = 0xFFFFFFFFu;
             } else if (mx != lastMx || my != lastMy || btn != lastBtn) {
                 const bool btnEdge = (btn != lastBtn);
                 lastMx = mx; lastMy = my; lastBtn = btn;
-                if (wm_client_push_mouse(mc, mx, my, btn)) {
+                if (linuxgui_is_linux(mc)) {
+                    /* Linux 窗口：内容事件走 403 INPUT 桥（无协议页鼠标槽）。 */
+                    linuxgui_mouse(mc, mx, my, btn, 0u);
+                } else if (wm_client_push_mouse(mc, mx, my, btn)) {
                     /* 串口打点: 按键沿必打 (门禁用), 纯移动最多 2 Hz, 免得刷屏。 */
                     if (btnEdge || now - lastMlog >= tsc_per_ms * 500u) {
                         char mm[112];
@@ -3054,6 +3088,7 @@ int main(){
                16ms 冷却把连续渲染客户端 (DOOM) 的新帧合成为 ~60Hz 上限,
                避免重活占满 CPU 又把鼠标采样拖涩。 */
             bool clientFrame = wm_clients_new_frame() != 0;
+            if (linuxgui_has_new_frame()) clientFrame = true;
             if (place.proto) {
                 uint64_t cs = *(volatile uint64_t*)(place.proto +
                                                     SKYWIN_PROTO_OUT_SEQ * 8u);
@@ -3823,6 +3858,9 @@ int main(){
            recomposed at its own pace instead of the 2 Hz idle fallback. */
         wm_clients_poll_output(&wmDirty, &dmg_y0, &dmg_y1);
 
+        /* Linux GUI 适配器：ENUM 新窗口 / 挂载 / 脏带镜像 / 损伤带并入。 */
+        linuxgui_tick(comp, &fb, &wmDirty, &dmg_y0, &dmg_y1);
+
         /* ---- client -> WM command mailbox (Settings / Installer) ----------
            Settings 选择 /mp/theme_*.lua 后发 SKYWIN_CMD_LOAD_LUA；这里直接
            重跑 Lua（壁纸 framebuffer + 运行期窗口样式都被脚本更新），然后
@@ -3945,6 +3983,8 @@ int main(){
         }
 
         wm_refocus();   /* keyboard focus tracks the topmost visible window */
+        /* Linux 窗口焦点变迁：向离开/进入的对端投递 FOCUS_OUT/IN。 */
+        linuxgui_focus_poll(wm_client_find_pid(press_focus_pid));
 
         /* 重活段期间到达的新帧必须在这里再查一次。
            循环开头那次 clientFrame 探测发生在窗口交互/上一次合成**之前**;

@@ -162,7 +162,7 @@ bin/memops_asan: memops/main.cpp memops/memops_shim.c
 	  $(MEM_INC) memops/main.cpp bin/memops_shim_asan.o bin/memops_asan_obj.o -o $@ $(LDLIBS)
 
 .PHONY: all slub slub-poison fc fc-asan sched clean art-mini art-replay alloc fuzz \
-        memops memops-bench memops-asan kmod kmod-asan stdc meme
+        memops memops-bench memops-asan kmod kmod-asan stdc meme skygui-abi
 all: slub slub-poison fc sched memops
 
 slub: bin/slub_test
@@ -276,3 +276,14 @@ bin/skyext4_test: fs/ext4_test.cpp ../kernel/modules/common/fs/skyext4/skyext4_c
 bin/skyfat_test: fs/fat_test.cpp ../kernel/modules/common/fs/skyfat/skyfat_core.cpp ../kernel/include/fs/skyfat_core.h ../kernel/include/fs/skyblkdev.h
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) -DSKYFS_HOST_TEST fs/fat_test.cpp ../kernel/modules/common/fs/skyfat/skyfat_core.cpp -o $@ $(LDLIBS)
+
+# ============================================================================
+# skygui ABI 冻结布局宿主校验（纯 C，只依赖 lib/include/graphic/skygui_abi.h）
+#   make skygui-abi && ./bin/skygui_abi_check
+# ============================================================================
+.PHONY: skygui-abi
+skygui-abi: bin/skygui_abi_check
+
+bin/skygui_abi_check: skygui/abi_check.c
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -I ../lib/include skygui/abi_check.c -o $@ $(LDLIBS)
