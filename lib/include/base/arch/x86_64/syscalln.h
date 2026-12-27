@@ -47,5 +47,7 @@
 #define SYSCALL_CHILD_EVENT     31
 /* 33: 进程描述符 eco 编号控制：a0=0 GET，a0=1 SET(a1=eco)，a0=2 QUERY(a1=eco)。 */
 #define SYSCALL_ECO             33
+/* 34: vperm 虚拟权限管理槽：0 GET / 1 QUERY / 2 DROP / 3 SET / 4 AUDIT / 5 COUNTERS。 */
+#define SYSCALL_VPERM           34
 
 #endif

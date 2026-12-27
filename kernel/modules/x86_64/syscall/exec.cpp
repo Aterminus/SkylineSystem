@@ -11,6 +11,7 @@
 #include <elf/elf_image.h>  // kelf_read_file / kelf_validate_image
 #include <arch/x86_64/cpu/smap.h>   // SmapGuard for direct user access
 #include <arch/x86_64/smp/cpu_offline.h>
+#include <kmod/kmod_perm.h>         // 纯内联掩码计算，无未导出符号依赖
 
 extern int has_rdrand(void);
 extern uint64_t rdrand64_retry(int retries);
@@ -285,6 +286,10 @@ uint64_t sys_load(uint64_t u_pathname, uint64_t u_argv, uint64_t u_envp, \
     }
     /* eco 编号继承调用者：替换镜像后仍按原来的生态行路由系统调用。 */
     parent->eco = caller->eco;
+    /* 子进程权限：取调用者现有 vperm 与子进程域掩码的交集，任何路径不得提权；
+       Linux 行用兼容域，原生行用非信任用户域。 */
+    parent->vperm = __atomic_load_n(&caller->vperm, __ATOMIC_ACQUIRE) &
+                    KmodPermChildMask(parent->eco);
     /* 子进程退出事件（syscall 31）接线：客户端进程挂到调用者名下，退出时
        FinalizeProcExit/DeleteProc 会把 {pid, exit_code} 推给调用者的事件
        ring（desktop 每帧 sys_child_event 弹出 → 立即回收窗口）。所有失败

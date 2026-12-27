@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <kmod/kmod_abi.h>
 #include <kmod/kmod_seats.h>
+#include <kmod/kmod_perm.h>
 
 #ifdef __cplusplus
 extern "C" {

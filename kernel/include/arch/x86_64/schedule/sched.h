@@ -141,6 +141,10 @@ typedef struct proc_t {
        的外部模块提供。默认 0，fork 与 sys_load 创建的子进程继承父进程；
        由 SYSCALL_ECO(33) 切换。 */
     uint32_t eco;
+    /* 虚拟权限位图（vperm，见 kmod/kmod_perm.h）：进程实际持有的权限位，
+       初始化规则见 KmodPermDefaultMaskFor，fork 按行策略封顶继承，exec 子进程
+       按 KmodPermChildMask 取交集；跨 eco 切换后按新行策略自动收窄。 */
+    uint64_t vperm;
     /* 引用计数 —— 根治 exiting 的 check-then-act。
        计数语义: 1 = 进程表引用; 每持指针跨锁/跨上下文的路径
        proc_get/proc_put 配对 (children 遍历、kill 对端、waitpid)。
@@ -261,6 +265,9 @@ namespace Schedule{
     proc_t *ForkProcess();
     thread_t *this_thread();
     proc_t *this_proc();
+    /* 按 pid 在 pid2proc_tree 查找进程（持 PID2PROC_TREE_LOCK）；找不到返回 NULL。
+       用于 vperm 管理槽的目标定位；返回值带 1 个引用，调用方用完须 proc_put。 */
+    proc_t *FindProcById(uint64_t pid);
     void Exit(int32_t code);
     void Yield();
     void PAUSE();

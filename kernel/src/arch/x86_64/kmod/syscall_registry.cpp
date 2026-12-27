@@ -29,11 +29,13 @@
  *     例外：exit(9) 固定语义不返回，不做 epoch 包裹（避免计数泄漏）。
  * ==========================================================================*/
 #include <kmod/kmod_internal.h>
+#include <kmod/kmod_perm.h>
 
 /* 与 kernel/include/arch/x86_64/schedule/syscalln.h 的 SYSCALL_SCHED_CTL 一致。
  * 放在宿主编译分支之外：host 构建也要初始化该槽（实现是 ENOSYS 桩）。 */
 #define KMOD_SYSCALL_SCHED_CTL 32u
 #define KMOD_SYSCALL_ECO 33u
+#define KMOD_SYSCALL_VPERM 34u
 
 #ifdef __KERNEL_TEST_HOST__
 #include <cstring>
@@ -446,8 +448,125 @@ uint64_t sc_eco_impl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
         if (target != KMOD_ECO_NATIVE && !KmodEcoAvailable(target))
             return sc_err(KMOD_SC_ENOSYS);
         p->eco = target;
+        /* 切换到新行后按新行策略封顶，清除该行不授予的残留位 */
+        p->vperm &= KmodPermRowPolicyConst(target);
         return 0ull;
     }
+    return sc_err(KMOD_SC_EINVAL);
+#endif
+}
+
+/* 前向声明：user_copy 定义在本文件后部 */
+bool user_copy(void *dst, const void *src, uint64_t n);
+
+/* 34: vperm 虚拟权限管理槽（0..63 保留区调试槽，不进 0..31 固定契约表）。
+ *   a0=0 GET(a1=out vperm, a2=out row)      -> 有效权限 eff
+ *   a0=1 QUERY(a1=eco)                       -> 该行策略掩码（需 GOV_MOD_QUERY）
+ *   a0=2 DROP(a1=bits)                        -> 剩余 vperm（单向降权）
+ *   a0=3 SET(a1=domain, a2=pid)               -> 0；仅 IsTrusted，pid=0 自身
+ *   a0=4 AUDIT(a1=buf, a2=cap, a3=start_seq) -> 写入条数；仅 IsTrusted
+ *   a0=5 AUDIT_COUNTERS(a1=out)               -> 0；仅 IsTrusted
+ * 宿主测试不链接调度器，返回 -ENOSYS。 */
+uint64_t sc_vperm_impl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                       uint64_t a4, uint64_t a5, void *frame)
+{
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    (void)frame;
+#ifdef __KERNEL_TEST_HOST__
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    return sc_err(KMOD_SC_ENOSYS);
+#else
+    proc_t *p = Schedule::this_proc();
+    if (!p)
+        return sc_err(KMOD_SC_ESRCH);
+
+    if (a0 == 0ull) {
+        const uint64_t eff = KmodPermEffective(
+            __atomic_load_n(&p->vperm, __ATOMIC_ACQUIRE), p->eco);
+        bool ok = true;
+        if (a1)
+            ok = user_copy(reinterpret_cast<void *>(a1), &p->vperm,
+                           sizeof(p->vperm)) && ok;
+        if (a2) {
+            const uint64_t row = KmodPermRowPolicy(p->eco);
+            ok = user_copy(reinterpret_cast<void *>(a2), &row, sizeof(row)) && ok;
+        }
+        return ok ? eff : sc_err(KMOD_SC_EFAULT);
+    }
+
+    if (a0 == 1ull) {
+        const uint64_t eff = KmodPermEffective(p->vperm, p->eco);
+        if ((eff & VPERM_GOV_MOD_QUERY) != VPERM_GOV_MOD_QUERY)
+            return sc_err(KMOD_SC_EPERM);
+        if ((uint64_t)(uint32_t)a1 != a1 || a1 >= KMOD_ECO_MAX)
+            return sc_err(KMOD_SC_EINVAL);
+        return KmodPermRowPolicy((uint32_t)a1);
+    }
+
+    if (a0 == 2ull) {
+        const uint64_t next = KmodPermDrop(
+            __atomic_load_n(&p->vperm, __ATOMIC_ACQUIRE), a1);
+        __atomic_store_n(&p->vperm, next, __ATOMIC_RELEASE);
+        return next;
+    }
+
+    if (a0 == 3ull) {
+        if (!p->IsTrusted)
+            return sc_err(KMOD_SC_EPERM);
+        if (a1 >= VPERM_DOMAIN__COUNT)
+            return sc_err(KMOD_SC_EINVAL);
+        proc_t *target = p;
+        if (a2 != 0ull) {
+            target = Schedule::FindProcById(a2);
+            if (!target)
+                return sc_err(KMOD_SC_ESRCH);
+        }
+        const uint64_t next = KmodPermApplyDomain((uint32_t)a1, target->eco);
+        __atomic_store_n(&target->vperm, next, __ATOMIC_RELEASE);
+        if (target != p)
+            proc_put(target); /* FindProcById 返回带引用的目标 */
+        KmodPermAdminOp();
+        return 0ull;
+    }
+
+    if (a0 == 4ull) {
+        if (!p->IsTrusted)
+            return sc_err(KMOD_SC_EPERM);
+        if (a1 == 0ull || a2 == 0ull)
+            return sc_err(KMOD_SC_EINVAL);
+        /* 先落到内核栈局部，再经 user_copy 写入用户缓冲（CoW/范围校验）。 */
+        vperm_audit_record_t local[16];
+        const uint64_t n = KmodPermAuditSnapshot(local, a2, a3);
+        const uintptr_t base = (uintptr_t)a1;
+        bool ok = true;
+        for (uint64_t i = 0ull; i < n && ok; i++) {
+            ok = user_copy(reinterpret_cast<void *>(
+                               base + i * sizeof(vperm_audit_record_t)),
+                           &local[i], sizeof(vperm_audit_record_t));
+        }
+        if (!ok)
+            return sc_err(KMOD_SC_EFAULT);
+        KmodPermAdminOp();
+        return n;
+    }
+
+    if (a0 == 5ull) {
+        if (!p->IsTrusted)
+            return sc_err(KMOD_SC_EPERM);
+        if (a1 == 0ull)
+            return sc_err(KMOD_SC_EFAULT);
+        vperm_audit_counters_t c;
+        KmodPermAuditCounters(&c);
+        if (!user_copy(reinterpret_cast<void *>(a1), &c, sizeof(c)))
+            return sc_err(KMOD_SC_EFAULT);
+        KmodPermAdminOp();
+        return 0ull;
+    }
+
     return sc_err(KMOD_SC_EINVAL);
 #endif
 }
@@ -700,6 +819,10 @@ extern "C" void *KmodSyscallSentinel(void)
 /* ================================================================== */
 extern "C" int32_t KmodSyscallInit(void)
 {
+    /* vperm 状态幂等重置（行策略/审计环/计数/测试上下文）。先于 g_sc_lock
+     * 执行：宿主 8 桶互斥锁按地址散列，两锁若同桶，嵌套获取会自死锁。 */
+    KmodPermInit();
+
     uint64_t flags = kmod_lock_acquire(&g_sc_lock);
 
     for (uint32_t nr = 0; nr < KMOD_SYSCALL_MAX; nr++) {
@@ -717,10 +840,13 @@ extern "C" int32_t KmodSyscallInit(void)
     g_slot_defaults[KMOD_SYSCALL_PROBE] = sc_probe_impl;
     g_slot_defaults[KMOD_SYSCALL_SCHED_CTL] = sc_sched_ctl_impl;
     g_slot_defaults[KMOD_SYSCALL_ECO] = sc_eco_impl;
+    g_slot_defaults[KMOD_SYSCALL_VPERM] = sc_vperm_impl;
     g_slots[KMOD_SYSCALL_INFO].fn = sc_info_impl;
     g_slots[KMOD_SYSCALL_PROBE].fn = sc_probe_impl;
     g_slots[KMOD_SYSCALL_SCHED_CTL].fn = sc_sched_ctl_impl;
     g_slots[KMOD_SYSCALL_ECO].fn = sc_eco_impl;
+    g_slots[KMOD_SYSCALL_VPERM].fn = sc_vperm_impl;
+
     for (uint32_t e = 0; e < KMOD_ECO_MAX; e++) {
         g_eco_row_owner[e] = -1;
         g_eco_row_count[e] = 0u;
@@ -1181,6 +1307,12 @@ extern "C" uint64_t KmodEcoDispatch(uint32_t eco, void *frame)
     if (raw_nr >= KMOD_ECO_SYSCALL_MAX)
         return sc_err(KMOD_SC_ENOSYS);
     const uint32_t nr = (uint32_t)raw_nr;
+
+    /* vperm 强制点：原生行与外部行共用；未收录 -ENOSYS，位不足 -EPERM。
+     * 无进程上下文（内核线程/宿主直调）由权限层放行并计 contextless。 */
+    const int32_t perm_rc = KmodPermDispatchGate(eco, nr);
+    if (perm_rc != KMOD_OK)
+        return sc_err(perm_rc);
 
     /* 原生行：固定槽/动态槽都装治理哨兵，直接槽若被填了实现也照常调用。 */
     if (eco == KMOD_ECO_NATIVE) {

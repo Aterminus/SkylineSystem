@@ -109,6 +109,11 @@ uint64_t sys_yield();
 uint64_t sys_thread_launch(uint64_t entry, uint64_t hint);
 uint64_t sys_eco_get(void);
 uint64_t sys_eco_set(uint64_t eco);
+uint64_t sys_vperm_get(uint64_t *vperm, uint64_t *row);
+uint64_t sys_vperm_query(uint64_t eco);
+uint64_t sys_vperm_drop(uint64_t bits);
+uint64_t sys_vperm_set(uint64_t domain, uint64_t pid);
+uint64_t sys_vperm_audit_counters(void *out);
 
 #ifdef __cplusplus
 }

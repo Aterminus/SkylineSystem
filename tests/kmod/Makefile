@@ -40,6 +40,7 @@ HAVE_ELF      := $(if $(HAVE_TOPO),$(wildcard $(KMOD_DIR)/elf_loader.cpp))
 HAVE_POOL     := $(if $(HAVE_ELF),$(wildcard $(KMOD_DIR)/kmod_pool.cpp))
 HAVE_SEAT     := $(wildcard $(KMOD_DIR)/seat.cpp)
 HAVE_SYSCALL := $(wildcard $(KMOD_DIR)/syscall_registry.cpp)
+HAVE_PERM     := $(wildcard $(KMOD_DIR)/perm.cpp)
 HAVE_KEXP     := $(wildcard $(KMOD_DIR)/kernel_exports.cpp)
 HAVE_SERVICES := $(wildcard $(KMOD_DIR)/kernel_services.cpp)
 # governance 依赖 elf_loader/pool/capability/seat/syscall_registry 全部就绪
@@ -50,10 +51,10 @@ HAVE_BUILTIN := $(if $(and $(HAVE_GOV),$(HAVE_ELF),$(HAVE_TOPO)),$(wildcard $(KM
 HAVE_KDLL    := $(if $(and $(HAVE_BUILTIN),$(HAVE_KEXP)),$(wildcard $(KMOD_DIR)/kdll.cpp))
 
 CORE_FOUND    := $(HAVE_ELF) $(HAVE_TOPO) $(HAVE_CAP) $(HAVE_GOV) $(HAVE_SYSCALL) \
-                     $(HAVE_SEAT) $(HAVE_KEXP) $(HAVE_SERVICES) $(HAVE_POOL) $(HAVE_BUILTIN) \
-                     $(HAVE_KDLL)
+                     $(HAVE_PERM) $(HAVE_SEAT) $(HAVE_KEXP) $(HAVE_SERVICES) $(HAVE_POOL) \
+                     $(HAVE_BUILTIN) $(HAVE_KDLL)
 ALL_CORE_NAMES := elf_loader.cpp topology.cpp capability.cpp governance.cpp \
-                        syscall_registry.cpp seat.cpp kernel_exports.cpp kmod_pool.cpp \
+                        syscall_registry.cpp perm.cpp seat.cpp kernel_exports.cpp kmod_pool.cpp \
                         builtin.cpp kernel_services.cpp kdll.cpp
 PRESENT_CORE  := $(wildcard $(addprefix $(KMOD_DIR)/,$(ALL_CORE_NAMES)))
 CORE_MISSING  := $(notdir $(filter-out $(PRESENT_CORE),$(addprefix $(KMOD_DIR)/,$(ALL_CORE_NAMES))))
@@ -68,7 +69,7 @@ FIX_OBJS     := $(patsubst fixtures/%.cpp,$(FIX_DIR)/%.o,$(FIX_SRCS))
 # 测试文件按"依赖的实现文件是否存在"过滤；gov/syscall 的测试由其他任务交付，
 # 缺失时 test_main 打印 SKIP（不算失败）。
 KNOWN_TESTS := topology_test.cpp capability_test.cpp elf_loader_test.cpp \
-                    gov_test.cpp syscall_test.cpp component_test.cpp inject_test.cpp
+                    gov_test.cpp syscall_test.cpp perm_test.cpp component_test.cpp inject_test.cpp
 TEST_SRCS    := test_main.cpp
 TEST_SKIP    :=
 
@@ -126,6 +127,16 @@ else
 TEST_SKIP += syscall_test.cpp(syscall_registry.cpp)
 endif
 
+ifneq ($(strip $(HAVE_PERM)),)
+ifneq ($(wildcard perm_test.cpp),)
+TEST_SRCS += perm_test.cpp
+else
+TEST_SKIP += perm_test.cpp(file missing)
+endif
+else
+TEST_SKIP += perm_test.cpp(perm.cpp)
+endif
+
 ifneq ($(strip $(HAVE_BUILTIN)),)
 ifneq ($(wildcard component_test.cpp),)
 TEST_SRCS += component_test.cpp
@@ -150,7 +161,7 @@ endif
 EXTRA_TESTS := $(filter-out test_main.cpp $(KNOWN_TESTS),$(wildcard *_test.cpp))
 TEST_SRCS    += $(EXTRA_TESTS)
 
-$(info [kmod] core sources compiled: $(words $(CORE_FOUND))/11 ($(notdir $(CORE_FOUND))))
+$(info [kmod] core sources compiled: $(words $(CORE_FOUND))/12 ($(notdir $(CORE_FOUND))))
 ifneq ($(strip $(CORE_EXCLUDED)),)
 $(info [kmod] present but waiting deps (not compiled): $(CORE_EXCLUDED))
 endif
@@ -199,7 +210,7 @@ kmod-asan: kmod-status $(BIN_DIR)/kmod_test_asan $(FIX_OBJS)
 # 每次构建都打印源码就绪情况（-B 下也可见）
 kmod-status: FORCE
 	@echo "[kmod] ===== source status ====="
-	@echo "[kmod] kernel core $(words $(CORE_FOUND))/11: $(notdir $(CORE_FOUND))"
+	@echo "[kmod] kernel core $(words $(CORE_FOUND))/12: $(notdir $(CORE_FOUND))"
 	@if [ -n "$(strip $(CORE_EXCLUDED))" ]; then \
 	    echo "[kmod] present but waiting deps (not compiled): $(CORE_EXCLUDED)"; fi
 	@if [ -n "$(strip $(CORE_MISSING))" ]; then \

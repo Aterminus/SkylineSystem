@@ -50,5 +50,8 @@
  *     a0=0 GET -> 当前进程 eco；a0=1 SET(a1=eco) -> 0 / -errno；
  *     a0=2 QUERY(a1=eco) -> 1/0（该 eco 是否可用）。 */
 #define SYSCALL_ECO             33
+/* 34: vperm 虚拟权限管理槽。a0: 0 GET / 1 QUERY / 2 DROP / 3 SET /
+ *     4 AUDIT / 5 AUDIT_COUNTERS；操作码语义见 kmod/kmod_perm.h。 */
+#define SYSCALL_VPERM           34
 
 #endif

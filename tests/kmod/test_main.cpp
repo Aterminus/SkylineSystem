@@ -26,6 +26,7 @@ int32_t test_capability_run(void) __attribute__((weak));
 int32_t test_elf_loader_run(void) __attribute__((weak));
 int32_t test_gov_run(void) __attribute__((weak));
 int32_t test_syscall_run(void) __attribute__((weak));
+int32_t test_perm_run(void) __attribute__((weak));
 int32_t test_component_run(void) __attribute__((weak));
 int32_t test_inject_run(void) __attribute__((weak));
 }
@@ -44,6 +45,7 @@ const TestEntry kTests[] = {
     {"elf_loader", test_elf_loader_run, true},
     {"gov", test_gov_run, false},
     {"syscall", test_syscall_run, false},
+    {"perm", test_perm_run, false},
     {"component", test_component_run, true},
     {"inject", test_inject_run, true},
 };

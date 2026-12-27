@@ -17,6 +17,7 @@
 #include <arch/x86_64/interrupt/gdt.h>
 #include <arch/x86_64/cpu/smap.h>      // SmapGuard
 #include <arch/x86_64/smp/cpu_offline.h>
+#include <kmod/kmod_perm.h>
 
 #ifndef likely
 #define likely(x)     __builtin_expect(!!(x), 1)
@@ -757,6 +758,7 @@ namespace Schedule {
         fd_manager_init(proc->FDMan);
         proc->fd_count = 0;
         proc->IsTrusted = Trusted;
+        proc->vperm = KmodPermDefaultMaskFor(user ? 1 : 0, Trusted ? 1 : 0, proc->eco);
         /* 你这版改为无条件入树 (好改动: pid 全局可解析)。
            连锁要求见 sys_load.cpp 补丁: 失败回收必须摘树,
            sys_launch 不得再插一遍。 */
@@ -1145,6 +1147,9 @@ namespace Schedule {
         proc->id = atomic_add_fetch_8(&sched_pid,1,ATOMIC_RELAXED); proc->parent = parent;
         proc->IsTrusted = parent->IsTrusted;   // 修复: 原实现漏设, memset 后恒为 false
         proc->eco = parent->eco;                /* 进程描述符 eco 编号随 fork 继承 */
+        /* 权限按父进程所在行策略封顶继承，不残留跨行残留位 */
+        proc->vperm = __atomic_load_n(&parent->vperm, __ATOMIC_ACQUIRE) &
+                      KmodPermRowPolicyConst(parent->eco);
         proc->pagemap = VMM::Fork(parent->pagemap);
         if (!proc->pagemap) { kfree(proc); return nullptr; }
         proc->FDMan = (fd_manager_t*)kmalloc(sizeof(fd_manager_t));
@@ -1180,5 +1185,18 @@ namespace Schedule {
         art_insert(pid2proc_tree, (const uint8_t*)&proc->id, 8, proc);
         spin_unlock_irqrestore(&PID2PROC_TREE_LOCK, rflags);
         return proc;
+    }
+
+    proc_t *FindProcById(uint64_t pid) {
+        if (!pid2proc_tree) return nullptr;
+        uint64_t flags = spin_lock_irqsave(&PID2PROC_TREE_LOCK);
+        proc_t *p = (proc_t *)art_search(pid2proc_tree, (const uint8_t *)&pid, 8);
+        if (p && __atomic_load_n(&p->exiting, __ATOMIC_ACQUIRE) != 0)
+            p = nullptr;
+        /* 摘树与释放由 PID2PROC_TREE_LOCK 串行；锁内取引用保证返回的指针
+           在调用方 proc_put 前不会被回收。 */
+        if (p) proc_get(p);
+        spin_unlock_irqrestore(&PID2PROC_TREE_LOCK, flags);
+        return p;
     }
 }

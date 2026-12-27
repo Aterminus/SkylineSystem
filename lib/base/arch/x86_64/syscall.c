@@ -56,3 +56,13 @@ uint64_t sys_eco_get(void)
 {return syscall(SYSCALL_ECO,0,0,0,0,0,0);}
 uint64_t sys_eco_set(uint64_t eco)
 {return syscall(SYSCALL_ECO,1,eco,0,0,0,0);}
+uint64_t sys_vperm_get(uint64_t *vperm, uint64_t *row)
+{return syscall(SYSCALL_VPERM,0,(uint64_t)vperm,(uint64_t)row,0,0,0);}
+uint64_t sys_vperm_query(uint64_t eco)
+{return syscall(SYSCALL_VPERM,1,eco,0,0,0,0);}
+uint64_t sys_vperm_drop(uint64_t bits)
+{return syscall(SYSCALL_VPERM,2,bits,0,0,0,0);}
+uint64_t sys_vperm_set(uint64_t domain, uint64_t pid)
+{return syscall(SYSCALL_VPERM,3,domain,pid,0,0,0);}
+uint64_t sys_vperm_audit_counters(void *out)
+{return syscall(SYSCALL_VPERM,5,(uint64_t)out,0,0,0,0);}
