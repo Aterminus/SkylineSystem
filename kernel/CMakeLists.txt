@@ -369,12 +369,13 @@ add_custom_target(kernel DEPENDS kernel_image modules-saf)
 add_dependencies(kernel components)
 
 # modules-check: reloc whitelist gate over every .ko.
+string(REPLACE ";" " " MODULES_CHECK_KOS "${COMP_KOS} ${LOADABLE_KOS}")
 add_custom_target(modules-check
-  COMMAND bash -c "fail=0; for ko in ${COMP_KOS} ${LOADABLE_KOS}; do \
+  COMMAND bash -c "fail=0; for ko in ${MODULES_CHECK_KOS}; do \
             bad=\$(readelf -rW \"\$ko\" | grep -oE 'R_X86_64_[A-Z0-9_]+' | \
-            grep -vE '^R_X86_64_(64|PC32|PLT32|32|32S)$' | sort -u); \
+            grep -vE '^R_X86_64_(64|PC32|PLT32|32|32S)\$' | sort -u); \
             if [ -n \"\$bad\" ]; then echo \"[FAIL] \$ko: \$bad\"; fail=1; \
             else echo \"[OK]   \$ko\"; fi; done; \
-            [ \$\$fail -eq 0 ]"
+            [ \"\${fail}\" -eq 0 ]"
   COMMENT "kmod reloc whitelist check"
   VERBATIM)

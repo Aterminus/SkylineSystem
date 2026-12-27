@@ -205,9 +205,11 @@ kmod_target(kmod_test_asan TRUE)
 # Fixture modules (ET_REL, compiled module-author perspective).
 file(GLOB FIX_SRCS CONFIGURE_DEPENDS "${SKY_ROOT_DIR}/tests/kmod/fixtures/*.cpp")
 file(MAKE_DIRECTORY "${FIX_DIR}")
+set(FIX_OBJS "")
 foreach(_fix IN LISTS FIX_SRCS)
   get_filename_component(_fn "${_fix}" NAME_WE)
   set(_obj "${FIX_DIR}/${_fn}.o")
+  list(APPEND FIX_OBJS "${_obj}")
   add_custom_command(
     OUTPUT "${_obj}"
     COMMAND "${SKY_CXX}" -std=gnu++17 -O2 -g -mcmodel=large -fno-pic -fno-pie
@@ -218,6 +220,9 @@ foreach(_fix IN LISTS FIX_SRCS)
     COMMENT "kmod fixture ${_fn}"
     VERBATIM)
 endforeach()
+add_custom_target(kmod_fixtures DEPENDS ${FIX_OBJS})
+add_dependencies(kmod_test kmod_fixtures)
+add_dependencies(kmod_test_asan kmod_fixtures)
 
 add_test(NAME kmod_test      COMMAND kmod_test)
 add_test(NAME kmod_test_asan COMMAND kmod_test_asan)
