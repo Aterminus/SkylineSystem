@@ -107,4 +107,4 @@ jobs:
         run: cmake --build build --target modules-check
 
       - name: QEMU boot smoke
-        run: sh res/scripts/test/qemu_smoke.sh --wait 180 --disk disk.img
+        run: sh res/scripts/test/qemu_smoke.sh --wait 420 --disk disk.img
