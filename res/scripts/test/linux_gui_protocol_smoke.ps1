@@ -127,8 +127,8 @@ foreach ($src in $protoSrcs) {
 }
 
 # 宿主 ABI 布局检查: 与旧冒烟同一套 skygui ABI 冻结头校验。
-Write-Host "LINUXGUI PROTOCOL SMOKE: host ABI check (make -C tests skygui-abi)"
-$abiOut = Invoke-Wsl "cd '$(Wsl-Path $root)/tests' && make skygui-abi && ./bin/skygui_abi_check"
+Write-Host "LINUXGUI PROTOCOL SMOKE: host ABI check (CMake: skygui_abi_check)"
+$abiOut = Invoke-Wsl "cd '$(Wsl-Path $root)' && cmake -S . -B build -G Ninja && cmake --build build --target skygui_abi_check && ./tests/bin/skygui_abi_check"
 Write-Host $abiOut.Trim()
 if ($abiOut -notmatch 'PASS') {
     Write-Host "FAIL: skygui ABI host check did not pass"

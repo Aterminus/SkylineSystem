@@ -18,6 +18,7 @@
 #include <arch/x86_64/cpu/smap.h>      // SmapGuard
 #include <arch/x86_64/smp/cpu_offline.h>
 #include <kmod/kmod_perm.h>
+#include <security/cred.h>
 
 #ifndef likely
 #define likely(x)     __builtin_expect(!!(x), 1)
@@ -759,6 +760,9 @@ namespace Schedule {
         proc->fd_count = 0;
         proc->IsTrusted = Trusted;
         proc->vperm = KmodPermDefaultMaskFor(user ? 1 : 0, Trusted ? 1 : 0, proc->eco);
+        /* 凭据：新进程默认 root 凭据 + 022 创建掩码；后续 fork/load 路径继承。 */
+        SkyCredInitRoot(&proc->cred);
+        proc->umask = 022u;
         /* 你这版改为无条件入树 (好改动: pid 全局可解析)。
            连锁要求见 sys_load.cpp 补丁: 失败回收必须摘树,
            sys_launch 不得再插一遍。 */
@@ -1150,6 +1154,9 @@ namespace Schedule {
         /* 权限按父进程所在行策略封顶继承，不残留跨行残留位 */
         proc->vperm = __atomic_load_n(&parent->vperm, __ATOMIC_ACQUIRE) &
                       KmodPermRowPolicyConst(parent->eco);
+        /* 凭据与创建掩码随 fork 继承（会话/身份不重置）。 */
+        SkyCredCopy(&proc->cred, &parent->cred);
+        proc->umask = parent->umask;
         proc->pagemap = VMM::Fork(parent->pagemap);
         if (!proc->pagemap) { kfree(proc); return nullptr; }
         proc->FDMan = (fd_manager_t*)kmalloc(sizeof(fd_manager_t));

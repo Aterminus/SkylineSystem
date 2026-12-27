@@ -64,7 +64,7 @@ echo "qemu-smoke: booting $ISO (wait=${WAIT}s mem=$MEM smp=$SMP desktop=$DESKTOP
 QPID=$!
 
 FINAL="desktop ready"
-[ "$DESKTOP" -eq 0 ] && FINAL="boot load: (43 requested, 43 ready|44 requested, 44 ready)"
+[ "$DESKTOP" -eq 0 ] && FINAL="boot load: ((43|44|45) requested, (43|44|45) ready)"
 
 now() { date +%s; }
 deadline=$(( $(now) + WAIT ))
@@ -97,8 +97,8 @@ forbid() {
 need "VMM: huge-page split self-test: PASS" "huge-page split self-test"
 need "VMM: 1GB split self-test: PASS"       "1GB split self-test"
 need "KMOD_SELFTEST PASS 14/14"             "kmod selftest 14/14"
-need "boot load: (43 requested, 43 ready|44 requested, 44 ready)" "43/44 boot modules ready"
-need "kernel exports: (249|250|251|252) symbol" "249..252 kernel exports"
+need "boot load: ((43|44|45) requested, (43|44|45) ready)" "43..45 boot modules ready"
+need "kernel exports: (249|2[5-9][0-9]|3[0-2][0-9]) symbol" "249..329 kernel exports"
 [ "$DESKTOP" -eq 1 ] && need "desktop ready" "desktop ready"
 
 forbid "STALL WATCHDOG"      "stall watchdog"

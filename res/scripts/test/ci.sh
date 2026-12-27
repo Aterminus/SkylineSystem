@@ -4,12 +4,19 @@
 
 # res/scripts/test/ci.sh — 一键复现: 全新 Ubuntu 24.04 应可运行
 # 用法: bash res/scripts/test/ci.sh   (退出码 0 = 全部通过; 金样比对见 golden.sh)
-# 迁移 (用户清理): 原 tests/ci.sh → res/scripts/test/, 工作目录解析到 tests/
+# 构建走 CMake/CTest；宿主二进制仍落在 tests/bin/。
 set -e
-cd "$(dirname "$0")/../../../tests"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
+cd "$ROOT"
 
-echo "== build =="
-make -B slub slub-poison fc fc-reg sched slub-mt fc-mt 2>&1 | tail -3
+echo "== configure =="
+cmake -S "$ROOT" -B "$ROOT/build" -G Ninja
+
+echo "== build host suites =="
+cmake --build "$ROOT/build" --target tests
+
+cd "$ROOT/tests"
 
 echo "== run slub =="
 ./bin/slub_test > ci_slub.log 2>&1
@@ -33,14 +40,14 @@ echo "== run fc 多线程 (4 线程 × 4 实例) =="
 ./bin/fc_mt > ci_fcmt.log 2>&1
 
 echo "== build kmod =="
-make -B kmod > ci_kmod_build.log 2>&1 || { tail -40 ci_kmod_build.log; exit 1; }
+cmake --build "$ROOT/build" --target kmod_test > ci_kmod_build.log 2>&1 || { tail -40 ci_kmod_build.log; exit 1; }
 
 echo "== run kmod (拓扑/能力/ELF 加载器) =="
 ./bin/kmod_test > ci_kmod.log 2>&1
 grep -ahE 'KMOD-TEST' ci_kmod.log || true
 
 echo "== build kmod ASAN+UBSAN =="
-make -B kmod-asan > ci_kmod_asan_build.log 2>&1 || { tail -40 ci_kmod_asan_build.log; exit 1; }
+cmake --build "$ROOT/build" --target kmod_test_asan > ci_kmod_asan_build.log 2>&1 || { tail -40 ci_kmod_asan_build.log; exit 1; }
 
 echo "== run kmod ASAN+UBSAN (负向/fuzz) =="
 ./bin/kmod_test_asan > ci_kmod_asan.log 2>&1

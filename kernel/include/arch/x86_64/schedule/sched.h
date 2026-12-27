@@ -5,7 +5,8 @@
 #include <klib/klib.h>
 #include <arch/x86_64/interrupt/idt.h>
 #include <arch/x86_64/smp/smp.h>
-#include <klib/algorithm/rbtree.h> 
+#include <klib/algorithm/rbtree.h>
+#include <security/sky_cred.h>
 
 #define user_access_begin()  asm volatile("stac" ::: "memory")
 #define user_access_end()    asm volatile("clac" ::: "memory")
@@ -145,6 +146,11 @@ typedef struct proc_t {
        初始化规则见 KmodPermDefaultMaskFor，fork 按行策略封顶继承，exec 子进程
        按 KmodPermChildMask 取交集；跨 eco 切换后按新行策略自动收窄。 */
     uint64_t vperm;
+    /* 身份凭据（kernel.cred.v1）：NewProcess 置 root 默认；ForkProcess /
+       sys_load 继承父进程；会话切换经 cred.h API 改写到本字段。 */
+    sky_cred_t cred;
+    /* 文件创建掩码（022 默认）；fork/load 继承，umask(51) 系统调用更新。 */
+    uint32_t umask;
     /* 引用计数 —— 根治 exiting 的 check-then-act。
        计数语义: 1 = 进程表引用; 每持指针跨锁/跨上下文的路径
        proc_get/proc_put 配对 (children 遍历、kill 对端、waitpid)。

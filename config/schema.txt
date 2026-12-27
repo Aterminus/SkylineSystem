@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 Yo-yo-ooo
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# menuconfig 配置模式表（schema）。
+#
+# 语法（每行一条，# 开头为注释，空行忽略；字段以 " | " 分隔）：
+#   GROUP | <分组标题>
+#   ITEM  | <CONFIG_KEY> | <bool|int|string> | <默认值> | <界面标签> | <帮助文本>
+#   MUTEX | <互斥组ID> | <KEY1>,<KEY2>,...
+#
+# bool 默认值: y / n
+# int  默认值: 十进制整数；可在标签后以 "min:max" 形式标注范围（可选）
+# 互斥组内的 bool 键被置 y 时，同组其余键自动置 n（架构四选一）。
+#
+# 本文件是 menuconfig 的权威模式定义；tools/menuconfig/menuconfig.cpp 内
+# 另保留一份内置兜底 schema，供本文件缺失时自测/独立编译使用。
+
+GROUP | 架构 (Architecture)
+ITEM | CONFIG_ARCH_X86_64    | bool   | y  | x86_64        | 64 位 x86（当前默认与唯一可引导目标）。
+ITEM | CONFIG_ARCH_AARCH64   | bool   | n  | AArch64       | 64 位 ARM；占位，工具链尚在移植。
+ITEM | CONFIG_ARCH_RISCV64   | bool   | n  | RISC-V 64     | 64 位 RISC-V；占位，工具链尚在移植。
+ITEM | CONFIG_ARCH_LOONGARCH64 | bool | n | LoongArch 64  | 龙芯 64 位；占位，工具链尚在移植。
+MUTEX | arch | CONFIG_ARCH_X86_64,CONFIG_ARCH_AARCH64,CONFIG_ARCH_RISCV64,CONFIG_ARCH_LOONGARCH64
+
+GROUP | 内核 (Kernel)
+ITEM | CONFIG_BUILD_DEBUG       | bool | n  | 调试构建         | 打开调试符号与断言，关闭部分优化；发布构建保持 n。
+ITEM | CONFIG_KASLR             | bool | y  | 内核地址空间随机化 | 加载时对内核映像/符号进行基址随机化，缓解固定地址利用。
+ITEM | CONFIG_HOST_CPU_EXTENSIONS | bool | y | 宿主 CPU 指令集扩展 | 允许使用构建宿主支持的 SIMD/现代指令扩展；移植到旧 CPU 时关闭。
+ITEM | CONFIG_KERNEL_X86MEM      | bool | n  | x86 紧凑内存模型 | 使用 x86 实/保护内存直拷路径；关闭时走通用 memcpy/memset。
+ITEM | CONFIG_MAX_CPUS          | int  | 16 | 最大 CPU 数 (1..512) | SMP 启动与每 CPU 数据结构的上界；min:max 1:512。
+
+GROUP | 安全 (Security)
+ITEM | CONFIG_UID_GID          | bool | y  | UID/GID 凭据体系 | 进程凭据、属主与文件权限判断；关闭后退回 root 桩。
+ITEM | CONFIG_VPERM            | bool | y  | vperm ECO 调用门禁 | 系统调用需求位门禁；与 uid/gid 分工：vperm 管调用放行，凭据管属主。
+ITEM | CONFIG_LINUX_COMPAT     | bool | y  | Linux 兼容层 (SSFL) | 允许 SSFL 模块以 Linux ABI 运行用户态程序。
+
+GROUP | 用户态与图形 (Userland / GUI)
+ITEM | CONFIG_GUI_PROTOCOLS    | bool | y  | 图形协议服务 | 桌面 GUI 协议服务（窗口/输入/剪贴板等）。
+
+GROUP | 打包 (Packaging)
+ITEM | CONFIG_PACKAGE_ISO      | bool | y  | 生成可引导 ISO | 打包阶段产出 SkylineSystem-x86_64.iso。
+ITEM | CONFIG_PACKAGE_HDD      | bool | n  | 生成硬盘映像 | 打包阶段产出 SkylineSystem-x86_64.hdd。

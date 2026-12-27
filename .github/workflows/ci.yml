@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 # P4-87: 回归门禁 —— 宿主测试套件 + 金样比对 (宿主 runner)
-# net_smoke (QEMU 网络冒烟) 依赖 Windows PowerShell + 桌面 QEMU,
-# 保留为手动门禁 (见 tests/net_smoke.ps1, 已参数化 -Root/-Qemu)。
-# kmod_smoke (QEMU kmod/组件化串口冒烟) 同为手动门禁,
-# 见 res/scripts/test/kmod_smoke.ps1 (-Root/-Qemu/-WaitSeconds/-MinBuiltins)。
+# 构建全部走 CMake/CTest；旧手写 Makefile 已退役。
+# net_smoke / kmod_smoke 依赖桌面 QEMU + PowerShell, 保留为手动门禁。
 name: SkylineSystem CI
 
 on:
@@ -18,8 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build gcc g++
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja
+
       - name: Build host tools (pure C)
-        run: make tools
+        run: cmake --build build --target tools
 
       - name: SPDX / REUSE coverage gate
         run: tools/bin/check_spdx
@@ -30,60 +34,33 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y g++ gcc make e2fsprogs
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ gcc e2fsprogs
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja
 
       - name: Build host test suites
-        working-directory: tests
-        run: make -B slub slub-poison fc fc-reg sched slub-mt fc-mt
+        run: cmake --build build --target tests
 
-      - name: PMU CPUID.0AH decode (host)
-        working-directory: tests
-        run: make -B pmu && ./bin/pmu_test
-
-      - name: "kprintf fuzz (ASAN+UBSAN, 债务 #6)"
-        working-directory: tests
-        run: make -B fuzz && ./bin/kprintf_fuzz
-
-      - name: allocator chaos (P4-86)
-        working-directory: tests
-        run: make -B alloc && ./bin/alloc_test
-
-      - name: "original filesystem host suites (SkyExt4 / SkyFAT)"
-        working-directory: tests
-        run: make -B skyfs && ./bin/skyext4_test && ./bin/skyfat_test
+      - name: Run host suites (CTest)
+        run: ctest --test-dir build --output-on-failure
 
       - name: "SkyExt4 real mkfs.ext4 metadata_csum interop"
-        working-directory: tests
         run: |
           truncate -s 64M /tmp/skyext4_real.img
           mkfs.ext4 -q -F -O metadata_csum /tmp/skyext4_real.img
           e2fsck -fn /tmp/skyext4_real.img
-          SKYEXT4_REAL_IMAGE=/tmp/skyext4_real.img ./bin/skyext4_test
+          SKYEXT4_REAL_IMAGE=/tmp/skyext4_real.img ./tests/bin/skyext4_test
           e2fsck -fn /tmp/skyext4_real.img
 
-      - name: "userspace libc host suite (task-11: setjmp/string/math/locale/time/stdio)"
-        working-directory: tests
-        run: make -B stdc && ./bin/stdc_test
-
-      - name: kmod host gate (build + run, topology/capability/ELF loader)
-        working-directory: tests
-        run: make -B kmod && ./bin/kmod_test
-
-      - name: kmod ASAN gate (ELF loader negative cases + fuzz)
-        working-directory: tests
-        run: make -B kmod-asan && ./bin/kmod_test_asan
-
       - name: Static analysis gate (GCC -fanalyzer)
-        working-directory: tests
-        run: bash ../res/scripts/test/analyze.sh && ! grep -qE "warning:.*\\[-Wanalyzer-" /tmp/static_analysis.txt
+        run: bash res/scripts/test/analyze.sh && ! grep -qE "warning:.*\\[-Wanalyzer-" /tmp/static_analysis.txt
 
       - name: Run suites (ci.sh)
-        working-directory: tests
-        run: bash ../res/scripts/test/ci.sh
+        run: bash res/scripts/test/ci.sh
 
       - name: Golden diff gate
-        working-directory: tests
-        run: bash ../res/scripts/test/golden.sh
+        run: bash res/scripts/test/golden.sh
 
       - name: Upload CI logs on failure
         if: failure()
@@ -93,15 +70,8 @@ jobs:
           path: tests/ci_*.log
 
   kernel-build:
-    # The host suites above never compile the kernel: a kernel/userspace break
-    # could pass CI. This job does a full clean build and boots the result.
-    #
-    # Order matters: the top-level `kernel` target builds component .ko first,
-    # then the kernel Makefile runs nm over those .ko files and generates the
-    # kernel.component.v1 .kout table at link time, then links Tier 0 and packs
-    # modules.saf. Building with `make -C kernel` alone skips the component
-    # build: the kernel links, but the export table is empty and modules fail
-    # to resolve at boot.
+    # 全量干净构建并启动镜像: kernel/components/modules -> kout 表 -> Tier0
+    # 链接 -> modules.saf -> userspace 库/程序 -> ISO。
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -109,15 +79,18 @@ jobs:
       - name: Install toolchain and image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ binutils-mingw-w64-x86-64 nasm make \
+          sudo apt-get install -y cmake ninja-build gcc g++ binutils-mingw-w64-x86-64 nasm \
             xorriso e2fsprogs e2tools mtools dos2unix curl wget unzip \
             qemu-system-x86
 
+      - name: Configure
+        run: cmake -S . -B build -G Ninja
+
       - name: Build components, kernel, modules and modules.saf
-        run: make kernel -j2
+        run: cmake --build build --target kernel -j2
 
       - name: Build userspace library
-        run: make -C lib -j2
+        run: cmake --build build --target lib -j2
 
       - name: Create program image
         run: |
@@ -125,14 +98,13 @@ jobs:
           mkfs.ext4 -q -F -O metadata_csum disk.img
 
       - name: Build programs
-        run: make -C programs -j2
+        run: cmake --build build --target programs -j2
 
       - name: Build ISO
-        run: make SkylineSystem-x86_64.iso -j2
+        run: cmake --build build --target iso -j2
 
       - name: Module format / relocation gate
-        run: make -C kernel SS_BUILD_DIR="$PWD" modules-check
+        run: cmake --build build --target modules-check
 
       - name: QEMU boot smoke
         run: sh res/scripts/test/qemu_smoke.sh --wait 180 --disk disk.img
-

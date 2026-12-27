@@ -148,12 +148,12 @@ extern "C" int32_t test_perm_run(void)
     }
 
     /* ---- P12: 原生表抽检 + NATIVE_USER 兼容矩阵 ---- */
-    for (uint32_t nr = 0; nr < 35; nr++) {
+    for (uint32_t nr = 0; nr < 60; nr++) {
         int known = 0;
         KmodPermNativeReq(nr, &known);
         KCHECK(known);
     }
-    for (uint32_t nr = 35; nr < 64; nr++) {
+    for (uint32_t nr = 60; nr < 64; nr++) {
         int known = 0;
         KmodPermNativeReq(nr, &known);
         KCHECK(!known);
@@ -180,6 +180,106 @@ extern "C" int32_t test_perm_run(void)
         else
             KCHECK_EQ(rc, 0);
     }
+
+    /* ---- P13: 35..59 新槽需求位分组（读取/变更/FS） ---- */
+    {
+        const uint32_t self_info[] = {35, 36, 37, 38, 44, 46, 49, 57, 58};
+        const uint32_t set_cred[] = {39, 40, 41, 42, 43, 45, 47, 48, 50, 51,
+                                     55, 56};
+        const uint32_t fs_meta[] = {53, 54};
+        const uint32_t fs_read[] = {52, 59};
+        for (uint32_t nr : self_info) {
+            int known = 0;
+            KCHECK_EQ(KmodPermNativeReq(nr, &known), VPERM_PROC_SELF_INFO);
+            KCHECK(known);
+        }
+        for (uint32_t nr : set_cred) {
+            int known = 0;
+            KCHECK_EQ(KmodPermNativeReq(nr, &known), VPERM_PROC_SET_CRED);
+            KCHECK(known);
+        }
+        for (uint32_t nr : fs_meta) {
+            int known = 0;
+            KCHECK_EQ(KmodPermNativeReq(nr, &known), VPERM_FS_META);
+            KCHECK(known);
+        }
+        for (uint32_t nr : fs_read) {
+            int known = 0;
+            KCHECK_EQ(KmodPermNativeReq(nr, &known), VPERM_FS_READ);
+            KCHECK(known);
+        }
+    }
+
+    /* ---- P14: 新槽门禁：NATIVE_USER 全放行；MINIMAL 仅自省放行 ---- */
+    {
+        const uint32_t self_info[] = {35, 36, 37, 38, 44, 46, 49, 57, 58};
+        const uint32_t set_cred[] = {39, 40, 41, 42, 43, 45, 47, 48, 50, 51,
+                                     55, 56};
+        const uint32_t fs_slots[] = {52, 53, 54, 59};
+
+        KmodPermInit();
+        set_ctx(0, VPERM_NATIVE_USER_MASK);
+        for (uint32_t nr = 35; nr <= 59; nr++)
+            KCHECK_EQ(KmodPermDispatchGate(0, nr), 0);
+
+        KmodPermInit();
+        set_ctx(0, VPERM_MINIMAL_MASK);
+        for (uint32_t nr : self_info)
+            KCHECK_EQ(KmodPermDispatchGate(0, nr), 0);
+        for (uint32_t nr : set_cred)
+            KCHECK_EQ(KmodPermDispatchGate(0, nr), kEperm);
+        for (uint32_t nr : fs_slots)
+            KCHECK_EQ(KmodPermDispatchGate(0, nr), kEperm);
+    }
+
+    /* ---- P15: 域掩码包含性：SET_CRED 只在受信/兼容域授予 ---- */
+    KCHECK((VPERM_NATIVE_USER_MASK & VPERM_PROC_SET_CRED) != 0ull);
+    KCHECK((VPERM_NATIVE_TRUSTED_MASK & VPERM_PROC_SET_CRED) != 0ull);
+    KCHECK((VPERM_LINUX_COMPAT_MASK & VPERM_PROC_SET_CRED) != 0ull);
+    KCHECK((VPERM_SANDBOX_MASK & VPERM_PROC_SET_CRED) == 0ull);
+    KCHECK((VPERM_MINIMAL_MASK & VPERM_PROC_SET_CRED) == 0ull);
+    /* 48 位布局不越界：所有域掩码与 VALID_MASK 求交后无残留高位 */
+    for (uint32_t dom = 0; dom < VPERM_DOMAIN__COUNT; dom++)
+        KCHECK_EQ((KmodPermDomainMask(dom) & ~VPERM_VALID_MASK), 0ull);
+
+    /* ---- P16: Linux 行凭据号门禁：读取放行 / 变更按域掩码封顶 ---- */
+    {
+        const uint32_t cred_read[] = {102, 104, 107, 108, 115, 118, 120, 121};
+        const uint32_t cred_write[] = {105, 106, 113, 114, 116, 117, 119, 122,
+                                       123};
+        int known = 0;
+        for (uint32_t nr : cred_read) {
+            const uint64_t r = KmodPermLinuxReq(nr, &known);
+            KCHECK(known);
+            KCHECK_EQ(r, VPERM_PROC_SELF_INFO);
+        }
+        for (uint32_t nr : cred_write) {
+            const uint64_t r = KmodPermLinuxReq(nr, &known);
+            KCHECK(known);
+            KCHECK_EQ(r, VPERM_PROC_SET_CRED);
+        }
+
+        KmodPermInit();
+        set_ctx(1, VPERM_LINUX_COMPAT_MASK);
+        for (uint32_t nr : cred_read)
+            KCHECK_EQ(KmodPermDispatchGate(1, nr), 0);
+        for (uint32_t nr : cred_write)
+            KCHECK_EQ(KmodPermDispatchGate(1, nr), 0);
+
+        /* 落权到 SANDBOX：读取自省仍放行，凭据变更被门禁拒绝 */
+        KmodPermInit();
+        set_ctx(1, VPERM_SANDBOX_MASK);
+        for (uint32_t nr : cred_read)
+            KCHECK_EQ(KmodPermDispatchGate(1, nr), 0);
+        for (uint32_t nr : cred_write)
+            KCHECK_EQ(KmodPermDispatchGate(1, nr), kEperm);
+    }
+
+    /* ---- P17: 跨 eco 未注册行：新原生号 fail-closed ---- */
+    KmodPermInit();
+    set_ctx(2, VPERM_VALID_MASK);
+    KCHECK_EQ(KmodPermDispatchGate(2, 39), kEnosys);
+    KCHECK_EQ(KmodPermDispatchGate(2, 52), kEnosys);
 
     KmodPermResetForTest();
     return 0;

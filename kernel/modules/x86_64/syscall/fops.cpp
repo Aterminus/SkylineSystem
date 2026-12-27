@@ -7,13 +7,45 @@
 #include <mem/pmm.h>
 #include <fs/fd.h>
 #include <fs/fc.h>
+#include <security/perm.h>
+#include <security/cred_syscalls.h>
 
 extern volatile bool IsPM5LVL;
 
+#if CONFIG_UID_GID
+static inline const sky_cred_t *cur_cred(proc_t *proc) { return &proc->cred; }
+static inline uint32_t cur_umask(const proc_t *proc) { return proc->umask; }
+#else
+static const sky_cred_t g_fops_root_cred;
+static inline const sky_cred_t *cur_cred(proc_t *proc) { (void)proc; return &g_fops_root_cred; }
+static inline uint32_t cur_umask(const proc_t *proc) { (void)proc; return 022u; }
+#endif
+
+/* 取 kpath 的父目录路径(不含末尾斜杠)。根路径 "/" 归一化为 "/"。 */
+static void fops_parent_dir(const char *path, char *out, size_t cap)
+{
+    size_t len = 0;
+    while (path[len] && len < PATH_MAX - 1) len++;
+    while (len > 1 && path[len - 1] != '/') len--;
+    if (len > 1) len--;                 /* 去掉末尾斜杠 */
+    if (len == 0) { out[0] = '/'; out[1] = '\0'; return; }
+    if (len >= cap) len = cap - 1;
+    __memcpy(out, path, len);
+    out[len] = '\0';
+}
+
+/* stat 包装: 成功返回 0; 失败返回负 errno(与 ext4_* 包装一致)。 */
+static int32_t fops_stat(const char *path, SkyExt4Stat *out)
+{
+    return ext4_stat(path, out, 1);
+}
+
+/* 已打开 fd 保持 open-time 授权: 读/写不再在每次 IO 上复核属主/位,
+   避免破坏既有 desktop/SSFL 行为; 权限判定在 sys_fopen 时完成。 */
 uint64_t sys_fread(uint64_t fd_idx, uint64_t buf, uint64_t count, \
 GENERATE_IGN3()) {
     IGNV_3();
-    
+
     proc_t *proc = Schedule::this_proc();
     fd_t *FD = fd_get(proc->FDMan, fd_idx);
     if(!FD) { return -EBADF; }
@@ -245,6 +277,7 @@ uint64_t sys_fsize(uint64_t fd_idx,GENERATE_IGN5()){
     return FD->FSOPS->fsize(FD->filedesc);
 }
 
+/* 已打开 fd 保持 open-time 授权(同 sys_fread); 写权限在 open 时判定。 */
 uint64_t sys_fwrite(uint64_t fd_idx, uint64_t buf, uint64_t count, \
 GENERATE_IGN3()) {
     IGNV_3();
@@ -437,7 +470,50 @@ uint64_t sys_fopen(uint64_t path, uint64_t flags, GENERATE_IGN4()) {
     if (!MP) {
         kinfoln("sys_fopen free kpath(!MP)");
         kfree(kpath);
-        return -ENOENT; 
+        return -ENOENT;
+    }
+
+    const sky_cred_t *cred = cur_cred(proc);
+    const uint32_t umask = cur_umask(proc);
+    const bool ext4 = (MP->FST == FSType::FS_EXT4);
+    bool exists = false;
+    SkyExt4Stat st;
+    _memset(&st, 0, sizeof(st));
+
+    if (ext4) {
+        int32_t sr = fops_stat(kpath, &st);
+        exists = (sr == 0);
+        if (exists) {
+            /* 已存在: 按访问模式判 R/W。O_PATH 走 O_RDONLY 语义。 */
+            uint32_t want;
+            switch (flags & 3) {
+                case O_WRONLY: want = SKY_PERM_W; break;
+                case O_RDWR:   want = SKY_PERM_R | SKY_PERM_W; break;
+                default:       want = SKY_PERM_R; break;
+            }
+            if (!SkyPermCheckFile(cred, st.mode, st.uid, st.gid, want)) {
+                kfree(kpath);
+                return -EACCES;
+            }
+        } else if (!(flags & O_CREAT)) {
+            kfree(kpath);
+            return (uint64_t)(int64_t)sr;
+        } else {
+            /* 新建: 父目录需 W|X; 授权失败不分配 fd、不泄露句柄。 */
+            char parent[PATH_MAX];
+            fops_parent_dir(kpath, parent, sizeof(parent));
+            SkyExt4Stat pst;
+            int32_t pr = fops_stat(parent, &pst);
+            if (pr != 0) {
+                kfree(kpath);
+                return (uint64_t)(int64_t)pr;
+            }
+            if (!SkyPermCheckFile(cred, pst.mode, pst.uid, pst.gid,
+                                  SKY_PERM_W | SKY_PERM_X)) {
+                kfree(kpath);
+                return -EACCES;
+            }
+        }
     }
 
     fd_t *fd_struct;
@@ -479,7 +555,7 @@ uint64_t sys_fopen(uint64_t path, uint64_t flags, GENERATE_IGN4()) {
         fd_struct->path_len = path_len;
         fd_struct->file_size = MP->FSOPS->fsize(fd_struct->filedesc); 
     } else {
-        
+
         MP->FSOPS->close(fd_struct->filedesc);
         kfree(fd_struct->filedesc);
         fd_free(proc->FDMan, fd_idx);
@@ -487,7 +563,15 @@ uint64_t sys_fopen(uint64_t path, uint64_t flags, GENERATE_IGN4()) {
         return -ENOMEM;
     }
 
-    kfree(kpath); 
+    if (ext4 && !exists) {
+        /* 新文件: 属主 = fsuid/fsgid; mode = 0666 & ~umask。
+           元数据写入失败为 best-effort: 句柄已建立, 不回滚已创建的 inode
+           (见 Agent 4 报告"已知边界")。 */
+        ext4_chown(kpath, cred->fsuid, cred->fsgid);
+        ext4_chmod(kpath, SkyPermFileMode(0666u, umask));
+    }
+
+    kfree(kpath);
 
     return (uint64_t)fd_idx;
 }
@@ -527,7 +611,6 @@ uint64_t sys_fclose(uint64_t fd,GENERATE_IGN5()){
  * ============================================================ */
 uint64_t sys_mkdir(uint64_t path, uint64_t mode, GENERATE_IGN4()) {
     IGNV_4();
-    (void)mode;   /* SkylineSystem 目前没有 per-inode mode/权限语义；保留参数 */
 
     proc_t *proc = Schedule::this_proc();
     if (!proc || !proc->pagemap) return -EINVAL;
@@ -553,7 +636,33 @@ uint64_t sys_mkdir(uint64_t path, uint64_t mode, GENERATE_IGN4()) {
         return -ENOSYS;
     }
 
+    const sky_cred_t *cred = cur_cred(proc);
+    const uint32_t umask = cur_umask(proc);
+
+    /* 父目录需 W|X; 父目录不存在时 ext4_dir_mk 按 mkdir -p 递归创建,
+       逐级授权为已知边界(见报告)。 */
+    char parent[PATH_MAX];
+    fops_parent_dir(kpath, parent, sizeof(parent));
+    SkyExt4Stat pst;
+    int32_t pr = fops_stat(parent, &pst);
+    if (pr == 0) {
+        if (!SkyPermCheckFile(cred, pst.mode, pst.uid, pst.gid,
+                              SKY_PERM_W | SKY_PERM_X)) {
+            kfree(kpath);
+            return -EACCES;
+        }
+    }
+
+    /* 目录已存在时 core 幂等返回 EOK; 不覆盖既有属主/mode。 */
+    SkyExt4Stat dst;
+    bool existed = (fops_stat(kpath, &dst) == 0);
+
     int32_t r = ext4_dir_mk(kpath);
+    if (r == 0 && !existed) {
+        /* 新目录: 属主=fsuid/fsgid, mode = mode & ~umask & 0777。 */
+        ext4_chown(kpath, cred->fsuid, cred->fsgid);
+        ext4_chmod(kpath, SkyPermDirMode((uint32_t)mode, umask));
+    }
     kfree(kpath);
     /* lwext4: 0 = EOK, 正数 = errno；syscall ABI 统一负 errno */
     return (uint64_t)(int64_t)(r > 0 ? -r : r);
@@ -619,6 +728,18 @@ uint64_t sys_readdir(uint64_t path, uint64_t buf, uint64_t cap,
     __hmap_s_mp *MP = GetMount(kpath);
     if (!MP) { kfree(kpath); return -ENOENT; }
     if (MP->FST != FSType::FS_EXT4) { kfree(kpath); return -ENOSYS; }
+
+    /* 目录枚举至少要求读权限; 目录枚举位(FS_ENUM)由 vperm 门禁另行管理。 */
+    {
+        SkyExt4Stat dst;
+        if (fops_stat(kpath, &dst) == 0) {
+            if (!SkyPermCheckFile(cur_cred(proc), dst.mode, dst.uid, dst.gid,
+                                  SKY_PERM_R)) {
+                kfree(kpath);
+                return -EACCES;
+            }
+        }
+    }
 
     char *out = (char *)kmalloc(cap);
     if (!out) { kfree(kpath); return -ENOMEM; }

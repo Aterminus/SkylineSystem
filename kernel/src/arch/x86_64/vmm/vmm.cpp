@@ -160,6 +160,18 @@ namespace VMM {
         KpmIrqGuard& operator=(const KpmIrqGuard&) = delete;
     };
 
+    /* 用户 pagemap 的 vma_lock/pt_lock 期间同样不能被时钟抢占:
+       持锁线程若在 BatchCommit 恢复中断后被换出, 锁留在栈上, 另一核
+       等锁会触发 STALL WATCHDOG。只抬本核 preempt_count (不关中断),
+       保证 TLB shootdown IPI 仍能及时应答。段内不睡眠、不主动让出。 */
+    struct KpmPreemptGuard {
+        cpu_t* c;
+        explicit KpmPreemptGuard() : c(this_cpu()) { if (c) c->preempt_count++; }
+        ~KpmPreemptGuard() { if (c) c->preempt_count--; }
+        KpmPreemptGuard(const KpmPreemptGuard&) = delete;
+        KpmPreemptGuard& operator=(const KpmPreemptGuard&) = delete;
+    };
+
     namespace CPUFeatures { bool has_pcid = false; bool has_invpcid = false; }
     static spinlock_t pcid_alloc_lock = 0;
     static uint64_t pcid_bitmap[64] = {0};
@@ -307,12 +319,20 @@ namespace VMM {
            IPI handler and while this CPU waits for its own ACKs. */
         static void DrainLocal(cpu_t* c) {
             for (;;) {
+                /* IPI 回调与普通上下文都会进入本函数; 持锁窗口关中断,
+                   避免 TLB_FLUSH_VEC 重入同一把锁形成自死锁。 */
+                const bool dq_irq = Interrupt::SaveMask();
                 spinlock_lock(&c->shootdown_lock);
                 uint32_t head = c->shootdown_head, tail = c->shootdown_tail;
-                if (head == tail) { spinlock_unlock(&c->shootdown_lock); return; }
+                if (head == tail) {
+                    spinlock_unlock(&c->shootdown_lock);
+                    Interrupt::Restore(dq_irq);
+                    return;
+                }
                 cpu_t::shootdown_req r = c->shootdown_queue[head & QMask()];
                 c->shootdown_head = head + 1;
                 spinlock_unlock(&c->shootdown_lock);
+                Interrupt::Restore(dq_irq);
 
                 if (r.type == 1) LocalInvlpg(r.pm, r.vaddr);
                 else if (r.type == 2) {
@@ -433,6 +453,11 @@ namespace VMM {
         #define TLB_ACK_TIMEOUT_MS  100
         #define TLB_ACK_MAX_SPINS   1000000ULL
         static void WaitAcks(cpu_t* me) {
+            /* 等待期间必须开中断: 两个核可能互相持 pm 锁并发 TLB shootdown,
+               若双方都关中断等 ACK 会形成环路直到超时。调用方持有
+               KpmPreemptGuard 时, 开中断不会把锁留给被换出的线程。 */
+            const bool was_on = Interrupt::State();
+            Interrupt::Unmask();
             uint64_t deadline = PIT::MonotonicMS() + TLB_ACK_TIMEOUT_MS;
             uint64_t spins = 0;
             uint64_t last_kick = PIT::MonotonicMS();
@@ -469,6 +494,7 @@ namespace VMM {
                 if (unlikely(++spins > TLB_ACK_MAX_SPINS)) break;
                 asm volatile("pause");
             }
+            if (!was_on) Interrupt::Mask();
             if (unlikely(__atomic_load_n(&me->shootdown_acks, __ATOMIC_ACQUIRE) > 0)) {
                 {
                     /* 限流: 失效动作本身已经在 DrainLocal 里执行完了, 这里只是
@@ -1178,6 +1204,7 @@ namespace VMM {
     void *Alloc(pagemap_t *pm, uint64_t pc, bool user) {
         if (unlikely(!pc)) return nullptr;
         KpmIrqGuard kpm_irq(pm);
+        KpmPreemptGuard kpm_pg;
         uint64_t flags = MM_READ | MM_WRITE | (user ? MM_USER : 0);
         spinlock_lock(&pm->vma_lock);
         uint64_t addr = VMM::VMA::InternalAlloc(pm, pc, flags, 0);
@@ -1220,6 +1247,7 @@ namespace VMM {
     void *EAlloc(pagemap_t *pm, uint64_t pc, uint64_t flags) {
         if (unlikely(!pc)) return nullptr;
         KpmIrqGuard kpm_irq(pm);
+        KpmPreemptGuard kpm_pg;
         spinlock_lock(&pm->vma_lock);
         uint64_t addr = VMM::VMA::InternalAlloc(pm, pc, flags, 0);
         if (unlikely(!VMM::VMA::FindRegion(pm,addr)))
@@ -1257,6 +1285,7 @@ namespace VMM {
         if (unlikely(!pm || !ptr)) return;
         if (((uint64_t)ptr & 0xfff) != 0) return;
         KpmIrqGuard kpm_irq(pm);
+        KpmPreemptGuard kpm_pg;
         spinlock_lock(&pm->vma_lock);
         vma_region_t *region = VMM::VMA::FindRegion(pm, (uint64_t)ptr);
         if (unlikely(!region || region->start != (uint64_t)ptr)) {
@@ -1280,6 +1309,7 @@ namespace VMM {
 
     pagemap_t *Fork(pagemap_t *parent){
         pagemap_t *pm = HIGHER_HALF((pagemap_t*)PMM::Request());
+        KpmPreemptGuard kpm_pg;
         pm->toplvl = HIGHER_HALF((uint64_t*)PMM::Request());
         _memset((void*)pm->toplvl, 0, PAGE_SIZE);
         for (uint64_t i = 256; i < 512; i++) pm->toplvl[i] = kernel_pagemap->toplvl[i];
@@ -1368,6 +1398,7 @@ namespace VMM {
 
     void CleanPM(pagemap_t *pm){
         if (unlikely(!pm)) return;
+        KpmPreemptGuard kpm_pg;
         spinlock_lock(&pm->vma_lock); spinlock_lock(&pm->pt_lock);
         if (pm->vma_head) {
             vma_region_t *r = pm->vma_head->next;

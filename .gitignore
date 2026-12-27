@@ -28,6 +28,17 @@ a.si4project/
 *.log
 *.png
 !_qemu_doom_ingame.png
+# CMake build directories (configure + intermediate objects)
+/build/
+/build-agent1/
+
+# Legacy in-tree build output dirs (kernel image / modules / programs / boot)
+/kernel/bin-x86_64/
+/kernel/obj-x86_64/
+/programs/bin/
+/boot/build/
+/ablib/arch/x86_64/*/*.o
+
 # 16-bit DOS payloads: build products of programs/dos/*.asm (make -C programs/dos)
 # 仓库只保留 .asm 源，.com 一律由构建生成，不进版本库。
 /programs/dos/*.com

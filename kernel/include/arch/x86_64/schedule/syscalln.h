@@ -54,4 +54,48 @@
  *     4 AUDIT / 5 AUDIT_COUNTERS；操作码语义见 kmod/kmod_perm.h。 */
 #define SYSCALL_VPERM           34
 
+/* ---- 身份/凭据/用户组/登录会话/文件属主权限（固定槽 35..59） ----
+ * 35..38  getuid/geteuid/getgid/getegid -> uid/gid
+ * 39..40  setuid/setgid(uid|gid) -> 0 / -errno
+ * 41..42  setreuid/setregid(ruid,euid | rgid,egid)  (-1 = 不变)
+ * 43..44  setresuid/getresuid(r,e,s ptr)
+ * 45..46  setresgid/getresgid(r,e,s ptr)
+ * 47..48  setfsuid/setfsgid(uid|gid) -> 旧 fsuid/fsgid
+ * 49..50  getgroups(size,list) / setgroups(size,list)
+ * 51      umask(mask) -> 旧 umask
+ * 52      stat(path, sky_stat_t *out) -> 0 / -errno
+ * 53      chmod(path, mode) -> 0 / -errno
+ * 54      chown(path, uid, gid)  (uint32 -1 = 不变)
+ * 55      login(name, pass) -> session id / -errno（设置当前进程凭据）
+ * 56      logout(session_id) -> 0 / -errno
+ * 57      userdb_lookup(name_or_null, uid, out, cap) -> 0 / -errno
+ * 58      session_info(index, out, cap) -> 0 / -errno
+ * 59      access(path, mode) -> 0 / -errno
+ */
+#define SYSCALL_GETUID          35
+#define SYSCALL_GETEUID         36
+#define SYSCALL_GETGID          37
+#define SYSCALL_GETEGID         38
+#define SYSCALL_SETUID          39
+#define SYSCALL_SETGID          40
+#define SYSCALL_SETREUID        41
+#define SYSCALL_SETREGID        42
+#define SYSCALL_SETRESUID       43
+#define SYSCALL_GETRESUID       44
+#define SYSCALL_SETRESGID       45
+#define SYSCALL_GETRESGID       46
+#define SYSCALL_SETFSUID        47
+#define SYSCALL_SETFSGID        48
+#define SYSCALL_GETGROUPS       49
+#define SYSCALL_SETGROUPS       50
+#define SYSCALL_UMASK           51
+#define SYSCALL_STAT            52
+#define SYSCALL_CHMOD           53
+#define SYSCALL_CHOWN           54
+#define SYSCALL_LOGIN           55
+#define SYSCALL_LOGOUT          56
+#define SYSCALL_USERDB_LOOKUP   57
+#define SYSCALL_SESSION_INFO    58
+#define SYSCALL_ACCESS          59
+
 #endif

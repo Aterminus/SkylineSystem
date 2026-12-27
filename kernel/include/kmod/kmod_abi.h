@@ -156,6 +156,7 @@ typedef uint64_t (*kmod_syscall_fn)(uint64_t a0, uint64_t a1, uint64_t a2,
 #define KMOD_CONTRACT_KERNEL_EPOCH  "kernel.epoch.v1"
 #define KMOD_CONTRACT_KERNEL_SYSCALL "kernel.syscall.v1"
 #define KMOD_CONTRACT_KERNEL_ECO    "kernel.eco.v1"    /* 进程 eco 二维系统调用表注册 */
+#define KMOD_CONTRACT_KERNEL_CRED   "kernel.cred.v1"   /* 进程身份凭据（uid/gid/会话）导入导出 */
 #define KMOD_CONTRACT_KERNEL_KLIB   "kernel.klib.v1"   /* klib 工具面 ops (C++ 链接工具) */
 #define KMOD_CONTRACT_KERNEL_ALGO   "kernel.algo.v1"   /* klib 容器面 ops (hashmap/art/queue/fifo/list) */
 #define KMOD_CONTRACT_KERNEL_DYNLINK "kernel.dynlink.v1" /* 统一 DynModule 注入/解析服务 */

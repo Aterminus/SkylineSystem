@@ -13,7 +13,9 @@
  *     注册；29(SYSCALL_KMOD_INFO)、30(SYSCALL_KMOD_PROBE) 由 Tier0 治理层
  *     内部实现（30 标记 SWAPPABLE，允许模块在能力(KMOD_CAP_SYSCALL_OVERRIDE)
  *     约束下替换"实现"，语义不变）。32 为 Tier0 调试槽 sched_ctl，
- *     33 为 Tier0 调试槽 eco（进程系统调用生态编号控制），34..63 保留未定义。
+ *     33 为 Tier0 调试槽 eco（进程系统调用生态编号控制），34 为 Tier0
+ *     调试槽 vperm；35..59 为身份/凭据/用户组/登录会话/文件属主固定契约
+ *     （实现由内建组件注册）；60..63 保留未定义。
  *     128..511 是动态命名空间槽：模块声明各自命名空间 + 能力
  *     (KMOD_CAP_SYSCALL_IMPL) 才能注册实现；内核只做机械校验。
  *   - KmodSyscallInit 在原生行治理槽（0..63 + 128..511）安装
@@ -110,9 +112,9 @@ static constexpr int32_t KMOD_ERR_USERFAULT = -100;
 namespace {
 
 /* ------------------------------------------------------------------ */
-/* 固定契约表（0..31，共 32 条；22=mkdir, 23=readdir 均已启用）      */
+/* 固定契约表（0..59，共 60 条；32/33/34 为 Tier0 调试槽，不进契约表）  */
 /* ------------------------------------------------------------------ */
-constexpr uint32_t kFixedContractCount = 32u;
+constexpr uint32_t kFixedContractCount = 60u;
 
 const kmod_syscall_contract_t g_contracts[kFixedContractCount] = {
     /* nr, flags, abi, name, owner */
@@ -151,6 +153,36 @@ const kmod_syscall_contract_t g_contracts[kFixedContractCount] = {
      "kernel"},
     /* 31: 子进程退出事件（固定语义；实现由内建组件 kernel.syscall.proc 注册） */
     {31u, KMOD_SC_FIXED, 1u, "child_event", "kernel"},
+    /* 32/33/34: Tier0 调试槽（sched_ctl/eco/vperm），保留占位、不登记契约。 */
+    {32u, 0u, 0u, nullptr, nullptr},
+    {33u, 0u, 0u, nullptr, nullptr},
+    {34u, 0u, 0u, nullptr, nullptr},
+    /* 35..59: 身份/凭据/用户组/登录会话/文件属主权限；实现由内建组件注册。 */
+    {35u, KMOD_SC_FIXED, 1u, "getuid", "kernel"},
+    {36u, KMOD_SC_FIXED, 1u, "geteuid", "kernel"},
+    {37u, KMOD_SC_FIXED, 1u, "getgid", "kernel"},
+    {38u, KMOD_SC_FIXED, 1u, "getegid", "kernel"},
+    {39u, KMOD_SC_FIXED, 1u, "setuid", "kernel"},
+    {40u, KMOD_SC_FIXED, 1u, "setgid", "kernel"},
+    {41u, KMOD_SC_FIXED, 1u, "setreuid", "kernel"},
+    {42u, KMOD_SC_FIXED, 1u, "setregid", "kernel"},
+    {43u, KMOD_SC_FIXED, 1u, "setresuid", "kernel"},
+    {44u, KMOD_SC_FIXED, 1u, "getresuid", "kernel"},
+    {45u, KMOD_SC_FIXED, 1u, "setresgid", "kernel"},
+    {46u, KMOD_SC_FIXED, 1u, "getresgid", "kernel"},
+    {47u, KMOD_SC_FIXED, 1u, "setfsuid", "kernel"},
+    {48u, KMOD_SC_FIXED, 1u, "setfsgid", "kernel"},
+    {49u, KMOD_SC_FIXED, 1u, "getgroups", "kernel"},
+    {50u, KMOD_SC_FIXED, 1u, "setgroups", "kernel"},
+    {51u, KMOD_SC_FIXED, 1u, "umask", "kernel"},
+    {52u, KMOD_SC_FIXED, 1u, "stat", "kernel"},
+    {53u, KMOD_SC_FIXED, 1u, "chmod", "kernel"},
+    {54u, KMOD_SC_FIXED, 1u, "chown", "kernel"},
+    {55u, KMOD_SC_FIXED, 1u, "login", "kernel"},
+    {56u, KMOD_SC_FIXED, 1u, "logout", "kernel"},
+    {57u, KMOD_SC_FIXED, 1u, "userdb_lookup", "kernel"},
+    {58u, KMOD_SC_FIXED, 1u, "session_info", "kernel"},
+    {59u, KMOD_SC_FIXED, 1u, "access", "kernel"},
 };
 
 /* ------------------------------------------------------------------ */
@@ -302,7 +334,7 @@ uint64_t sc_probe_impl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 }
 
 /* 32: sched_ctl —— 运行时读取/设置进度反馈模式（0..63 保留区的调试槽，
- * 不进 0..31 固定契约表，因此 KmodSyscallContractCount() 不变）。
+ * 不进固定契约表（契约表 32/33/34 为占位空项）。
  *   a0 = 0: GET -> 已解析模式（0/1/2）
  *   a0 = 1: SET(a1 = 0..3) -> 设置后的已解析模式
  *   其它:  -EINVAL
@@ -413,7 +445,7 @@ uint64_t sc_sched_ctl_impl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 #endif
 }
 
-/* 33: eco 编号控制（0..63 保留区调试槽，不进 0..31 固定契约表）。
+/* 33: eco 编号控制（0..63 保留区调试槽，不进固定契约表）。
  *   a0 = 0: GET -> 当前进程 eco（0 = Skyline 原生表，非 0 为外部生态行）
  *   a0 = 1: SET(a1 = eco) -> 0；目标未注册返回 -ENOSYS
  *   a0 = 2: QUERY(a1 = eco) -> 1/0
@@ -459,7 +491,7 @@ uint64_t sc_eco_impl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 /* 前向声明：user_copy 定义在本文件后部 */
 bool user_copy(void *dst, const void *src, uint64_t n);
 
-/* 34: vperm 虚拟权限管理槽（0..63 保留区调试槽，不进 0..31 固定契约表）。
+/* 34: vperm 虚拟权限管理槽（0..63 保留区调试槽，不进固定契约表）。
  *   a0=0 GET(a1=out vperm, a2=out row)      -> 有效权限 eff
  *   a0=1 QUERY(a1=eco)                       -> 该行策略掩码（需 GOV_MOD_QUERY）
  *   a0=2 DROP(a1=bits)                        -> 剩余 vperm（单向降权）
@@ -892,7 +924,10 @@ extern "C" const kmod_syscall_contract_t *KmodSyscallContract(uint32_t nr)
 {
     if (nr >= kFixedContractCount)
         return nullptr;
-    return &g_contracts[nr];
+    const kmod_syscall_contract_t *c = &g_contracts[nr];
+    if (c->name == nullptr)
+        return nullptr; /* 32/33/34 调试槽占位：不登记固定契约 */
+    return c;
 }
 
 extern "C" uint32_t KmodSyscallContractCount(void)

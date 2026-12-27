@@ -3,3 +3,4 @@
 
 # kernel.syscall.file implementation sources -> linked into syscall_file.ko
 x86_64/syscall/fops.cpp
+x86_64/syscall/cred_fs.cpp

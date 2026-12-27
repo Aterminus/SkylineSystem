@@ -22,6 +22,8 @@
  * DOSVM_KERNEL_CONTRACT 让桩表与 .kout 逐项一致。契约头只依赖 <stdint.h>，
  * 两个分支都可安全包含。 */
 #include <arch/x86_64/dosvm/dosvm_contract.h>
+#include <security/cred.h>
+#include <security/sky_cred.h>
 
 #ifdef __KERNEL_TEST_HOST__
 #include <cstdarg>
@@ -84,6 +86,19 @@ extern "C" uint64_t KmodNowMs(void)
 }
 
 /* ================================================================== */
+/* kernel.cred.v1：进程身份凭据导入导出（SSFL/其他模块经 .in 回填）    */
+/* ================================================================== */
+extern "C" void KmodCredGetCurrent(sky_cred_t *out)
+{
+    SkyCredGetCurrent(out);
+}
+
+extern "C" int32_t KmodCredSetCurrent(const sky_cred_t *in)
+{
+    return SkyCredSetCurrent(in);
+}
+
+/* ================================================================== */
 /* 内核分支：.kout 段内的真实导出项（地址=内核符号，装载期重定位）     */
 /* ================================================================== */
 #ifndef __KERNEL_TEST_HOST__
@@ -131,6 +146,10 @@ KMOD_KEXPORT(KmodEpochEnter, KMOD_CONTRACT_KERNEL_EPOCH, 1u, KMOD_SYM_FUNC);
 KMOD_KEXPORT(KmodEpochExit, KMOD_CONTRACT_KERNEL_EPOCH, 1u, KMOD_SYM_FUNC);
 KMOD_KEXPORT(KmodEcoRegisterTable, KMOD_CONTRACT_KERNEL_ECO, 1u,
              KMOD_SYM_FUNC);
+
+/* kernel.cred.v1：凭据读取/提交。SSFL 导入这两个符号；NULL 时退回本地 root。 */
+KMOD_KEXPORT(KmodCredGetCurrent, KMOD_CONTRACT_KERNEL_CRED, 1u, KMOD_SYM_FUNC);
+KMOD_KEXPORT(KmodCredSetCurrent, KMOD_CONTRACT_KERNEL_CRED, 1u, KMOD_SYM_FUNC);
 
 KMOD_KEXPORT(memcpy, KMOD_CONTRACT_KERNEL_LIBC_V1, 1u, KMOD_SYM_FUNC);
 KMOD_KEXPORT(memset, KMOD_CONTRACT_KERNEL_LIBC_V1, 1u, KMOD_SYM_FUNC);
@@ -301,6 +320,11 @@ kmod_export_t g_host_kout[] = {
                       0u, 1u, KMOD_SYM_FUNC, 0u, 0u),
     KMOD_EXPORT_ENTRY("KmodNowMs", KMOD_CONTRACT_KERNEL_TIME_V1, host_now_ms,
                       0u, 1u, KMOD_SYM_FUNC, 0u, 0u),
+    /* kernel.cred.v1：与内核 .kout 同源（宿主上走 cred.cpp 静态上下文）。 */
+    KMOD_EXPORT_ENTRY("KmodCredGetCurrent", KMOD_CONTRACT_KERNEL_CRED,
+                      (void *)&KmodCredGetCurrent, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u),
+    KMOD_EXPORT_ENTRY("KmodCredSetCurrent", KMOD_CONTRACT_KERNEL_CRED,
+                      (void *)&KmodCredSetCurrent, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u),
     /* 与内核分支末尾的 7 个 KMOD_KEXPORT 一一对应（同名/同契约/同 abi）。 */
     KMOD_EXPORT_ENTRY("dosvm_enter", DOSVM_KERNEL_CONTRACT, host_dosvm_enter,
                       0u, 1u, KMOD_SYM_FUNC, 0u, 0u),

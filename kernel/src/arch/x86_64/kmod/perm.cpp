@@ -38,7 +38,7 @@
 namespace {
 
 /* ------------------------------------------------------------------ */
-/* 原生行需求表（eco=0，固定槽 0..34；35..63 未收录）                   */
+/* 原生行需求表（eco=0，固定槽 0..59；60..63 未收录）                  */
 /* ------------------------------------------------------------------ */
 constexpr uint64_t g_native_req[KMOD_SYSCALL_CORE_MAX] = {
     /*  0 fopen          */ VPERM_FS_READ,
@@ -76,11 +76,36 @@ constexpr uint64_t g_native_req[KMOD_SYSCALL_CORE_MAX] = {
     /* 32 sched_ctl      */ VPERM_GOV_SCHED_CTL,
     /* 33 eco            */ VPERM_PROC_SWITCH_ECO,
     /* 34 vperm          */ 0ull, /* 由 sc_vperm_impl 内部按操作授权 */
+    /* 35 getuid         */ VPERM_PROC_SELF_INFO,
+    /* 36 geteuid        */ VPERM_PROC_SELF_INFO,
+    /* 37 getgid         */ VPERM_PROC_SELF_INFO,
+    /* 38 getegid        */ VPERM_PROC_SELF_INFO,
+    /* 39 setuid         */ VPERM_PROC_SET_CRED,
+    /* 40 setgid         */ VPERM_PROC_SET_CRED,
+    /* 41 setreuid       */ VPERM_PROC_SET_CRED,
+    /* 42 setregid       */ VPERM_PROC_SET_CRED,
+    /* 43 setresuid      */ VPERM_PROC_SET_CRED,
+    /* 44 getresuid      */ VPERM_PROC_SELF_INFO,
+    /* 45 setresgid      */ VPERM_PROC_SET_CRED,
+    /* 46 getresgid      */ VPERM_PROC_SELF_INFO,
+    /* 47 setfsuid       */ VPERM_PROC_SET_CRED,
+    /* 48 setfsgid       */ VPERM_PROC_SET_CRED,
+    /* 49 getgroups      */ VPERM_PROC_SELF_INFO,
+    /* 50 setgroups      */ VPERM_PROC_SET_CRED,
+    /* 51 umask          */ VPERM_PROC_SET_CRED,
+    /* 52 stat           */ VPERM_FS_READ,
+    /* 53 chmod          */ VPERM_FS_META,
+    /* 54 chown          */ VPERM_FS_META,
+    /* 55 login          */ VPERM_PROC_SET_CRED,
+    /* 56 logout         */ VPERM_PROC_SET_CRED,
+    /* 57 userdb_lookup  */ VPERM_PROC_SELF_INFO,
+    /* 58 session_info   */ VPERM_PROC_SELF_INFO,
+    /* 59 access         */ VPERM_FS_READ,
 };
 
-constexpr uint32_t kNativeKnownMax = 35u; /* 0..34 已收录 */
+constexpr uint32_t kNativeKnownMax = 60u; /* 0..59 已收录 */
 
-/* Linux 行需求表（eco=1，373 条；其余号段未收录），由 staging 生成脚本产出 */
+/* Linux 行需求表（eco=1，374 条已收录；其余号段未收录），由 staging 生成脚本产出 */
 #include "perm_linux_req.inc"
 
 /* ------------------------------------------------------------------ */

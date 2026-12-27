@@ -249,7 +249,7 @@ kmod_export_t g_exp_builtin[4];
 /* ================================================================== */
 int32_t test_contract_table(void)
 {
-    KCHECK_EQ_U64(KmodSyscallContractCount(), 32u);
+    KCHECK_EQ_U64(KmodSyscallContractCount(), 60u);
 
     struct NameCase {
         uint32_t nr;
@@ -274,6 +274,19 @@ int32_t test_contract_table(void)
         {28u, "sleep_ms"},      {KMOD_SYSCALL_INFO, "kmod_info"},
         {KMOD_SYSCALL_PROBE, "kmod_probe"},
         {31u, "child_event"},
+        {35u, "getuid"},        {36u, "geteuid"},
+        {37u, "getgid"},        {38u, "getegid"},
+        {39u, "setuid"},        {40u, "setgid"},
+        {41u, "setreuid"},      {42u, "setregid"},
+        {43u, "setresuid"},     {44u, "getresuid"},
+        {45u, "setresgid"},     {46u, "getresgid"},
+        {47u, "setfsuid"},      {48u, "setfsgid"},
+        {49u, "getgroups"},     {50u, "setgroups"},
+        {51u, "umask"},         {52u, "stat"},
+        {53u, "chmod"},         {54u, "chown"},
+        {55u, "login"},         {56u, "logout"},
+        {57u, "userdb_lookup"}, {58u, "session_info"},
+        {59u, "access"},
     };
     for (const NameCase &c : names) {
         const kmod_syscall_contract_t *ct = KmodSyscallContract(c.nr);
@@ -287,23 +300,36 @@ int32_t test_contract_table(void)
     }
     /* 22=mkdir（Setup 安装器），23=readdir（Explorer）；固定契约表
        0..31 现在没有保留空洞，全部有名字。 */
-    /* flags：0..28 FIXED；29 FIXED|KMOD；30 FIXED|SWAPPABLE */
+    /* flags：0..28 FIXED；29 FIXED|KMOD；30 FIXED|SWAPPABLE；35..59 FIXED */
     for (uint32_t nr = 0; nr <= 28u; nr++) {
         const kmod_syscall_contract_t *ct = KmodSyscallContract(nr);
         KCHECK_MSG((ct->flags & KMOD_SC_FIXED) != 0u, "slot %u not FIXED", nr);
         KCHECK_MSG((ct->flags & KMOD_SC_SWAPPABLE) == 0u,
                    "slot %u must not be swappable", nr);
     }
+    for (uint32_t nr = 35; nr <= 59u; nr++) {
+        const kmod_syscall_contract_t *ct = KmodSyscallContract(nr);
+        KCHECK_MSG(ct != nullptr, "contract slot %u missing", nr);
+        KCHECK_MSG((ct->flags & KMOD_SC_FIXED) != 0u, "slot %u not FIXED", nr);
+        KCHECK_MSG((ct->flags & KMOD_SC_SWAPPABLE) == 0u,
+                   "slot %u must not be swappable", nr);
+        KCHECK_EQ_U64(ct->abi_version, 1u);
+        KCHECK_MSG(std::strcmp(ct->owner, "kernel") == 0, "slot %u owner=%s",
+                   nr, ct->owner);
+    }
     KCHECK_EQ_U64(KmodSyscallContract(KMOD_SYSCALL_INFO)->flags,
                   (uint32_t)(KMOD_SC_FIXED | KMOD_SC_KMOD));
     KCHECK_EQ_U64(KmodSyscallContract(KMOD_SYSCALL_PROBE)->flags,
                   (uint32_t)(KMOD_SC_FIXED | KMOD_SC_SWAPPABLE));
-    /* 31 child_event 是新增的固定契约；32 起仍未定义 */
+    /* 31 child_event 是新增的固定契约；32/33/34 调试槽不登记契约 */
     KCHECK(KmodSyscallContract(31u) != nullptr);
     KCHECK_MSG(std::strcmp(KmodSyscallContract(31u)->name, "child_event") == 0,
                "slot 31 should be child_event");
     KCHECK(KmodSyscallContract(32u) == nullptr);
+    KCHECK(KmodSyscallContract(33u) == nullptr);
+    KCHECK(KmodSyscallContract(34u) == nullptr);
     KCHECK(KmodSyscallContract(KMOD_SYSCALL_CORE_MAX) == nullptr);
+    KCHECK(KmodSyscallContract(60u) == nullptr);
     KCHECK(KmodSyscallContract(200u) == nullptr);
     return 0;
 }
@@ -328,6 +354,18 @@ int32_t test_init_and_slots(void)
     KCHECK_EQ_U64(slot->flags, (uint32_t)KMOD_SC_FIXED);
     KCHECK_EQ(slot->module, -1);
     KCHECK(slot->fn == nullptr); /* 0..28 的实现在 syscall.cpp，不在治理表 */
+
+    /* 35..59 新固定槽：治理位 FIXED，初始无实现（等待内建组件首绑）。 */
+    slot = KmodSyscallSlot(35u);
+    KCHECK(slot != nullptr);
+    KCHECK_EQ_U64(slot->flags, (uint32_t)KMOD_SC_FIXED);
+    KCHECK_EQ(slot->module, -1);
+    KCHECK(slot->fn == nullptr);
+    slot = KmodSyscallSlot(59u);
+    KCHECK(slot != nullptr);
+    KCHECK_EQ_U64(slot->flags, (uint32_t)KMOD_SC_FIXED);
+    KCHECK_EQ(slot->module, -1);
+    KCHECK(slot->fn == nullptr);
 
     slot = KmodSyscallSlot(KMOD_SYSCALL_INFO);
     KCHECK(slot != nullptr);
@@ -369,6 +407,8 @@ int32_t test_entry_defaults_and_info(void)
     /* 未注册动态槽 / 非治理固定槽 / 越界槽 -> ENOSYS */
     KCHECK_EQ_U64(call_slot(200u), kEnosys);
     KCHECK_EQ_U64(call_slot(10u), kEnosys);
+    KCHECK_EQ_U64(call_slot(35u), kEnosys);  /* 新固定槽待内建组件绑定 */
+    KCHECK_EQ_U64(call_slot(59u), kEnosys);
     KCHECK_EQ_U64(call_slot(127u), kEnosys);
     KCHECK_EQ_U64(call_slot(KMOD_SYSCALL_MAX + 7u), kEnosys);
     KCHECK_EQ_U64(KmodSyscallEntry(nullptr), kEinval);
@@ -705,8 +745,17 @@ int32_t test_builtin_fixed_registration(void)
     KmodSyscallUnregisterModule(bm1);
     KCHECK(KmodSyscallSlot(31u)->fn == nullptr);
 
-    /* 32..63 无契约定义的固定槽 -> POLICY */
-    set_syscall_export(&g_exp_builtin[2], 40u, stub_dyn_fn2, "slot40");
+    /* 39 setuid：新增固定契约槽，内建组件可注册并分派（同 31 路径） */
+    set_syscall_export(&g_exp_builtin[2], 39u, stub_dyn_fn2, "sys_setuid");
+    KCHECK_EQ(KmodSyscallRegisterModule(bm1), (int32_t)KMOD_OK);
+    KCHECK_EQ(KmodSyscallSlot(39u)->module, 1);
+    KCHECK_EQ_U64(call_slot(39u), 0x22222222ull);
+    KCHECK_EQ_U64(g_kmod_modules[1].epoch_active, 0u);
+    KmodSyscallUnregisterModule(bm1);
+    KCHECK(KmodSyscallSlot(39u)->fn == nullptr);
+
+    /* 60..63 无契约定义的固定槽 -> POLICY */
+    set_syscall_export(&g_exp_builtin[2], 60u, stub_dyn_fn2, "slot60");
     KCHECK_EQ(KmodSyscallRegisterModule(bm1), (int32_t)KMOD_ERR_POLICY);
 
     /* 内建组件的动态命名空间槽仍要求 CAP_SYSCALL_IMPL */
@@ -724,6 +773,9 @@ int32_t test_builtin_fixed_registration(void)
     set_syscall_export(&g_exp_builtin[2], 2u, stub_dyn_fn2, "sys_fread");
     k0->exports = &g_exp_builtin[2];
     k0->n_exports = 1u;
+    KCHECK_EQ(KmodSyscallRegisterModule(k0), (int32_t)KMOD_ERR_POLICY);
+    /* 新增凭据固定槽 39 同样不可被 .ko 覆写（非 SWAPPABLE） */
+    set_syscall_export(&g_exp_builtin[2], 39u, stub_dyn_fn2, "ko_setuid");
     KCHECK_EQ(KmodSyscallRegisterModule(k0), (int32_t)KMOD_ERR_POLICY);
 
     /* exit(9) 固定语义"不返回"：治理层调用该槽实现不做 epoch 包裹，
