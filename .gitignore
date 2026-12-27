@@ -54,6 +54,7 @@ a.si4project/
 /*.log
 /*.json
 /*.txt
+!/CMakeLists.txt
 rreadme.md
 /ovmf-vars.fd
 
