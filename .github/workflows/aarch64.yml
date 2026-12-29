@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 Yo-yo-ooo
+# SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
+
+# aarch64 bring-up 门禁: 交叉编译内核 + QEMU virt (cortex-a72) 串口冒烟。
+# 与 ci.yml 保持同一风格: ubuntu-24.04, checkout@v4, 失败时上传串口日志。
+name: SkylineSystem aarch64 bring-up
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  aarch64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install aarch64 toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            qemu-system-arm qemu-efi-aarch64 cmake ninja-build
+
+      - name: Cross-compile kernel (aarch64)
+        run: bash res/scripts/build-aarch64.sh
+
+      - name: QEMU virt boot smoke
+        run: bash res/scripts/qemu-aarch64-smoke.sh 15
+
+      - name: Upload serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-smoke-log
+          path: /tmp/skyline-aarch64-smoke.*.log

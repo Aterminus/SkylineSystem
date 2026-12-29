@@ -25,6 +25,7 @@
 [![Kernel](https://img.shields.io/badge/kernel-GPLv2--only%20w%2FLinking%20Exception-orange)](./LICENSES/LicenseRef-Skyline-Kernel-Linking-Exception)
 [![Userspace](https://img.shields.io/badge/userspace-MIT-green)](./LICENSES/MIT)
 ![Arch](https://img.shields.io/badge/arch-x86__64-blue)
+![aarch64](https://img.shields.io/badge/aarch64-bring--up%20QEMU%20booted-yellow)
 ![SMP](https://img.shields.io/badge/SMP-multicore-brightgreen)
 ![Boot](https://img.shields.io/badge/boot-SkylineBoot%20BIOS%2BUEFI%2BMultiboot-blue)
 [![kmod](https://img.shields.io/badge/kernel-modular%20%C2%B7%20private--contract%20kmod-orange)](./docs/kernel-modules.md)
@@ -35,6 +36,12 @@
 > 在这之上做了私有契约的可加载内核模块（kmod），并把内核拆成组件：Tier 0 固定核心之外，
 > 驱动、文件系统、网络栈、平台组件、syscall 实现都由同一套拓扑/能力/事务/生命周期治理，
 > 内建时静态链接，运行时可以被 `.ko` 接管或热替换。
+
+> **aarch64 现状**：处于 bring-up 阶段。交叉编译通道、PL011 串口、4 级页表 MMU 引导映射、
+> DTB bootinfo、异常向量表、GICv3 与 ARM 通用定时器 tick、上下文切换、SMP/syscall 边界骨架、
+> framebuffer 探测、QEMU 冒烟脚本与 CI 门禁已落地；`-M virt,gic-version=3 -cpu cortex-a72`
+> 下内核 ELF 直启已实测通过，串口可见两条启动里程碑与定时器 tick 递增；SMP 多核从核拉起、
+> 用户态、文件系统与网络尚未接入。架构细节、构建/冒烟命令与未完成项见 https://aterminus.github.io/docs/skylinesystem/aarch64 。
 
 > English TL;DR — SkylineSystem 是个业余的 x86_64 SMP 系统，内核和用户态都走自有语义，
 > 自带 deadline 调度器、CPU 并行软件合成器 + 窗口管理器、4 级页表与 CoW、
@@ -645,7 +652,7 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 |---|---|
 | **边界固定、实现开放** | syscall 对外契约固定；内部组件以私有契约自治（`vendor.*` 命名空间）；内核只做加载/治理/回滚，不做业务接口胶水 |
 | **机制与策略分离** | 调度器/分配器/VFS/syscall 入口等机制固定在 Tier 0；策略/实现以组件或座位形式可替换 |
-| **先深度后广度** | 只把 x86_64 做深；其他架构仅有构建配置，移植尚未实现 |
+| **先深度后广度** | 只把 x86_64 做深；aarch64 处于 bring-up（驱动/脚本/CI 先行，启动里程碑与 SMP/用户态未验证），riscv64/loongarch64 仅有构建配置 |
 | 边界写清楚 | 文档里明说没做什么、风险在哪（无内存隔离、协作式 quiesce、FAT stub、组件化路线图等） |
 | **Built from source** | 第三方组件（lwIP/flanterm/SAF/libart/hashmap/printf/x86mem/stb_truetype）均保留许可与来源说明 |
 
@@ -654,7 +661,7 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 ## 9. 已知限制与边界
 
 1. 仅 QEMU 验证：未在真机运行；测试内存 512 MB – 2 GB，默认 2 GB / 4 vCPU。
-2. 仅 x86_64：aarch64/riscv64/loongarch64 只有构建配置，未实现。
+2. x86_64 为已验证主线；aarch64 处于 bring-up（PL011 串口驱动、framebuffer 探测、交叉编译/冒烟脚本与 CI 已落地，完整启动链、SMP、用户态尚未验证）；riscv64/loongarch64 只有构建配置，未实现。
 3. 内核和 libc 使用自有语义；外部 ABI 兼容由可选的外部模块提供。
 4. kmod 无内存隔离：模块与内核同地址空间（和可加载内核模块处于同一信任级）；
    能力位/拓扑/事务/看门狗是治理边界，不是安全沙箱。quiesce 为协作式，错误模块可绕过。

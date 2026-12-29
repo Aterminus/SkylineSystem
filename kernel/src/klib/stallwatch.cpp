@@ -6,11 +6,13 @@
 #include <klib/kprintf.h>
 #include <stdint.h>
 
-typedef struct context_t context_t;      /* smp.h 里 interrupt_handler_t 需要 */
-#include <arch/x86_64/smp/smp.h>         /* cpu_t 完整定义 (只用于取 id) */
-
 volatile stall_slot_t g_stall_slots[STALL_SLOTS];
 volatile uint64_t g_stall_magic = 0x5354414C4C574154ULL;   /* "STALLWAT" */
+
+#if defined(__x86_64__)
+
+typedef struct context_t context_t;      /* smp.h 里 interrupt_handler_t 需要 */
+#include <arch/x86_64/smp/smp.h>         /* cpu_t 完整定义 (只用于取 id) */
 
 struct cpu_t;                 /* 前向声明, 定义来自上面的 smp.h */
 extern "C" cpu_t *this_cpu();
@@ -348,3 +350,13 @@ uint64_t stall_waited_lock(void) {
     stall_slot_t *s = (stall_slot_t *)&g_stall_slots[stall_cpu_index()];
     return s->wait_lock;
 }
+
+#else  /* !__x86_64__: aarch64 / riscv64 等最小桩, 待 SMP/调度层接入后替换 */
+
+uint32_t stall_cpu_index(void) { return 0; }
+
+void stall_watch_tick(void) { }
+
+uint64_t stall_waited_lock(void) { return 0; }
+
+#endif

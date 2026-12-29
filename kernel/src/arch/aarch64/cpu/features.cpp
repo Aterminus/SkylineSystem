@@ -819,7 +819,8 @@ void CollectCPUFeatures(){
     g_cpu_features.granule_64k_supported =
         id_aa64mmfr0 & __ID_AA64MMFR0_TGRAN64;
     
-    g_cpu_features.lse2 == 1 ? \
-    __aarch64_have_lse_atomics = true : \
-    __aarch64_have_lse_atomics = false;
+    /* sync.S 的 jnatom 按此标志选 swpa (LSE) 还是 ldxr/stxr 回退;
+       只要探测到任意级 LSE (含 128-bit) 就开启 LSE 路径。 */
+    __aarch64_have_lse_atomics =
+        (g_cpu_features.atomic != CPU_FEAT_ATOMIC_NONE);
 }

@@ -51,18 +51,25 @@ add_custom_target(userspace)
 # ---------------------------------------------------------------------------
 add_subdirectory(tools)
 add_subdirectory(res/saf)
-add_subdirectory(ablib)
 add_subdirectory(kernel)
-add_subdirectory(lib)
-add_subdirectory(boot)
-add_subdirectory(programs)
-add_subdirectory(tests)
+
+# x86_64-only userspace / bootloader / image pipeline. AArch64 bring-up
+# ships a bare-metal ELF kernel linked directly by QEMU; the userspace C
+# library, bootloader ELF/PE, programs and host suites stay x86-only for now.
+if(SKY_ARCH_CONFIG STREQUAL "x86_64")
+  add_subdirectory(ablib)
+  add_subdirectory(lib)
+  add_subdirectory(boot)
+  add_subdirectory(programs)
+  add_subdirectory(tests)
+endif()
 
 # ---------------------------------------------------------------------------
 # Aggregate targets (legacy make-goal names, contract §10).
 # ---------------------------------------------------------------------------
 set(IMAGE_NAME "SkylineSystem-${SKY_ARCH_CONFIG}")
 
+if(SKY_ARCH_CONFIG STREQUAL "x86_64")
 # ---- ISO ------------------------------------------------------------------
 set(ISO_IMAGE "${SKY_ROOT_DIR}/${IMAGE_NAME}.iso")
 set(ISO_ROOT  "${CMAKE_BINARY_DIR}/iso_root")
@@ -141,6 +148,7 @@ if(SKY_HAVE_SSFL AND EXISTS "${SKY_SSFL_DIR}/gui/Makefile")
     VERBATIM)
   add_dependencies(linux-protocols ssfl_gui)
 endif()
+endif()
 
 # ---- Config header stamp (menuconfig output) ------------------------------
 add_custom_target(config
@@ -154,17 +162,22 @@ add_custom_target(check
   COMMENT "Running CTest host suites"
   VERBATIM)
 
-add_dependencies(userspace lib programs)
+if(SKY_ARCH_CONFIG STREQUAL "x86_64")
+  add_dependencies(userspace lib programs)
 
-# ---- SSFL external repository (present only in local dev checkouts) -------
-if(SKY_HAVE_SSFL)
-  add_custom_target(ssfl
-    COMMAND make -C "${SKY_SSFL_DIR}"
-    WORKING_DIRECTORY "${SKY_ROOT_DIR}"
-    COMMENT "External build: SSFL/Makefile"
-    VERBATIM)
-  add_dependencies(iso ssfl)
+  # ---- SSFL external repository (present only in local dev checkouts) -----
+  if(SKY_HAVE_SSFL)
+    add_custom_target(ssfl
+      COMMAND make -C "${SKY_SSFL_DIR}"
+      WORKING_DIRECTORY "${SKY_ROOT_DIR}"
+      COMMENT "External build: SSFL/Makefile"
+      VERBATIM)
+    add_dependencies(iso ssfl)
+  endif()
+
+  # Default build: everything the ISO needs.
+  add_custom_target(skyline-default ALL DEPENDS iso)
+else()
+  # AArch64 bring-up: default build is the bare-metal ELF kernel only.
+  add_custom_target(skyline-default ALL DEPENDS kernel)
 endif()
-
-# Default build: everything the ISO needs.
-add_custom_target(skyline-default ALL DEPENDS iso)

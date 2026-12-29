@@ -4,6 +4,11 @@
 #include <klib/kio.h>
 #include <conf.h>
 
+#if defined(__aarch64__)
+func_optimize(3) void NEON_MEMCPY(void* dst, const void* src, size_t size);
+func_optimize(3) void NEON_MEMSET(void* dst, uint8_t value, size_t size);
+#endif
+
 #ifdef __x86_64__
 #pragma GCC push_options
 #endif
@@ -13,14 +18,11 @@
 #include <arch/x86_64/smp/smp.h>
 #include <arch/x86_64/schedule/sched.h>
 #include <klib/serial.h>
+#endif
 
-#if defined(__x86_64__)
-#include <arch/x86_64/smp/smp.h>
-#include <arch/x86_64/schedule/sched.h>
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
 func_optimize(3) void NEON_MEMCPY(void* dst, const void* src, size_t size);
 func_optimize(3) void NEON_MEMSET(void* dst, uint8_t value, size_t size);
-#endif
 #endif
 
 #ifdef __x86_64__

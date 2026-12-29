@@ -8,6 +8,10 @@
 #include <arch/x86_64/dev/pci/pci.h>
 #include <arch/x86_64/pit/pit.h>
 #endif
+
+#if defined(__aarch64__)
+#include <drivers/uart/pl011.h>
+#endif
 namespace Serial
 {
     int32_t SerialPort = 0x3F8;          // COM1
@@ -175,6 +179,11 @@ namespace Serial
         //currentSerialReadPacket = NULL;
         currentSerialReadPacketIndex = 0;
 #endif
+#if defined(__aarch64__)
+        pl011_init();
+        SerialWorks = true;
+        currentSerialReadPacketIndex = 0;
+#endif
         return true;
     }
 
@@ -201,6 +210,8 @@ namespace Serial
     {
 #ifdef __x86_64__
         return SerialWorks && ((Sinb(5) & 1) == 1); /* 修复: 加括号明确优先级 */
+#else
+        return false;
 #endif
     }
 
@@ -208,19 +219,28 @@ namespace Serial
     {
         if (!SerialWorks)
             return 0;
+#if defined(__x86_64__)
         while (!_CanRead());
         return Sinb(0);
+#else
+        return 0;
+#endif
     }
 
     bool _CanWrite()
     {
+#ifdef __x86_64__
         return SerialWorks && (Sinb(5) & 0x20);
+#else
+        return SerialWorks;
+#endif
     }
 
     void _Write(char chr)
     {
         if (!SerialWorks)
             return;
+#if defined(__x86_64__)
         /* 修复: 原实现是 `while (!_CanWrite());` 的无界忙等。本函数是在持有
            printf 的 ptf_lock 时被调用的 —— 一旦 UART 不再报 THRE, 本核会
            永远占着这把锁, 而其它核只要一动 printk 就全体卡死, 整机表现为
@@ -231,7 +251,6 @@ namespace Serial
            就全堵死, 观感同样是整机骤停。20e6 cycles ≈ 7ms @3GHz, 远大于
            16 字节 FIFO 在 115200 波特下排空所需的 ~1.4ms, 正常负载不会丢
            字符; 真卡死时也只丢字符, 不拖垮整机。 */
-#if defined(__x86_64__)
         uint32_t lo, hi;
         __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
         const uint64_t t0 = ((uint64_t)hi << 32) | lo;
@@ -239,13 +258,15 @@ namespace Serial
             __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
             if (unlikely((((uint64_t)hi << 32) | lo) - t0 > 20000000ULL)) break;
         }
+        Soutb(0, chr);
+#elif defined(__aarch64__)
+        pl011_putc(chr);
 #else
         uint64_t spins = 0;
         while (!_CanWrite()) {
             if (unlikely(++spins > 20000ULL)) break;
         }
 #endif
-        Soutb(0, chr);
     }
 
     void Writeln()
@@ -407,6 +428,9 @@ namespace Serial
         Write(".");
         PrintVal(ms, 3);
         Write("] ");
+#else
+        /* aarch64 墙钟由 B 的 timer 子系统提供, 启动早期先占位 */
+        Write("[??:??.???] ");
 #endif
     }
 
@@ -456,7 +480,6 @@ namespace Serial
 
     __ffunc void _Writef(const char* str, va_list arg)
     {
-#ifdef __x86_64__
         int32_t len = strlen(str);
 
         for (int32_t i = 0; i < len; i++)
@@ -507,20 +530,12 @@ namespace Serial
                     bool argInt = (bool)va_arg(arg, int32_t);
                     Write(to_string(argInt));
                 }
-                else if (str[i] == 'f')
+                else if (str[i] == 'f' || str[i] == 'F')
                 {
-                    // compiler be trolling me
-                    // float argFloat = va_arg(arg, float);
-                    // Write(to_string(argFloat));
-                    
-
-                    double argDouble = va_arg(arg, double);
-                    Write(to_string(argDouble));
-                }
-                else if (str[i] == 'F')
-                {
-                    double argDouble = va_arg(arg, double);
-                    Write(to_string(argDouble));
+                    /* 浮点打印在 freestanding 内核中禁用 (PRINTF_DISABLE_SUPPORT_FLOAT),
+                       仅消费该 vararg, 不转字符串。 */
+                    (void)va_arg(arg, double);
+                    Write("0.0");
                 }
                 else if (str[i] == '%')
                 {
@@ -536,7 +551,6 @@ namespace Serial
                 Write(str[i]);
             }
         }
-#endif
     }
 
     void Soutb(uint16_t port, uint8_t value)

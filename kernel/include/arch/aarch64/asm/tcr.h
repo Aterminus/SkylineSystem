@@ -2,6 +2,7 @@
 //SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 #pragma once
 #include <stdint.h>
+#include <pdef.h>
 
 enum tcr_shifts : uint8_t {
     TCR_INNER_CACHEABILITY_TTBR0_SHIFT = 8,

@@ -48,18 +48,37 @@ while(_idx LESS _len)
 endwhile()
 
 # ---------------------------------------------------------------------------
+# Explicit -DSKY_ARCH=<arch> channel: pin the selected architecture and pick
+# the matching config/<arch>.config when it exists. The config file still
+# wins for every other KEY=VALUE; only the arch mutex is forced here.
+# ---------------------------------------------------------------------------
+set(_SKY_KNOWN_ARCHS x86_64 aarch64 riscv64 loongarch64)
+set(_sky_force_arch "")
+if(SKY_ARCH)
+  if(SKY_ARCH IN_LIST _SKY_KNOWN_ARCHS)
+    set(_sky_force_arch "${SKY_ARCH}")
+  else()
+    message(WARNING "SKY_ARCH=${SKY_ARCH}: unknown architecture, ignored")
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # Locate the active config file.
 # ---------------------------------------------------------------------------
 set(SKY_CONFIG_FILE "" CACHE FILEPATH "Path to SkylineSystem .config (optional)")
 if(NOT SKY_CONFIG_FILE)
-  foreach(_cand
-      "${CMAKE_CURRENT_SOURCE_DIR}/.config"
-      "${CMAKE_CURRENT_SOURCE_DIR}/config/default.config")
-    if(EXISTS "${_cand}")
-      set(SKY_CONFIG_FILE "${_cand}")
-      break()
-    endif()
-  endforeach()
+  if(_sky_force_arch AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/config/${_sky_force_arch}.config")
+    set(SKY_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/config/${_sky_force_arch}.config")
+  else()
+    foreach(_cand
+        "${CMAKE_CURRENT_SOURCE_DIR}/.config"
+        "${CMAKE_CURRENT_SOURCE_DIR}/config/default.config")
+      if(EXISTS "${_cand}")
+        set(SKY_CONFIG_FILE "${_cand}")
+        break()
+      endif()
+    endforeach()
+  endif()
 endif()
 
 if(SKY_CONFIG_FILE AND EXISTS "${SKY_CONFIG_FILE}")
@@ -109,8 +128,23 @@ foreach(_k IN LISTS _SKY_CFG_KEYLIST)
   endif()
 endforeach()
 
-# Resolve the selected architecture.
-if(SKY_CONFIG_ARCH_X86_64)
+# Resolve the selected architecture. A -DSKY_ARCH=... override pins the arch
+# and rewrites the matching CONFIG_ARCH_* header macros so the compiler sees
+# the right target even if the config file still defaults to x86_64.
+if(_sky_force_arch)
+  set(SKY_ARCH_CONFIG "${_sky_force_arch}")
+  foreach(_k IN LISTS _SKY_CFG_KEYLIST)
+    if(_k MATCHES "^CONFIG_ARCH_")
+      if(_k STREQUAL "CONFIG_ARCH_${SKY_ARCH_CONFIG}")
+        set(_SKY_CFG_${_k} "y")
+      else()
+        set(_SKY_CFG_${_k} "n")
+      endif()
+      string(REGEX REPLACE "^CONFIG_" "" _name "${_k}")
+      set(SKY_CONFIG_${_name} "${_SKY_CFG_${_k}}" CACHE INTERNAL "menuconfig value ${_k}")
+    endif()
+  endforeach()
+elseif(SKY_CONFIG_ARCH_X86_64)
   set(SKY_ARCH_CONFIG "x86_64")
 elseif(SKY_CONFIG_ARCH_AARCH64)
   set(SKY_ARCH_CONFIG "aarch64")

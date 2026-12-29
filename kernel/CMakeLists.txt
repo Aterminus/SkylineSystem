@@ -4,6 +4,107 @@
 # Kernel build: Tier0 + shared implementation objects -> freestanding kernel
 # ELF; component / loadable .ko; modules.saf archive. Replaces kernel/Makefile.
 
+# ===========================================================================
+# AArch64 bring-up kernel image.
+#
+# Bare-metal freestanding ELF: LMA=VMA=0x40100000 for the boot section,
+# high-half VMA=0xffffffff80000000 with LMA following at 0x40100000; QEMU
+# -kernel loads the ELF directly. The x86_64 kmod / module archive / reloc
+# whitelist pipeline is skipped here. Landed aarch64 sources are pulled in by
+# the globs below; files that other modules have not yet dropped are skipped
+# automatically and compile in once they appear.
+# ===========================================================================
+if(SKY_ARCH_CONFIG STREQUAL "aarch64")
+  file(GLOB_RECURSE KIMG_C   CONFIGURE_DEPENDS "${SKY_ROOT_DIR}/kernel/src/*.c"
+                                               "${SKY_ROOT_DIR}/kernel/src/**/*.c")
+  file(GLOB_RECURSE KIMG_CPP CONFIGURE_DEPENDS "${SKY_ROOT_DIR}/kernel/src/*.cpp"
+                                               "${SKY_ROOT_DIR}/kernel/src/**/*.cpp")
+  file(GLOB_RECURSE KIMG_S   CONFIGURE_DEPENDS "${SKY_ROOT_DIR}/kernel/src/*.S"
+                                               "${SKY_ROOT_DIR}/kernel/src/**/*.S")
+
+  foreach(_list KIMG_C KIMG_CPP KIMG_S)
+    list(FILTER ${_list} EXCLUDE REGEX "/arch/x86_64/")
+    list(FILTER ${_list} EXCLUDE REGEX "/components/")
+    list(FILTER ${_list} EXCLUDE REGEX "/dosvm/")
+    list(FILTER ${_list} EXCLUDE REGEX "/flanterm/")
+    list(FILTER ${_list} EXCLUDE REGEX "/fs/")
+    list(FILTER ${_list} EXCLUDE REGEX "/acpi/")
+    list(FILTER ${_list} EXCLUDE REGEX "/elf/")
+    # Pending other-module files: kept out of the image until they compile.
+    list(FILTER ${_list} EXCLUDE REGEX "/klib/stallwatch\\.cpp$")
+    list(FILTER ${_list} EXCLUDE REGEX "/mem/slab\\.cpp$")
+    # Minimal aarch64 bring-up set: ART/hashmap are consumed only by x86_64
+    # schedule/kmod paths; queue.cpp stays (mutex.cpp depends on it).
+    list(FILTER ${_list} EXCLUDE REGEX "/algorithm/art\\.c$")
+    list(FILTER ${_list} EXCLUDE REGEX "/algorithm/hashmap\\.c$")
+    # flanterm console backend is x86_64-only; e9print pulls ft_ctx/flanterm_write.
+    list(FILTER ${_list} EXCLUDE REGEX "/print/e9print\\.cpp$")
+  endforeach()
+
+  set(KERNEL_INCLUDES
+    "${SKY_KERNEL_INC}"
+    "${SKY_ABLIB_INC}"
+    "${SKY_ROOT_DIR}/kernel/src"
+    "${SKY_LIB_INC}"
+    "${SKY_ROOT_DIR}/kernel/fakestdlib"
+    "${SKY_GENERATED_DIR}")
+
+  set(AARCH64_KERNEL_FLAGS
+    -g -pipe -ffreestanding -nostdinc -fno-lto
+    -fno-pic -fno-pie -fno-plt -mcmodel=large
+    -mno-outline-atomics
+    -ffunction-sections -fdata-sections
+    -fno-asynchronous-unwind-tables -fno-unwind-tables
+    -fno-exceptions -fno-rtti -fpermissive
+    -Wall -Wextra -Wno-unused-parameter -Wno-unused-function
+    -Wno-missing-field-initializers -Wno-unknown-pragmas
+    -Wno-address-of-packed-member -Wno-unused-value
+    -O2
+    -DSKY_CONFIGURED_MAX_CPUS=${SKY_CONFIG_MAX_CPUS})
+
+  add_library(kernel_img_objs OBJECT ${KIMG_C} ${KIMG_CPP} ${KIMG_S})
+  target_compile_options(kernel_img_objs PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:${AARCH64_KERNEL_FLAGS} -std=gnu17>
+    $<$<COMPILE_LANGUAGE:CXX>:${AARCH64_KERNEL_FLAGS} -std=gnu++17>
+    $<$<COMPILE_LANGUAGE:ASM>:${AARCH64_KERNEL_FLAGS}>)
+  target_include_directories(kernel_img_objs PRIVATE ${KERNEL_INCLUDES})
+  target_include_directories(kernel_img_objs SYSTEM PRIVATE "${SKY_FREESTND_INC}")
+  target_compile_options(kernel_img_objs PRIVATE -include "${SKY_CONFIG_HEADER}")
+
+  # Reconstruct the per-source object paths the OBJECT target emits so the ld
+  # command gets separate argv entries (TARGET_OBJECTS collapses to one
+  # semicolon-joined blob in add_custom_command).
+  set(KIMG_OBJDIR "${CMAKE_BINARY_DIR}/kernel/CMakeFiles/kernel_img_objs.dir")
+  set(KIMG_OBJS "")
+  foreach(_src IN LISTS KIMG_C KIMG_CPP)
+    file(RELATIVE_PATH _rel "${SKY_ROOT_DIR}/kernel" "${_src}")
+    list(APPEND KIMG_OBJS "${KIMG_OBJDIR}/${_rel}.o")
+  endforeach()
+  foreach(_src IN LISTS KIMG_S)
+    file(RELATIVE_PATH _rel "${SKY_ROOT_DIR}/kernel" "${_src}")
+    string(REGEX REPLACE "\\.S$" "" _rel_s "${_rel}")
+    list(APPEND KIMG_OBJS "${KIMG_OBJDIR}/${_rel_s}.S.o")
+  endforeach()
+
+  set(KERNEL_ELF "${SKY_KERNEL_BIN}/kernel")
+  file(MAKE_DIRECTORY "${SKY_KERNEL_BIN}")
+
+  add_custom_command(
+    OUTPUT "${KERNEL_ELF}"
+    COMMAND "${SKY_LD}" -nostdlib -static -z max-page-size=0x1000 -gc-sections
+            -Bsymbolic -T "${SKY_ROOT_DIR}/kernel/linker-aarch64.ld"
+            -m aarch64elf
+            ${KIMG_OBJS}
+            -o "${KERNEL_ELF}"
+    DEPENDS kernel_img_objs ${KIMG_OBJS}
+    COMMENT "LD kernel (aarch64)"
+    VERBATIM)
+
+  add_custom_target(kernel_image DEPENDS "${KERNEL_ELF}")
+  add_custom_target(kernel DEPENDS kernel_image)
+  return()
+endif()
+
 # ---------------------------------------------------------------------------
 # Resolve moved sources declared by modules/mcr/*.sources (implemented inside
 # component .ko, excluded from the kernel image).

@@ -37,51 +37,51 @@ PACK(typedef struct __u64_vaddr_64K{
 })__u64_vaddr_64K;
 
 PACK(typedef struct __tdesc_4K{
-    uint8_t  Valid      : 1 ;
-    uint8_t  Type       : 1 ;
-    uint8_t  Rsvd       : 10;
+    uint64_t Valid      : 1 ;
+    uint64_t Type       : 1 ;
+    uint64_t Rsvd       : 10;
     uint64_t NextLvl    : 36;
-    uint8_t  RES0       : 4 ;
-    uint8_t  Reserved   : 7 ;
-    uint8_t  PXNTbl     : 1 ;
-    uint8_t  XNTbl      : 1 ;
-    uint8_t  APTbl      : 2 ;
-    uint8_t  NATbl      : 1 ;
+    uint64_t RES0       : 4 ;
+    uint64_t Reserved   : 7 ;
+    uint64_t PXNTbl     : 1 ;
+    uint64_t XNTbl      : 1 ;
+    uint64_t APTbl      : 2 ;
+    uint64_t NATbl      : 1 ;
 })__tdesc_4K;
 
 PACK(typedef struct __tdesc_16K{
-    uint8_t  Valid      : 1 ;
-    uint8_t  Type       : 1 ;
-    uint8_t  Rsvd       : 12;
+    uint64_t Valid      : 1 ;
+    uint64_t Type       : 1 ;
+    uint64_t Rsvd       : 12;
     uint64_t NextLvl    : 34;
-    uint8_t  RES0       : 4 ;
-    uint8_t  Reserved   : 7 ;
-    uint8_t  PXNTbl     : 1 ;
-    uint8_t  XNTbl      : 1 ;
-    uint8_t  APTbl      : 2 ;
-    uint8_t  NATbl      : 1 ;
+    uint64_t RES0       : 4 ;
+    uint64_t Reserved   : 7 ;
+    uint64_t PXNTbl     : 1 ;
+    uint64_t XNTbl      : 1 ;
+    uint64_t APTbl      : 2 ;
+    uint64_t NATbl      : 1 ;
 })__tdesc_16K;
 
 PACK(typedef struct __tdesc_64K{
-    uint8_t  Valid      : 1 ;
-    uint8_t  Type       : 1 ;
-    uint8_t  Rsvd       : 14;
-    uint32_t NextLvl        ;
-    uint8_t  RES0       : 4 ;
-    uint8_t  Reserved   : 7 ;
-    uint8_t  PXNTbl     : 1 ;
-    uint8_t  XNTbl      : 1 ;
-    uint8_t  APTbl      : 2 ;
-    uint8_t  NATbl      : 1 ;
+    uint64_t Valid      : 1 ;
+    uint64_t Type       : 1 ;
+    uint64_t Rsvd       : 14;
+    uint64_t NextLvl        ;
+    uint64_t RES0       : 4 ;
+    uint64_t Reserved   : 7 ;
+    uint64_t PXNTbl     : 1 ;
+    uint64_t XNTbl      : 1 ;
+    uint64_t APTbl      : 2 ;
+    uint64_t NATbl      : 1 ;
 })__tdesc_64K;
 PACK(typedef struct __bdesc_4K_LV1{
-    uint8_t  Valid               : 1 ;
-    uint8_t  Type                : 1 ;
-    uint16_t LowerBlockAttr      : 10;
-    uint16_t RES0_2              : 18;
-    uint32_t OutputAddr          : 18;
-    uint8_t  RES0                : 4 ;
-    uint16_t UpperBlockAttr      : 12;
+    uint64_t Valid               : 1 ;
+    uint64_t Type                : 1 ;
+    uint64_t LowerBlockAttr      : 10;
+    uint64_t RES0_2              : 18;
+    uint64_t OutputAddr          : 18;
+    uint64_t RES0                : 4 ;
+    uint64_t UpperBlockAttr      : 12;
 })__bdesc_4K_LV1;
 
 PACK(typedef struct __bdesc_4K_LV2{
@@ -105,13 +105,13 @@ PACK(typedef struct __bdesc_16K_LV2{
 })__bdesc_16K_LV2;
 
 PACK(typedef struct __bdesc_64K_LV2{
-    uint8_t  Valid               : 1 ;
-    uint8_t  Type                : 1 ;
-    uint16_t LowerBlockAttr      : 10;
-    uint16_t RES0_2              : 17;
-    uint32_t OutputAddr          : 19;
-    uint8_t  RES0                : 4 ;
-    uint16_t UpperBlockAttr      : 12;
+    uint64_t Valid               : 1 ;
+    uint64_t Type                : 1 ;
+    uint64_t LowerBlockAttr      : 10;
+    uint64_t RES0_2              : 17;
+    uint64_t OutputAddr          : 19;
+    uint64_t RES0                : 4 ;
+    uint64_t UpperBlockAttr      : 12;
 })__bdesc_64K_LV2;
 
 union Translate4K{

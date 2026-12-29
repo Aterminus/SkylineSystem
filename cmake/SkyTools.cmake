@@ -5,17 +5,29 @@
 # Mirrors gdef.mk behaviour: host CPU features are detected from /proc/cpuinfo,
 # then each feature is cross-checked against what the compiler can compile.
 
-find_program(SKY_CC      gcc)
-find_program(SKY_CXX     g++)
-find_program(SKY_LD      ld)
-find_program(SKY_NASM    nasm)
-find_program(SKY_OBJCOPY objcopy)
-find_program(SKY_MINGW_LD NAMES x86_64-w64-mingw32-ld)
-find_program(SKY_XORRISO xorriso)
-find_program(SKY_E2CP    e2cp)
-find_program(SKY_E2RM   e2rm)
-find_program(SKY_E2LS    e2ls)
-find_program(SKY_QEMU    qemu-system-x86_64)
+# Toolchain selection follows the active architecture. The toolchain file
+# (cmake/toolchain-aarch64.cmake) already sets CMAKE_*_COMPILER; when it is
+# absent we fall back to the cross-prefixed aarch64 binutils explicitly.
+if(SKY_ARCH_CONFIG STREQUAL "aarch64")
+  find_program(SKY_CC      NAMES aarch64-linux-gnu-gcc   ${CMAKE_C_COMPILER})
+  find_program(SKY_CXX     NAMES aarch64-linux-gnu-g++  ${CMAKE_CXX_COMPILER})
+  find_program(SKY_LD      NAMES aarch64-linux-gnu-ld ld.lld ld)
+  find_program(SKY_NASM    NAMES nasm)
+  find_program(SKY_OBJCOPY NAMES aarch64-linux-gnu-objcopy objcopy)
+  find_program(SKY_QEMU    qemu-system-aarch64)
+else()
+  find_program(SKY_CC      gcc)
+  find_program(SKY_CXX     g++)
+  find_program(SKY_LD      ld)
+  find_program(SKY_NASM    nasm)
+  find_program(SKY_OBJCOPY objcopy)
+  find_program(SKY_MINGW_LD NAMES x86_64-w64-mingw32-ld)
+  find_program(SKY_XORRISO xorriso)
+  find_program(SKY_E2CP    e2cp)
+  find_program(SKY_E2RM   e2rm)
+  find_program(SKY_E2LS    e2ls)
+  find_program(SKY_QEMU    qemu-system-x86_64)
+endif()
 
 # ---------------------------------------------------------------------------
 # Host CPU feature probe (gdef.mk equivalent).
@@ -58,7 +70,7 @@ function(_sky_compiler_probe FLAG PROBE VAR)
   endif()
 endfunction()
 
-if(SKY_CONFIG_HOST_CPU_EXTENSIONS)
+if(SKY_CONFIG_HOST_CPU_EXTENSIONS AND SKY_ARCH_CONFIG STREQUAL "x86_64")
   _sky_compiler_probe("-msse4.2" "sse4_2" COMPILER_SUPPORT_SSE_4_2)
   _sky_compiler_probe("-mavx"     "avx"    COMPILER_SUPPORT_AVX)
   _sky_compiler_probe("-mavx2"    "avx2"   COMPILER_SUPPORT_AVX2)

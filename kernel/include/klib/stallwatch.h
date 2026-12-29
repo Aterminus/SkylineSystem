@@ -54,9 +54,18 @@ typedef struct stall_slot {
 
 /* TSC 原始值 (看门狗用它做"持锁/等锁多久"的判据, 不依赖任何时钟校准) */
 static inline uint64_t stall_tsc(void) {
+#if defined(__x86_64__)
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
+#elif defined(__aarch64__)
+    /* CNTVCT_EL0: 虚拟计数器, 64-bit, 只读, 单调递增 */
+    uint64_t cnt;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+    return cnt;
+#else
+    return 0;
+#endif
 }
 
 /* 全局可见 (供 GDB/监视器直接读取) */
