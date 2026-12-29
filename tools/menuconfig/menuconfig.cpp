@@ -482,9 +482,50 @@ struct Ui {
         if (cursor >= visible.size()) cursor = visible.empty() ? 0 : visible.size() - 1;
     }
 
+    static int glyphWidth(unsigned cp) {
+        if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) ||
+            (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+            (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+            (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x20000 && cp <= 0x3FFFD))
+            return 2;
+        return 1;
+    }
+    static size_t utf8Step(const std::string& s, size_t i, unsigned& cp) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        cp = c;
+        size_t n = 1;
+        if (c >= 0xF0) { n = 4; cp = c & 0x07; }
+        else if (c >= 0xE0) { n = 3; cp = c & 0x0F; }
+        else if (c >= 0xC0) { n = 2; cp = c & 0x1F; }
+        for (size_t k = 1; k < n && i + k < s.size(); ++k)
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+        return n;
+    }
+    static int textWidth(const std::string& s) {
+        int w = 0;
+        for (size_t i = 0; i < s.size();) {
+            unsigned cp = 0;
+            size_t n = utf8Step(s, i, cp);
+            i += n;
+            w += glyphWidth(cp);
+        }
+        return w;
+    }
+    static std::string clipToWidth(const std::string& s, int maxw) {
+        int w = 0;
+        size_t i = 0;
+        while (i < s.size()) {
+            unsigned cp = 0;
+            size_t n = utf8Step(s, i, cp);
+            int cw = glyphWidth(cp);
+            if (w + cw > maxw) break;
+            w += cw;
+            i += n;
+        }
+        return s.substr(0, i);
+    }
     static std::string pad(const std::string& s, int w) {
-        int n = 0;
-        for (char c : s) { if (static_cast<unsigned char>(c) >= 128) n += 2; else n += 1; }
+        int n = textWidth(s);
         if (n >= w) return s;
         return s + std::string(w - n, ' ');
     }
@@ -525,7 +566,11 @@ struct Ui {
             renderValue(it, left, val);
             bool sel = vi == cursor;
             if (sel) out << "\x1b[7m";
-            out << " " << pad(val, 6) << " " << pad(left, w - 14) << " " << it.key;
+            int keyw = textWidth(it.key);
+            int labelw = w - 9 - keyw;
+            if (labelw < 8) labelw = 8;
+            out << " " << pad(val, 6) << " " <<
+                pad(clipToWidth(left, labelw), labelw) << " " << it.key;
             if (sel) out << "\x1b[0m";
             out << "\n";
         }
