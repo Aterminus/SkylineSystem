@@ -29,11 +29,13 @@ extern "C" {
  * KCOMPONENT_EXPORT_CONTRACT 的线格式约定 —— 消费者 import 时
  * provider="kernel.fs.vfs", symbol="kernel.vfs.v1", contract="kernel.vfs.v1"）。 */
 #define KMOD_CONTRACT_VFS_V1        "kernel.vfs.v1"
+#define KMOD_CONTRACT_VFS_V2        "kernel.vfs.v2"
 #define KMOD_CONTRACT_FS_EXT4_V1    "kernel.fs.ext4.v1"
 #define KMOD_CONTRACT_FS_FATFS_V1   "kernel.fs.fatfs.v1"
 #define KMOD_CONTRACT_FS_ROOTFS_V1  "kernel.fs.rootfs.v1"
 
 #define KMOD_VFS_OPS_VERSION        1u
+#define KMOD_VFS_OPS_V2_VERSION     2u
 #define KMOD_VFS_FS_IMPL_VERSION    1u
 #define KMOD_VFS_MOUNT_INFO_VERSION 1u
 #define KMOD_FS_EXT4_OPS_VERSION    1u
@@ -123,6 +125,26 @@ typedef struct kmod_vfs_ops {
 } kmod_vfs_ops_t;
 
 /* ------------------------------------------------------------------ */
+/* kernel.vfs.v2：冲刷/回写/预读/建议扩展 ops。布局冻结：48 字节。    */
+/* 仅在 v1 之上追加能力，不改 v1 布局；消费者按 provider="kernel.fs.vfs",*/
+/* symbol/contract="kernel.vfs.v2" 绑定。返回 0 成功，负 = 负 errno。  */
+/* ------------------------------------------------------------------ */
+/* fsync 的 how 位：置 1 表示连同 inode 元数据一起回写（fsync），清 0    */
+/* 表示仅回写数据（fdatasync）。 */
+#define KMOD_VFS_FSYNC_META         1u
+
+typedef struct kmod_vfs_ops_v2 {
+    uint32_t version;                       /* = KMOD_VFS_OPS_V2_VERSION */
+    uint32_t size;                         /* = sizeof(kmod_vfs_ops_v2_t) */
+    int32_t (*fsync)(int32_t fd, uint32_t how);
+    int32_t (*sync_all)(void);
+    int32_t (*sync_filesystem)(int32_t fd);
+    int32_t (*readahead)(int32_t fd, uint64_t offset, uint64_t count);
+    int32_t (*fadvise)(int32_t fd, uint64_t off, uint64_t len,
+                       uint32_t advice);
+} kmod_vfs_ops_v2_t;
+
+/* ------------------------------------------------------------------ */
 /* kernel.fs.ext4.v1：ext4 实现扩展契约（fs.ext4 组件导出）。          */
 /* 布局冻结：32 字节。                                                */
 /* ------------------------------------------------------------------ */
@@ -175,6 +197,8 @@ static_assert(sizeof(kmod_vfs_mount_info_t) == 48u,
               "kmod_vfs_mount_info_t layout must stay 48 bytes (kernel.vfs.v1)");
 static_assert(sizeof(kmod_vfs_ops_t) == 96u,
               "kmod_vfs_ops_t layout must stay 96 bytes (kernel.vfs.v1)");
+static_assert(sizeof(kmod_vfs_ops_v2_t) == 48u,
+              "kmod_vfs_ops_v2_t layout must stay 48 bytes (kernel.vfs.v2)");
 static_assert(sizeof(kmod_fs_ext4_ops_t) == 32u,
               "kmod_fs_ext4_ops_t layout must stay 32 bytes (kernel.fs.ext4.v1)");
 static_assert(sizeof(kmod_fs_fatfs_ops_t) == 32u,

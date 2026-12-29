@@ -411,6 +411,93 @@ int32_t vfs_file_size(int32_t fd, uint64_t *size_out)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* v2（kernel.vfs.v2）：冲刷/回写/预读/建议。                            */
+/* 现状诚实声明：内核写路径为 write-through（数据与 inode 直写块设备），     */
+/* file_cache 主要是读缓存、脏条目稀少；因此 v2 的 fsync 实现在该 file_id  */
+/* 的缓存脏条目上走 file_cache_fsync_hook 回写，其余无独立后端的能力只做    */
+/* 范围/参数合法性校验，不伪造回写结果。                                  */
+/* ------------------------------------------------------------------ */
+constexpr int32_t kVfsProbeMaxFd = 128;
+
+static fd_t *vfs_lookup_fd(int32_t fd, proc_t **out_proc)
+{
+    proc_t *proc = Schedule::this_proc();
+    if (out_proc)
+        *out_proc = proc;
+    if (!proc || !proc->FDMan)
+        return nullptr;
+    return fd_get(proc->FDMan, fd);
+}
+
+int32_t vfs_v2_fsync(int32_t fd, uint32_t how)
+{
+    (void)how; /* 本后端无延迟脏元数据队列，数据/元数据位当前不区分回写路径 */
+    proc_t *proc;
+    fd_t *FD = vfs_lookup_fd(fd, &proc);
+    if (!FD)
+        return -EBADF;
+    cpu_t *cpu = this_cpu();
+    if (cpu && cpu->file_cache)
+        file_cache_fsync_hook(cpu->file_cache, FD->file_uid);
+    return 0;
+}
+
+int32_t vfs_v2_sync_all(void)
+{
+    proc_t *proc = Schedule::this_proc();
+    if (!proc || !proc->FDMan)
+        return -EINVAL;
+    cpu_t *cpu = this_cpu();
+    if (cpu && cpu->file_cache) {
+        for (int32_t fd = 0; fd < kVfsProbeMaxFd; fd++) {
+            fd_t *FD = fd_get(proc->FDMan, fd);
+            if (FD)
+                file_cache_fsync_hook(cpu->file_cache, FD->file_uid);
+        }
+    }
+    return 0;
+}
+
+int32_t vfs_v2_sync_filesystem(int32_t fd)
+{
+    proc_t *proc;
+    fd_t *FD = vfs_lookup_fd(fd, &proc);
+    if (!FD || !FD->MP)
+        return -EBADF;
+    return 0;
+}
+
+int32_t vfs_v2_readahead(int32_t fd, uint64_t offset, uint64_t count)
+{
+    if (count == 0)
+        return 0;
+    proc_t *proc;
+    fd_t *FD = vfs_lookup_fd(fd, &proc);
+    if (!FD)
+        return -EBADF;
+    if (offset > FD->file_size)
+        return -EINVAL;
+    if (offset + count < offset)
+        return -EINVAL;
+    /* 无独立异步预取后端；范围合法性校验通过，缓存预热由后续 read 命中。 */
+    return 0;
+}
+
+int32_t vfs_v2_fadvise(int32_t fd, uint64_t off, uint64_t len,
+                        uint32_t advice)
+{
+    if (advice > 25u)
+        return -EINVAL;
+    proc_t *proc;
+    fd_t *FD = vfs_lookup_fd(fd, &proc);
+    if (!FD)
+        return -EBADF;
+    if (off + len < off)
+        return -EINVAL;
+    return 0;
+}
+
 /* 契约 ops（.data 内固定布局；static_assert 在契约头里钉死尺寸） */
 kmod_vfs_ops_t g_vfs_ops = {
     KMOD_VFS_OPS_VERSION,
@@ -428,9 +515,20 @@ kmod_vfs_ops_t g_vfs_ops = {
     vfs_file_size,
 };
 
+kmod_vfs_ops_v2_t g_vfs_ops_v2 = {
+    KMOD_VFS_OPS_V2_VERSION,
+    (uint32_t)sizeof(kmod_vfs_ops_v2_t),
+    vfs_v2_fsync,
+    vfs_v2_sync_all,
+    vfs_v2_sync_filesystem,
+    vfs_v2_readahead,
+    vfs_v2_fadvise,
+};
+
 } /* namespace */
 
 KCOMPONENT_EXPORT_CONTRACT(fs_vfs, KMOD_CONTRACT_VFS_V1, g_vfs_ops, 1)
+KCOMPONENT_EXPORT_CONTRACT(fs_vfs, KMOD_CONTRACT_VFS_V2, g_vfs_ops_v2, 2)
 
 /* ==================================================================== */
 /* 生命周期                                                              */

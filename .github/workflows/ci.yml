@@ -117,3 +117,6 @@ jobs:
 
       - name: QEMU boot smoke
         run: sh res/scripts/test/qemu_smoke.sh --wait 420 --disk disk.img
+
+      - name: QEMU SSFL syscall probe
+        run: sh SSFL/tests/run_probe_qemu.sh --root . --disk disk.img --iso SkylineSystem-x86_64.iso --wait 300
