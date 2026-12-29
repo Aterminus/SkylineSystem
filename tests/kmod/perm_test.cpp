@@ -148,6 +148,15 @@ extern "C" int32_t test_perm_run(void)
             KCHECK_EQ(r, VPERM_NET_IO);
             KCHECK((VPERM_NATIVE_TRUSTED_MASK & r) == r);
         }
+        /* 自限/取自身句柄的调用不占跨进程控制位。 */
+        const uint32_t self_ops[] = {317, 434};
+        for (uint32_t nr : self_ops) {
+            int k = 0;
+            const uint64_t r = KmodPermLinuxReq(nr, &k);
+            KCHECK(k);
+            KCHECK_EQ(r, VPERM_PROC_SELF_INFO);
+            KCHECK((kCompat & r) == r);
+        }
         const uint32_t priv[] = {101, 165, 169};
         for (uint32_t nr : priv) {
             int k = 0;
