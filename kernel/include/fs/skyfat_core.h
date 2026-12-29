@@ -33,6 +33,15 @@ typedef struct SkyFatVol SkyFatVol;
 
 #define SKY_FAT_TIME_NOW 0xFFFFFFFFFFFFFFFFULL
 
+/* 合成的 Unix 类型位（FAT 目录项本身没有类型位）。 */
+#define SKY_FAT_S_IFREG 0x8000u
+#define SKY_FAT_S_IFDIR 0x4000u
+/* 策略性固定权限：FAT 无原生属主/权限位，所有对象统一映射 root:root，
+ * 目录 0755 / 文件 0644；该映射只用于内核侧同一套 SkyPermCheckFile 判定，
+ * 不持久化到镜像，也不表示真实多用户权限（策略性限制，见 sys_stat/access）。 */
+#define SKY_FAT_MODE_FILE 0644u
+#define SKY_FAT_MODE_DIR  0755u
+
 /* skyfat_check 展开到 issues 的位掩码。 */
 #define SKY_FAT_CHK_FREE_COUNT 0x01u
 #define SKY_FAT_CHK_FSINFO     0x02u
@@ -98,6 +107,10 @@ typedef struct SkyFatStat {
     uint64_t ctime;
     uint64_t mtime;
     uint64_t atime;
+    /* 策略性合成属主与 mode：固定 root:root，目录 0755 / 文件 0644。 */
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
 } SkyFatStat;
 
 typedef struct SkyFatStats {

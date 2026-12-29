@@ -400,6 +400,9 @@ int skyfat_stat(const char *path, SkyFatStat *out)
     if (!*rel) {
         out->is_dir = 1;
         out->attr = SKY_FAT_ATTR_DIRECTORY;
+        out->uid = 0;
+        out->gid = 0;
+        out->mode = SKY_FAT_S_IFDIR | SKY_FAT_MODE_DIR;
         out->first_cluster = root_start_cluster(v);
         out->clusters = v->fat_bits == 32 ? 1u : 0u;
         if (v->fat_bits == 32) {
@@ -427,6 +430,10 @@ int skyfat_stat(const char *path, SkyFatStat *out)
     out->hidden = (de.attr & SKY_FAT_ATTR_HIDDEN) ? 1 : 0;
     out->system = (de.attr & SKY_FAT_ATTR_SYSTEM) ? 1 : 0;
     out->archive = (de.attr & SKY_FAT_ATTR_ARCHIVE) ? 1 : 0;
+    out->uid = 0;
+    out->gid = 0;
+    out->mode = out->is_dir ? (SKY_FAT_S_IFDIR | SKY_FAT_MODE_DIR)
+                           : (SKY_FAT_S_IFREG | SKY_FAT_MODE_FILE);
     out->first_cluster = de.first_cluster;
     out->size = de.size;
     out->ctime = de.ctime;

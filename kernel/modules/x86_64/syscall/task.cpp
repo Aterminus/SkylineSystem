@@ -11,6 +11,8 @@
 #include <arch/x86_64/cpu/smap.h>      // SmapGuard
 #include <arch/x86_64/vmm/vmm.h>       // UserAccess::CopyToUser / is_user_address
 #include <arch/x86_64/smp/cpu_offline.h>
+#include <security/sky_cap.h>
+#include <security/sec_audit.h>
 
 extern art_tree *pid2proc_tree;
 
@@ -51,7 +53,7 @@ uint64_t sys_kill(uint64_t pid,uint64_t sig, GENERATE_IGN4()) {
     IGNV_4();
 
     proc_t *me = Schedule::this_proc();
-    if (!me || !me->IsTrusted) return -EPERM;
+    if (!me) return -EPERM;
 
     spinlock_lock(&PID2PROC_TREE_LOCK);
     proc_t *proc = (proc_t*)art_search(pid2proc_tree,(const uint8_t*)&pid,8);
@@ -62,6 +64,21 @@ uint64_t sys_kill(uint64_t pid,uint64_t sig, GENERATE_IGN4()) {
     spinlock_unlock(&PID2PROC_TREE_LOCK);
     if (!proc || proc->exiting) { if (proc) proc_put(proc); return -ESRCH; }
     if (proc->pagemap == kernel_pagemap) { proc_put(proc); return -EPERM; }  /* never kill a kernel proc */
+
+    /* 权限判定：信任上下文 / root / 持 CAP_KILL 为特权；非特权只能向同 uid
+       或同 euid 的目标发信号，且不得面向 uid==0 的进程。sig==0 存在性探测
+       走同一校验。 */
+    const bool privileged = me->IsTrusted || me->cred.euid == 0u ||
+        SkyCapCheck(&me->cred, me->vperm, CAP_KILL) == 0;
+    const bool same_id = me->cred.uid == proc->cred.uid ||
+                         me->cred.euid == proc->cred.euid;
+    const bool target_root = proc->cred.uid == 0u || proc->cred.euid == 0u;
+    if (!privileged && (target_root || !same_id)) {
+        SecAuditPush(SKY_SEC_AUDIT_KILL_DENY, (int32_t)me->id, me->cred.uid,
+                     (uint32_t)proc->id, -EPERM);
+        proc_put(proc);
+        return -EPERM;
+    }
 
     /* sig==0 = 存活探测 (POSIX kill(pid,0)) —— WM 用于死窗口
        回收轮询, 不击杀 */

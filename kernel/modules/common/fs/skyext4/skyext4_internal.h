@@ -63,6 +63,9 @@
 #define S_IFDIR  0x4000
 #define S_IFREG  0x8000
 #define S_IFLNK  0xA000
+#define S_ISUID  04000u   /* set-user-ID on execution */
+#define S_ISGID  02000u   /* set-group-ID on execution / 目录组继承 */
+#define S_ISVTX  01000u   /* 粘滞位：仅属主/目录属主/root 可删改 */
 
 #ifndef O_ACCMODE
 #define O_ACCMODE 3

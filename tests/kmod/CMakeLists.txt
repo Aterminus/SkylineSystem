@@ -103,6 +103,9 @@ if(HAVE_PERM)
   kmodexists(_p perm.cpp)
   list(APPEND KMOD_CORE "${_p}")
 endif()
+# 安全能力模型 + 审计环：宿主测试同一份实现（perm.cpp/task.cpp 经其 API 联动）。
+list(APPEND KMOD_CORE "${SKY_ROOT_DIR}/kernel/src/arch/x86_64/security/cap.cpp")
+list(APPEND KMOD_CORE "${SKY_ROOT_DIR}/kernel/src/arch/x86_64/security/sec_audit.cpp")
 if(HAVE_SEAT)
   kmodexists(_seat seat.cpp)
   list(APPEND KMOD_CORE "${_seat}")
@@ -150,6 +153,8 @@ endif()
 if(HAVE_PERM)
   list(APPEND KMOD_TESTS "${SKY_ROOT_DIR}/tests/kmod/perm_test.cpp")
 endif()
+list(APPEND KMOD_TESTS "${SKY_ROOT_DIR}/tests/kmod/cap_test.cpp")
+list(APPEND KMOD_TESTS "${SKY_ROOT_DIR}/tests/kmod/sec_audit_test.cpp")
 if(HAVE_BUILTIN)
   list(APPEND KMOD_TESTS "${SKY_ROOT_DIR}/tests/kmod/component_test.cpp")
 endif()
@@ -160,7 +165,8 @@ endif()
 # Extra delivered *_test.cpp that are NOT part of the known gated list above.
 set(KMOD_KNOWN_TESTS
   topology_test.cpp capability_test.cpp elf_loader_test.cpp gov_test.cpp
-  syscall_test.cpp perm_test.cpp component_test.cpp inject_test.cpp)
+  syscall_test.cpp perm_test.cpp component_test.cpp inject_test.cpp
+  cap_test.cpp sec_audit_test.cpp)
 file(GLOB KMOD_EXTRA CONFIGURE_DEPENDS "${SKY_ROOT_DIR}/tests/kmod/*_test.cpp")
 foreach(_t IN LISTS KMOD_EXTRA)
   get_filename_component(_tn "${_t}" NAME)

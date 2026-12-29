@@ -8,6 +8,7 @@
 #include <arch/x86_64/lapic/lapic.h>
 #include <atomic/atomic.h>
 #include <fs/fc.h>          // fd_manager_destroy
+#include <fs/skyext4.h>     // ext4_stat（只读取属主/权限元数据）
 #include <elf/elf_image.h>  // kelf_read_file / kelf_validate_image
 #include <arch/x86_64/cpu/smap.h>   // SmapGuard for direct user access
 #include <arch/x86_64/smp/cpu_offline.h>
@@ -291,9 +292,16 @@ uint64_t sys_load(uint64_t u_pathname, uint64_t u_argv, uint64_t u_envp, \
        Linux 行用兼容域，原生行用非信任用户域。 */
     parent->vperm = __atomic_load_n(&caller->vperm, __ATOMIC_ACQUIRE) &
                     KmodPermChildMask(parent->eco);
-    /* 凭据与创建掩码随 load 继承（exec 语义：身份保留；setuid/setgid 位
-       的完整属主切换待 FS 属主元数据接入，当前仅做位检测，见 cred.h）。 */
+    /* 凭据先随 load 继承；再按被加载文件的属主/权限应用 setuid/setgid 位
+       （只读 stat 取 mode/uid/gid）。stat 不可用时退回纯继承，保持既有行为。 */
     SkyCredCopy(&parent->cred, &caller->cred);
+    {
+        SkyExt4Stat exec_st;
+        if (ext4_stat(pathname, &exec_st, 1) == 0) {
+            SkyCredApplyExec(&parent->cred, exec_st.mode, exec_st.uid,
+                             exec_st.gid, 0);
+        }
+    }
     parent->umask = caller->umask;
     /* 子进程退出事件（syscall 31）接线：客户端进程挂到调用者名下，退出时
        FinalizeProcExit/DeleteProc 会把 {pid, exit_code} 推给调用者的事件

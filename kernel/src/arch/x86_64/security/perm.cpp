@@ -1,8 +1,15 @@
 //SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 //SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 #include <security/perm.h>
+#include <security/cred.h>
 
 #if CONFIG_UID_GID
+
+/* NOROOT 剥离后，uid 0 不享有 root 特权。 */
+static bool cred_is_root(const sky_cred_t *c)
+{
+    return c->fsuid == 0u && (c->securebits & SECBIT_NOROOT) == 0u;
+}
 
 static bool cred_in_group(const sky_cred_t *c, uint32_t gid)
 {
@@ -23,7 +30,7 @@ bool SkyPermCheckFile(const sky_cred_t *c, uint32_t mode,
     if (want == 0u) return true;
 
     const uint32_t perm = mode & 0777u;
-    const bool is_root  = (c->fsuid == 0u);
+    const bool is_root  = cred_is_root(c);
     const bool owner    = (c->fsuid == uid);
     const bool group    = cred_in_group(c, gid);
 
@@ -48,7 +55,7 @@ bool SkyPermCheckFile(const sky_cred_t *c, uint32_t mode,
 bool SkyPermChmodAllowed(const sky_cred_t *c, uint32_t file_uid)
 {
     if (!c) return false;
-    return c->fsuid == 0u || c->fsuid == file_uid;
+    return cred_is_root(c) || c->fsuid == file_uid;
 }
 
 bool SkyPermChownAllowed(const sky_cred_t *c,
@@ -57,7 +64,7 @@ bool SkyPermChownAllowed(const sky_cred_t *c,
 {
     (void)file_uid; (void)file_gid; (void)new_uid; (void)new_gid;
     if (!c) return false;
-    return c->euid == 0u;
+    return c->euid == 0u && (c->securebits & SECBIT_NOROOT) == 0u;
 }
 
 uint32_t SkyPermFileMode(uint32_t requested, uint32_t umask)

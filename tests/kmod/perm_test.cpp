@@ -11,6 +11,7 @@
  * ==========================================================================*/
 #include <kmod/kmod_internal.h>
 #include <kmod/kmod_perm.h>
+#include <security/sec_audit.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -210,7 +211,8 @@ extern "C" int32_t test_perm_run(void)
         }
     }
 
-    /* ---- P14: 新槽门禁：NATIVE_USER 全放行；MINIMAL 仅自省放行 ---- */
+    /* ---- P14: 新槽门禁：NATIVE_USER 自省/文件放行，凭据变更拒绝；
+     * MINIMAL 仅自省放行 ---- */
     {
         const uint32_t self_info[] = {35, 36, 37, 38, 44, 46, 49, 57, 58};
         const uint32_t set_cred[] = {39, 40, 41, 42, 43, 45, 47, 48, 50, 51,
@@ -219,8 +221,12 @@ extern "C" int32_t test_perm_run(void)
 
         KmodPermInit();
         set_ctx(0, VPERM_NATIVE_USER_MASK);
-        for (uint32_t nr = 35; nr <= 59; nr++)
+        for (uint32_t nr : self_info)
             KCHECK_EQ(KmodPermDispatchGate(0, nr), 0);
+        for (uint32_t nr : fs_slots)
+            KCHECK_EQ(KmodPermDispatchGate(0, nr), 0);
+        for (uint32_t nr : set_cred)
+            KCHECK_EQ(KmodPermDispatchGate(0, nr), kEperm);
 
         KmodPermInit();
         set_ctx(0, VPERM_MINIMAL_MASK);
@@ -232,12 +238,24 @@ extern "C" int32_t test_perm_run(void)
             KCHECK_EQ(KmodPermDispatchGate(0, nr), kEperm);
     }
 
-    /* ---- P15: 域掩码包含性：SET_CRED 只在受信/兼容域授予 ---- */
-    KCHECK((VPERM_NATIVE_USER_MASK & VPERM_PROC_SET_CRED) != 0ull);
+    /* ---- P15: 域掩码包含性：SET_CRED 仅在受信/兼容域授予，非信任用户域剥离 ---- */
+    KCHECK((VPERM_NATIVE_USER_MASK & VPERM_PROC_SET_CRED) == 0ull);
     KCHECK((VPERM_NATIVE_TRUSTED_MASK & VPERM_PROC_SET_CRED) != 0ull);
     KCHECK((VPERM_LINUX_COMPAT_MASK & VPERM_PROC_SET_CRED) != 0ull);
     KCHECK((VPERM_SANDBOX_MASK & VPERM_PROC_SET_CRED) == 0ull);
     KCHECK((VPERM_MINIMAL_MASK & VPERM_PROC_SET_CRED) == 0ull);
+
+    /* 沙箱/极简域不得含跨进程、治理、设备直映射、网络管理特权位；
+     * 非信任用户域另剥离跨进程/治理/网络管理（MEM_DEVMAP 保留供桌面帧映射）。 */
+    {
+        const uint64_t forbidden = VPERM_PROC_KILL_OTHER | VPERM_GOV_MOD_LOAD |
+            VPERM_GOV_SCHED_CTL | VPERM_MEM_DEVMAP | VPERM_NET_MGMT;
+        KCHECK((VPERM_SANDBOX_MASK & forbidden) == 0ull);
+        KCHECK((VPERM_MINIMAL_MASK & forbidden) == 0ull);
+        const uint64_t user_forbidden = VPERM_PROC_KILL_OTHER | VPERM_GOV_MOD_LOAD |
+            VPERM_GOV_SCHED_CTL | VPERM_NET_MGMT;
+        KCHECK((VPERM_NATIVE_USER_MASK & user_forbidden) == 0ull);
+    }
     /* 48 位布局不越界：所有域掩码与 VALID_MASK 求交后无残留高位 */
     for (uint32_t dom = 0; dom < VPERM_DOMAIN__COUNT; dom++)
         KCHECK_EQ((KmodPermDomainMask(dom) & ~VPERM_VALID_MASK), 0ull);
@@ -280,6 +298,23 @@ extern "C" int32_t test_perm_run(void)
     set_ctx(2, VPERM_VALID_MASK);
     KCHECK_EQ(KmodPermDispatchGate(2, 39), kEnosys);
     KCHECK_EQ(KmodPermDispatchGate(2, 52), kEnosys);
+
+    /* ---- P18: vperm 拒绝联动安全审计环 ---- */
+    SecAuditResetForTest();
+    KmodPermInit();
+    set_ctx(0, VPERM_NATIVE_USER_MASK);
+    KmodPermDispatchGate(0, 0);                            /* 放行，不记审计 */
+    KmodPermDispatchGate(0, 32);                          /* 拒绝，记审计 */
+    {
+        sky_sec_audit_counters_t sac;
+        SecAuditCounters(&sac);
+        KCHECK_EQ_U64(sac.total, 1u);
+        KCHECK_EQ_U64(sac.by_kind[SKY_SEC_AUDIT_VPERM_DENY], 1u);
+        sky_sec_audit_event_t sev[4];
+        KCHECK_EQ_U64(SecAuditSnapshot(sev, 4, 0), 1u);
+        KCHECK_EQ(sev[0].kind, (uint32_t)SKY_SEC_AUDIT_VPERM_DENY);
+        KCHECK_EQ(sev[0].detail, 32u);
+    }
 
     KmodPermResetForTest();
     return 0;

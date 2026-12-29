@@ -283,6 +283,10 @@ static void test_modern(int bits, uint32_t sectors)
     CHECK(st.mtime == 1700000000ULL && st.ctime == 1700000000ULL, "stat times");
     CHECK(st.atime == (1700000000ULL / 86400ULL) * 86400ULL, "stat atime date");
     CHECK(st.clusters == 1 && st.first_cluster >= 2, "stat clusters");
+    /* 策略性固定映射：文件 root:root，0644 带 S_IFREG。 */
+    CHECK(st.uid == 0 && st.gid == 0, "fat file fixed root:root");
+    CHECK((st.mode & 07777u) == 0644u && (st.mode & 0xF000u) == 0x8000u,
+          "fat file mode 0644 regular");
     SkyFatDirEntry de;
     int cnt = -1;
     CHECK(dir_find(docdir, "这是一个非常长的中文文件名测试文档.txt", &de, &cnt),
@@ -503,6 +507,10 @@ static void test_modern(int bits, uint32_t sectors)
     CHECK(skyfat_close(&f) == 0, "close nested");
     SkyFatStat docst;
     CHECK(skyfat_stat(docdir, &docst) == 0 && docst.is_dir, "stat doc dir");
+    /* 策略性固定映射：目录 root:root，0755 带 S_IFDIR。 */
+    CHECK(docst.uid == 0 && docst.gid == 0, "fat dir fixed root:root");
+    CHECK((docst.mode & 07777u) == 0755u && (docst.mode & 0xF000u) == 0x4000u,
+          "fat dir mode 0755 directory");
     CHECK(skyfat_rename("/mfat/work", "/mfat/文档/移动目录") == 0,
           "move dir across");
     CHECK(skyfat_open(&f, "/mfat/work/sub/nested.txt", O_RDONLY) == 2,

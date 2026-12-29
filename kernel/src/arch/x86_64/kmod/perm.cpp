@@ -13,6 +13,7 @@
  * ==========================================================================*/
 #include <kmod/kmod_internal.h>
 #include <kmod/kmod_perm.h>
+#include <security/sec_audit.h>
 
 #ifdef __KERNEL_TEST_HOST__
 #include <cstring>
@@ -262,10 +263,13 @@ extern "C" int32_t KmodPermDispatchGate(uint32_t eco, uint32_t nr)
     if (!known) {
 #ifdef __KERNEL_TEST_HOST__
         const int32_t pid = cur->pid;
+        const uint32_t uid = 0u;
 #else
         const int32_t pid = (int32_t)cur->id;
+        const uint32_t uid = cur->cred.uid;
 #endif
         perm_record_reject(eco, pid, nr, 0ull);
+        SecAuditPush(SKY_SEC_AUDIT_VPERM_DENY, pid, uid, nr, PERM_SC_ENOSYS);
         __atomic_fetch_add(&g_perm_counters.reject_total, 1, __ATOMIC_RELAXED);
         if (eco < KMOD_ECO_MAX)
             __atomic_fetch_add(&g_perm_counters.reject_by_eco[eco], 1,
@@ -283,10 +287,13 @@ extern "C" int32_t KmodPermDispatchGate(uint32_t eco, uint32_t nr)
     if ((eff & req) != req) {
 #ifdef __KERNEL_TEST_HOST__
         const int32_t pid = cur->pid;
+        const uint32_t uid = 0u;
 #else
         const int32_t pid = (int32_t)cur->id;
+        const uint32_t uid = cur->cred.uid;
 #endif
         perm_record_reject(eco, pid, nr, req);
+        SecAuditPush(SKY_SEC_AUDIT_VPERM_DENY, pid, uid, nr, PERM_SC_EPERM);
         __atomic_fetch_add(&g_perm_counters.reject_total, 1, __ATOMIC_RELAXED);
         if (eco < KMOD_ECO_MAX)
             __atomic_fetch_add(&g_perm_counters.reject_by_eco[eco], 1,

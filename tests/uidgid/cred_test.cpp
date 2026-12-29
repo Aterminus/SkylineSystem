@@ -1,139 +1,37 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 // SPDX-License-Identifier: MIT
-/* uidgid 宿主策略测试：在用户态复刻 SSFL/内核凭据与 UNIX 权限判定规则，
- * 用纯 C++17 标准库验证策略分支。不链接内核、不依赖第三方库。
- *
- * 说明：本测试覆盖的是凭据策略与权限矩阵本身；真实进程经内核 cred 与 ext4
- * 属主元数据的端到端行为，需要在 QEMU/宿主集成阶段另测（见文档已知边界）。
+/* uidgid 宿主测试：直接编译内核真实源码（cred.cpp/perm.cpp/userdb.cpp/login.cpp），
+ * 在用户态验证 uid/gid 全矩阵、securebits、exec 凭据应用、口令散列与登录锁定。
+ * 不链接内核调度/FS，仅依赖 C++17 标准库；-D__KERNEL_TEST_HOST__ 走源码内的
+ * 宿主分支（静态当前凭据上下文 + libc 字符串函数）。
  */
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
-static constexpr uint32_t kMaxGroups = 32u;
-static constexpr uint32_t kInvalidId = 0xFFFFFFFFu;
-static constexpr uint32_t kAccessFOk = 0u;
-static constexpr uint32_t kAccessXOk = 1u;
-static constexpr uint32_t kAccessWOk = 2u;
-static constexpr uint32_t kAccessROk = 4u;
+#include <security/sky_cred.h>
+#include <security/cred.h>
+#include <security/perm.h>
+#include <security/userdb.h>
 
 enum {
     kOk = 0,
     kEPERM = 1,
-    kEINVAL = 2,
-    kEFAULT = 3,
-    kESRCH = 4,
+    kENOENT = 2,
+    kEAGAIN = 11,
+    kEACCES = 13,
+    kEBUSY = 16,
+    kEINVAL = 22,
 };
 
-/* 与 kernel/include/security/sky_cred.h 同布局的定长镜像。 */
-struct cred_t {
-    uint32_t uid, euid, suid, fsuid;
-    uint32_t gid, egid, sgid, fsgid;
-    uint32_t ngroups;
-    uint32_t groups[kMaxGroups];
-    uint32_t session_id;
-    uint32_t securebits;
-};
-static_assert(sizeof(cred_t) == 172u, "cred ABI 固定 172 字节");
-
-struct proc_t {
-    cred_t cred;
-    uint32_t umask;
-};
-
-static bool in_group(const cred_t *c, uint32_t gid)
-{
-    for (uint32_t i = 0; i < c->ngroups && i < kMaxGroups; i++) {
-        if (c->groups[i] == gid) return true;
-    }
-    return false;
-}
-
-/* want 为 R/W/X 位组合；返回 0 放行，-kEPERM 拒绝。规则同 SSFL 桥接层：
- * root(fsuid=0) 对 R/W 放行，执行位仍需任一 x 位；其余按 owner/group/other。 */
-static int perm_check(const cred_t *c, uint32_t mode, uint32_t uid,
-                      uint32_t gid, uint32_t want)
-{
-    uint32_t reg = mode & 0777u;
-    if (c->fsuid == 0u) {
-        if ((want & kAccessXOk) && (reg & 0111u) == 0) return -kEPERM;
-        return kOk;
-    }
-    uint32_t bits;
-    if (c->fsuid == uid) bits = (reg >> 6u) & 07u;
-    else if (c->fsgid == gid || in_group(c, gid)) bits = (reg >> 3u) & 07u;
-    else bits = reg & 07u;
-    if ((want & kAccessROk) && !(bits & 04u)) return -kEPERM;
-    if ((want & kAccessWOk) && !(bits & 02u)) return -kEPERM;
-    if ((want & kAccessXOk) && !(bits & 01u)) return -kEPERM;
-    return kOk;
-}
-
-static int setuid(proc_t *p, uint32_t u)
-{
-    cred_t *c = &p->cred;
-    if (c->euid == 0u) {
-        c->uid = c->euid = c->suid = c->fsuid = u;
-        return kOk;
-    }
-    if (u == c->uid || u == c->suid) {
-        c->euid = c->fsuid = u;
-        return kOk;
-    }
-    return kEPERM;
-}
-
-static int setresuid(proc_t *p, int32_t r, int32_t e, int32_t s)
-{
-    cred_t *c = &p->cred;
-    if (c->euid != 0u) {
-        if (r != -1 && (uint32_t)r != c->uid && (uint32_t)r != c->euid &&
-            (uint32_t)r != c->suid) return kEPERM;
-        if (e != -1 && (uint32_t)e != c->uid && (uint32_t)e != c->euid &&
-            (uint32_t)e != c->suid) return kEPERM;
-        if (s != -1 && (uint32_t)s != c->uid && (uint32_t)s != c->euid &&
-            (uint32_t)s != c->suid) return kEPERM;
-    }
-    if (r != -1) c->uid = (uint32_t)r;
-    if (e != -1) c->euid = (uint32_t)e;
-    if (s != -1) c->suid = (uint32_t)s;
-    else if (r != -1 || e != -1) c->suid = c->euid;
-    c->fsuid = c->euid;
-    return kOk;
-}
-
-static int setgroups(proc_t *p, uint32_t size, const uint32_t *g)
-{
-    if (size > kMaxGroups) return kEINVAL;
-    if (p->cred.euid != 0u) return kEPERM;
-    p->cred.ngroups = size;
-    for (uint32_t i = 0; i < kMaxGroups; i++)
-        p->cred.groups[i] = (i < size) ? g[i] : 0u;
-    return kOk;
-}
-
-static uint32_t apply_umask(uint32_t mode, uint32_t mask)
-{
-    return (mode & 0777u) & ~(mask & 0777u);
-}
-
-struct user_entry {
-    uint32_t uid, gid, ngroups;
-    const char *name;
-    uint32_t g[2];
-};
-
-static const user_entry kUsers[] = {
-    {0u,    0u,  1u, "root",  {0u,   0u}},
-    {1000u, 100u, 2u, "sky",  {100u, 10u}},
-    {1001u, 100u, 1u, "guest",{100u,  0u}},
-};
-
-struct session_t {
-    uint32_t sid, uid, gid;
-    bool active;
-};
+/* ---- 宿主钩子（源码 __KERNEL_TEST_HOST__ 分支导出） ---- */
+extern "C" void SkyCredSetHostCurrentForTest(int active, const sky_cred_t *seed);
+extern "C" int32_t SkyUserDbGetCredentialForTest(const char *name,
+                                                  uint8_t out_salt[16],
+                                                  uint8_t out_hash[32]);
+extern "C" void SkyLoginSetClockForTest(uint64_t (*fn)(void));
+extern "C" void SkyLoginResetLockoutForTest(void);
 
 /* ---- 简易测试框架 ---- */
 static int g_pass = 0;
@@ -145,195 +43,300 @@ static int g_fail = 0;
         else { g_fail++; std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); } \
     } while (0)
 
-static proc_t root_proc(void)
+static sky_cred_t root_cred(void)
 {
-    proc_t p;
-    std::memset(&p, 0, sizeof(p));
-    p.cred.uid = p.cred.euid = p.cred.suid = p.cred.fsuid = 0u;
-    p.cred.gid = p.cred.egid = p.cred.sgid = p.cred.fsgid = 0u;
-    p.cred.groups[0] = 0u;
-    p.cred.ngroups = 1u;
-    p.umask = 022u;
-    return p;
+    sky_cred_t c;
+    SkyCredInitRoot(&c);
+    return c;
 }
 
+/* ------------------------------------------------------------------ */
+/* ABI 布局（冻结线，不可回归）                                         */
+/* ------------------------------------------------------------------ */
 static void test_layout(void)
 {
-    CHECK(sizeof(cred_t) == 172u);
-    CHECK(offsetof(cred_t, uid) == 0u);
-    CHECK(offsetof(cred_t, gid) == 16u);
-    CHECK(offsetof(cred_t, ngroups) == 32u);
-    CHECK(offsetof(cred_t, groups) == 36u);
-    CHECK(offsetof(cred_t, session_id) == 164u);
-    CHECK(offsetof(cred_t, securebits) == 168u);
+    CHECK(sizeof(sky_cred_t) == 172u);
+    CHECK(offsetof(sky_cred_t, uid) == 0u);
+    CHECK(offsetof(sky_cred_t, gid) == 16u);
+    CHECK(offsetof(sky_cred_t, ngroups) == 32u);
+    CHECK(offsetof(sky_cred_t, groups) == 36u);
+    CHECK(offsetof(sky_cred_t, session_id) == 164u);
+    CHECK(offsetof(sky_cred_t, securebits) == 168u);
+    CHECK(sizeof(sky_user_info_t) == 272u);
+    CHECK(sizeof(sky_group_info_t) == 48u);
+    CHECK(sizeof(sky_session_info_t) == 96u);
+    CHECK(sizeof(sky_stat_t) == 48u);
 }
 
-static void test_root_bypass(void)
-{
-    proc_t p = root_proc();
-    /* root 对 000 文件仍有 R/W，但没有 x 位时不可执行。 */
-    CHECK(perm_check(&p.cred, 0000u, 1000u, 100u, kAccessROk) == kOk);
-    CHECK(perm_check(&p.cred, 0000u, 1000u, 100u, kAccessWOk) == kOk);
-    CHECK(perm_check(&p.cred, 0000u, 1000u, 100u, kAccessXOk) == -kEPERM);
-    CHECK(perm_check(&p.cred, 0111u, 1000u, 100u, kAccessXOk) == kOk);
-}
-
-static void test_owner_matrix(void)
-{
-    proc_t p = root_proc();
-    p.cred.fsuid = 1000u; p.cred.fsgid = 100u;
-    /* 文件属主 1000:100，模式 0600。 */
-    CHECK(perm_check(&p.cred, 0600u, 1000u, 100u, kAccessROk) == kOk);
-    CHECK(perm_check(&p.cred, 0600u, 1000u, 100u, kAccessWOk) == kOk);
-    CHECK(perm_check(&p.cred, 0600u, 1000u, 100u, kAccessXOk) == -kEPERM);
-    /* 换成别的 uid，other 位为 0。 */
-    p.cred.fsuid = 1001u;
-    CHECK(perm_check(&p.cred, 0600u, 1000u, 100u, kAccessROk) == -kEPERM);
-    CHECK(perm_check(&p.cred, 0600u, 1000u, 100u, kAccessWOk) == -kEPERM);
-}
-
-static void test_group_match(void)
-{
-    proc_t p = root_proc();
-    p.cred.fsuid = 1001u; p.cred.fsgid = 100u;
-    p.cred.ngroups = 1u; p.cred.groups[0] = 10u;
-    /* 文件 1000:10，模式 0640：主组不匹配，附加组 10 命中 group 位。 */
-    CHECK(perm_check(&p.cred, 0640u, 1000u, 10u, kAccessROk) == kOk);
-    CHECK(perm_check(&p.cred, 0640u, 1000u, 10u, kAccessWOk) == -kEPERM);
-    /* 附加组不命中则落 other。 */
-    p.cred.groups[0] = 20u;
-    CHECK(perm_check(&p.cred, 0640u, 1000u, 10u, kAccessROk) == -kEPERM);
-}
-
+/* ------------------------------------------------------------------ */
+/* uid/gid 基础矩阵                                                    */
+/* ------------------------------------------------------------------ */
 static void test_setuid_rules(void)
 {
-    proc_t p = root_proc();
-    CHECK(setuid(&p, 1000u) == kOk);
-    CHECK(p.cred.uid == 1000u && p.cred.euid == 1000u && p.cred.suid == 1000u);
-    /* 非 root 只能回到 uid 或 saved uid。 */
-    CHECK(setuid(&p, 1000u) == kOk);
-    CHECK(setuid(&p, 0u) == kEPERM);
-    CHECK(setuid(&p, 1001u) == kEPERM);
+    sky_cred_t c = root_cred();
+    CHECK(SkyCredSetUid(&c, 1000u) == kOk);
+    CHECK(c.uid == 1000u && c.euid == 1000u && c.suid == 1000u && c.fsuid == 1000u);
+    /* 非 root：只能在 real/effective/saved 三者之间切换。 */
+    CHECK(SkyCredSetUid(&c, 1000u) == kOk);
+    CHECK(SkyCredSetUid(&c, 0u) == -kEPERM);
+    CHECK(SkyCredSetUid(&c, 1001u) == -kEPERM);
 
-    proc_t q = root_proc();
-    q.cred.uid = 1000u; q.cred.euid = 1000u; q.cred.suid = 0u; q.cred.fsuid = 1000u;
-    CHECK(setuid(&q, 0u) == kOk); /* saved uid 为 0，允许切回 */
-    CHECK(q.cred.euid == 0u);
+    sky_cred_t q = root_cred();
+    q.uid = 1000u; q.euid = 1000u; q.suid = 0u; q.fsuid = 1000u;
+    CHECK(SkyCredSetUid(&q, 0u) == kOk);   /* saved 为 0，允许切回 */
+    CHECK(q.euid == 0u && q.fsuid == 0u);
 }
 
-static void test_setresuid_rules(void)
+static void test_setreuid_matrix(void)
 {
-    proc_t p = root_proc();
-    p.cred.uid = 1000u; p.cred.euid = 1000u; p.cred.suid = 1000u; p.cred.fsuid = 1000u;
-    CHECK(setresuid(&p, -1, 0, -1) == kEPERM);
-    CHECK(setresuid(&p, 1000u, 1000u, 0u) == kEPERM);
-    CHECK(setresuid(&p, 1000u, -1, 1000u) == kOk);
-    /* root 可以任意设置。 */
-    proc_t r = root_proc();
-    CHECK(setresuid(&r, 1000u, 1001u, 1002u) == kOk);
-    CHECK(r.cred.uid == 1000u && r.cred.euid == 1001u && r.cred.suid == 1002u);
+    sky_cred_t c = root_cred();
+    CHECK(SkyCredSetReUid(&c, 1000u, 1000u) == kOk);
+    CHECK(c.uid == 1000u && c.euid == 1000u && c.suid == 1000u && c.fsuid == 1000u);
+    /* 非 root：ruid/euid 必须落在 r/e/s 集合内。 */
+    CHECK(SkyCredSetReUid(&c, SKY_INVALID_ID, 0u) == -kEPERM);
+    CHECK(SkyCredSetReUid(&c, SKY_INVALID_ID, 1001u) == -kEPERM);
+    CHECK(SkyCredSetReUid(&c, SKY_INVALID_ID, 1000u) == kOk);
+
+    /* root 可任意设置。 */
+    sky_cred_t r = root_cred();
+    CHECK(SkyCredSetReUid(&r, 1000u, 1001u) == kOk);
+    CHECK(r.uid == 1000u && r.euid == 1001u && r.fsuid == 1001u);
 }
 
-static void test_setgroups_rules(void)
+static void test_setresuid_matrix(void)
+{
+    sky_cred_t c = root_cred();
+    c.uid = 1000u; c.euid = 1000u; c.suid = 1000u; c.fsuid = 1000u;
+    CHECK(SkyCredSetResUid(&c, SKY_INVALID_ID, 0u, SKY_INVALID_ID) == -kEPERM);
+    CHECK(SkyCredSetResUid(&c, 1000u, 1000u, 0u) == -kEPERM);
+    CHECK(SkyCredSetResUid(&c, 1000u, SKY_INVALID_ID, 1000u) == kOk);
+
+    sky_cred_t r = root_cred();
+    CHECK(SkyCredSetResUid(&r, 1000u, 1001u, 1002u) == kOk);
+    CHECK(r.uid == 1000u && r.euid == 1001u && r.suid == 1002u && r.fsuid == 1001u);
+}
+
+static void test_gid_matrix(void)
+{
+    sky_cred_t c = root_cred();
+    CHECK(SkyCredSetGid(&c, 100u) == kOk);
+    CHECK(c.gid == 100u && c.egid == 100u && c.sgid == 100u && c.fsgid == 100u);
+    c.euid = 1001u;   /* 降权后再改组才受限。 */
+    CHECK(SkyCredSetGid(&c, 0u) == -kEPERM);
+
+    sky_cred_t g = root_cred();
+    CHECK(SkyCredSetResGid(&g, 100u, 101u, 102u) == kOk);
+    CHECK(g.gid == 100u && g.egid == 101u && g.sgid == 102u && g.fsgid == 101u);
+
+    /* setfsuid/setfsgid 返回旧值；权限不足静默保留。 */
+    sky_cred_t f = root_cred();
+    CHECK(SkyCredSetFsuid(&f, 2000u) == 0u);
+    CHECK(f.fsuid == 2000u);
+    CHECK(SkyCredSetFsgid(&f, 200u) == 0u);
+    CHECK(f.fsgid == 200u);
+}
+
+static void test_setgroups(void)
 {
     uint32_t g[32];
     for (uint32_t i = 0; i < 32; i++) g[i] = 100u;
-    proc_t p = root_proc();
-    p.cred.euid = 1001u;
-    CHECK(setgroups(&p, 1u, g) == kEPERM);
-    p.cred.euid = 0u;
-    CHECK(setgroups(&p, 33u, g) == kEINVAL);
-    CHECK(setgroups(&p, 3u, g) == kOk);
-    CHECK(p.cred.ngroups == 3u);
-    /* getgroups(0, NULL) 返回数量；缓冲不足视为 EINVAL。 */
-    CHECK(p.cred.ngroups == 3u);
-    CHECK(3u < p.cred.ngroups + 1u);
+    sky_cred_t c = root_cred();
+    c.euid = 1001u;
+    CHECK(SkyCredSetGroups(&c, 1u, g) == -kEPERM);
+    c.euid = 0u;
+    CHECK(SkyCredSetGroups(&c, 33u, g) == -kEINVAL);
+    CHECK(SkyCredSetGroups(&c, 3u, g) == kOk);
+    CHECK(c.ngroups == 3u);
+    CHECK(SkyCredInGroup(&c, 100u) == 1);
+    CHECK(SkyCredInGroup(&c, 200u) == 0);
 }
 
-static void test_umask(void)
+/* ------------------------------------------------------------------ */
+/* securebits                                                          */
+/* ------------------------------------------------------------------ */
+static void test_securebits_noroot(void)
 {
-    CHECK(apply_umask(0666u, 022u) == 0644u);
-    CHECK(apply_umask(0777u, 022u) == 0755u);
-    CHECK(apply_umask(0666u, 077u) == 0600u);
-    CHECK(apply_umask(0777u, 0u) == 0777u);
+    sky_cred_t c = root_cred();
+    CHECK(SkyCredIsRoot(&c) == 1);
+    CHECK(SkyCredSetSecurebits(&c, SECBIT_NOROOT) == kOk);
+    CHECK(SkyCredIsRoot(&c) == 0);   /* NOROOT 剥离特权 */
+    /* perm 层：NOROOT 后 uid 0 不再享受 root 绕过。 */
+    CHECK(SkyPermCheckFile(&c, 0000u, 1000u, 100u, SKY_PERM_R) == false);
+    CHECK(SkyPermChownAllowed(&c, 1000u, 100u, 1001u, 100u) == false);
 }
 
-static void test_userdb(void)
+static void test_securebits_lock(void)
 {
-    CHECK(sizeof(kUsers) / sizeof(kUsers[0]) == 3u);
-    CHECK(kUsers[0].uid == 0u && kUsers[0].gid == 0u);
-    CHECK(kUsers[1].uid == 1000u && kUsers[1].gid == 100u);
-    CHECK(kUsers[1].ngroups == 2u);
-    CHECK(kUsers[2].uid == 1001u && kUsers[2].gid == 100u);
-    bool found_sky = false;
-    for (const auto &u : kUsers) {
-        if (std::strcmp(u.name, "sky") == 0) { found_sky = true; CHECK(u.g[1] == 10u); }
+    sky_cred_t c = root_cred();
+    CHECK(SkyCredSetSecurebits(&c, SECBIT_NOROOT | SECBIT_NOROOT_LOCKED) == kOk);
+    /* 锁定后试图清除：NOROOT 与其锁定位都保持置位。 */
+    CHECK(SkyCredSetSecurebits(&c, 0u) == kOk);
+    CHECK((c.securebits & SECBIT_NOROOT) != 0u);
+    CHECK((c.securebits & SECBIT_NOROOT_LOCKED) != 0u);
+
+    /* 非 root 不可设置 securebits。 */
+    sky_cred_t n = root_cred();
+    n.euid = 1000u;
+    CHECK(SkyCredSetSecurebits(&n, SECBIT_KEEP_CAPS) == -kEPERM);
+}
+
+static void test_securebits_fixup(void)
+{
+    /* 无 NO_SETUID_FIXUP：root 降权时清除 saved set uid。 */
+    sky_cred_t a = root_cred();
+    CHECK(SkyCredSetUid(&a, 1000u) == kOk);
+    CHECK(a.suid == 1000u);
+
+    /* NO_SETUID_FIXUP：降权时保留 saved set uid。 */
+    sky_cred_t b = root_cred();
+    CHECK(SkyCredSetSecurebits(&b, SECBIT_NO_SETUID_FIXUP) == kOk);
+    CHECK(SkyCredSetUid(&b, 1000u) == kOk);
+    CHECK(b.suid == 0u);
+
+    /* KEEP_CAPS：同样跳过 saved 清除。 */
+    sky_cred_t d = root_cred();
+    CHECK(SkyCredSetSecurebits(&d, SECBIT_KEEP_CAPS) == kOk);
+    CHECK(SkyCredSetUid(&d, 1000u) == kOk);
+    CHECK(d.suid == 0u);
+}
+
+/* ------------------------------------------------------------------ */
+/* SkyCredApplyExec                                                    */
+/* ------------------------------------------------------------------ */
+static void test_apply_exec(void)
+{
+    /* setuid + setgid 可执行文件：身份切换到属主。 */
+    sky_cred_t c = root_cred();
+    SkyCredApplyExec(&c, 06755u, 1000u, 100u, 0);
+    CHECK(c.euid == 1000u && c.suid == 1000u && c.fsuid == 1000u);
+    CHECK(c.egid == 100u && c.sgid == 100u && c.fsgid == 100u);
+
+    /* setuid 属主为 root：euid/suid 回到 0。 */
+    sky_cred_t r = root_cred();
+    r.euid = 1000u; r.suid = 1000u; r.fsuid = 1000u;
+    SkyCredApplyExec(&r, 04755u, 0u, 100u, 0);
+    CHECK(r.euid == 0u && r.suid == 0u && r.fsuid == 0u);
+
+    /* nosuid：忽略 setx 位，saved 跟随有效身份。 */
+    sky_cred_t n = root_cred();
+    n.euid = 1000u; n.suid = 1000u;
+    SkyCredApplyExec(&n, 04755u, 0u, 0u, 1);
+    CHECK(n.euid == 1000u && n.suid == 1000u);
+
+    /* 无可执行位：忽略 setx 位。 */
+    sky_cred_t x = root_cred();
+    x.euid = 1000u; x.suid = 1000u;
+    SkyCredApplyExec(&x, 0644u, 0u, 0u, 0);
+    CHECK(x.euid == 1000u && x.suid == 1000u);
+
+    /* 非 root exec 普通文件：suid/sgid 跟随 euid/egid。 */
+    sky_cred_t p = root_cred();
+    p.uid = 1000u; p.euid = 1000u; p.suid = 1000u; p.fsuid = 1000u;
+    p.gid = 100u; p.egid = 100u; p.sgid = 100u; p.fsgid = 100u;
+    SkyCredApplyExec(&p, 0755u, 1000u, 100u, 0);
+    CHECK(p.suid == p.euid && p.sgid == p.egid);
+}
+
+/* ------------------------------------------------------------------ */
+/* 口令散列                                                            */
+/* ------------------------------------------------------------------ */
+static void test_password_hash(void)
+{
+    CHECK(SkyUserDbCheckPass("root", "root") == 1);
+    CHECK(SkyUserDbCheckPass("sky", "sky") == 1);
+    CHECK(SkyUserDbCheckPass("guest", "guest") == 1);
+    CHECK(SkyUserDbCheckPass("root", "wrong") == 0);
+    CHECK(SkyUserDbCheckPass("sky", "root") == 0);
+    CHECK(SkyUserDbCheckPass("nobody", "x") == -kENOENT);
+
+    /* 落库的是盐 + 散列摘要，不等于明文口令本身。 */
+    uint8_t salt[16], hash[32];
+    CHECK(SkyUserDbGetCredentialForTest("root", salt, hash) == kOk);
+    CHECK(std::memcmp(hash, "root", 4u) != 0);
+    CHECK(std::memcmp(salt, "root", 4u) != 0);
+    int all_zero = 1;
+    for (uint32_t i = 0; i < 32u; i++) if (hash[i] != 0u) all_zero = 0;
+    CHECK(all_zero == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* 登录锁定与会话                                                      */
+/* ------------------------------------------------------------------ */
+static uint64_t g_test_now = 0u;
+static uint64_t test_clock(void) { return g_test_now; }
+
+static void test_login_lockout(void)
+{
+    SkyLoginResetLockoutForTest();
+    g_test_now = 0u;
+    SkyLoginSetClockForTest(test_clock);
+    SkyCredSetHostCurrentForTest(1, nullptr);
+
+    /* 连续失败 5 次内返回 EACCES，第 5 次后进入锁定。 */
+    for (int i = 0; i < 4; i++) {
+        CHECK(SkyLogin("sky", "bad", 0, nullptr) == -kEACCES);
     }
-    CHECK(found_sky);
+    CHECK(SkyLogin("sky", "bad", 0, nullptr) == -kEACCES);
+    /* 锁定窗口内：拒绝。 */
+    CHECK(SkyLogin("sky", "sky", 0, nullptr) == -kEBUSY);
+
+    /* 越过锁定窗口后允许登录。 */
+    g_test_now = SKY_USERDB_LOCK_MS + 1u;
+    CHECK(SkyLogin("sky", "sky", 0, nullptr) >= 1);
+    CHECK(SkySessionCount() == 1u);
+
+    /* 成功后计数清零：复位后再失败不应立即锁定。 */
+    SkyLoginResetLockoutForTest();
+    CHECK(SkyLogin("guest", "bad", 0, nullptr) == -kEACCES);
 }
 
-static void test_session(void)
+static void test_session_ownership(void)
 {
-    session_t sessions[16];
-    std::memset(sessions, 0, sizeof(sessions));
-    uint32_t next_sid = 1u;
-    /* 登录：建会话，切到该用户凭据。 */
-    proc_t p = root_proc();
-    const user_entry &sky = kUsers[1];
-    sessions[0].sid = next_sid++;
-    sessions[0].uid = sky.uid;
-    sessions[0].gid = sky.gid;
-    sessions[0].active = true;
-    p.cred.uid = p.cred.euid = p.cred.suid = p.cred.fsuid = sky.uid;
-    p.cred.gid = p.cred.egid = p.cred.sgid = p.cred.fsgid = sky.gid;
-    p.cred.ngroups = sky.ngroups;
-    for (uint32_t i = 0; i < sky.ngroups; i++) p.cred.groups[i] = sky.g[i];
-    p.cred.session_id = sessions[0].sid;
-    CHECK(p.cred.session_id == 1u);
-    CHECK(p.cred.uid == 1000u);
-    /* 退出会话：仅 owner 或 euid 0 允许，恢复 root。 */
-    sessions[0].active = false;
-    std::memset(&p.cred, 0, sizeof(p.cred));
-    p.cred.uid = p.cred.euid = p.cred.suid = p.cred.fsuid = 0u;
-    p.cred.gid = p.cred.egid = p.cred.sgid = p.cred.fsgid = 0u;
-    p.cred.ngroups = 1u; p.cred.groups[0] = 0u;
-    CHECK(p.cred.uid == 0u && p.cred.euid == 0u);
-}
+    SkyLoginResetLockoutForTest();
+    g_test_now = 0u;
+    SkyCredSetHostCurrentForTest(1, nullptr);
 
-static bool chmod_allowed(uint32_t euid, uint32_t fsuid, uint32_t file_uid)
-{
-    return euid == 0u || fsuid == file_uid;
-}
+    int32_t sid = SkyLogin("sky", "sky", 0, "tty1");
+    CHECK(sid >= 1);
+    CHECK(SkySessionCount() == 1u);
 
-static bool chown_allowed(uint32_t euid)
-{
-    return euid == 0u;
-}
+    /* 重复登录同一用户：复用既有会话，不新增槽位。 */
+    int32_t sid2 = SkyLogin("sky", "sky", 0, "tty1");
+    CHECK(sid2 == sid);
+    CHECK(SkySessionCount() == 1u);
 
-static void test_chmod_chown_policy(void)
-{
-    /* chmod：属主或 euid 0。 */
-    CHECK(chmod_allowed(1000u, 1000u, 1000u));
-    CHECK(!chmod_allowed(1001u, 1001u, 1000u));
-    CHECK(chmod_allowed(0u, 1001u, 1000u));
-    /* chown：仅 euid 0。 */
-    CHECK(!chown_allowed(1001u));
-    CHECK(chown_allowed(0u));
+    /* 切到 guest 凭据后不能注销 sky 的会话（越权 EPERM）。 */
+    SkyCredSetHostCurrentForTest(1, nullptr);
+    sky_cred_t g;
+    SkyCredInitRoot(&g);
+    g.uid = 1001u; g.euid = 1001u;
+    SkyCredSetHostCurrentForTest(1, &g);
+    CHECK(SkyLogout((uint32_t)sid) == -kEPERM);
+
+    /* root 可以注销任意会话。 */
+    SkyCredSetHostCurrentForTest(1, nullptr);
+    CHECK(SkyLogout((uint32_t)sid) == kOk);
+    CHECK(SkySessionCount() == 0u);
+
+    /* 注销不存在会话返回 ENOENT。 */
+    CHECK(SkyLogout(999u) == -kENOENT);
 }
 
 int main(void)
 {
     test_layout();
-    test_root_bypass();
-    test_owner_matrix();
-    test_group_match();
     test_setuid_rules();
-    test_setresuid_rules();
-    test_setgroups_rules();
-    test_umask();
-    test_userdb();
-    test_session();
-    test_chmod_chown_policy();
+    test_setreuid_matrix();
+    test_setresuid_matrix();
+    test_gid_matrix();
+    test_setgroups();
+    test_securebits_noroot();
+    test_securebits_lock();
+    test_securebits_fixup();
+    test_apply_exec();
+    test_password_hash();
+    test_login_lockout();
+    test_session_ownership();
 
     std::printf("[uidgid] pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

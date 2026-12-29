@@ -22,6 +22,18 @@
 extern "C" {
 #endif
 
+/* securebits 位（数值与 Linux include/linux/securebits.h 一致）：
+ *   NOROOT             euid==0 也不再视为特权（root 特权被剥离）；
+ *   NO_SETUID_FIXUP    降权时不清除 saved set uid/gid；
+ *   KEEP_CAPS          降权时保留既有特权（最小语义：跳过 saved 清除）；
+ *   *_LOCKED           置位后该位及其锁定位不可再清除。 */
+#define SECBIT_NOROOT              0x01u
+#define SECBIT_NOROOT_LOCKED       0x02u
+#define SECBIT_NO_SETUID_FIXUP     0x04u
+#define SECBIT_NO_SETUID_FIXUP_LOCKED 0x08u
+#define SECBIT_KEEP_CAPS           0x10u
+#define SECBIT_KEEP_CAPS_LOCKED    0x20u
+
 /* 写入 root 凭据到 c（uid/gid 族全 0，ngroups=0，session_id=0）。 */
 void SkyCredInitRoot(sky_cred_t *c);
 
@@ -57,9 +69,21 @@ void SkyCredGetCurrent(sky_cred_t *out);
 /* 用 in 覆盖当前进程凭据；无上下文时返回 -EPERM。 */
 int32_t SkyCredSetCurrent(const sky_cred_t *in);
 
-/* exec 路径：检测 ELF setuid/setgid 位（mode 含 04000/02000）。
- * 当前只做检测与 securebits 记录；按属主库切换凭据为后续边界。 */
+/* exec 路径：检测 ELF setuid/setgid 位（mode 含 04000/02000）。 */
 uint32_t SkyCredDetectSetX(uint32_t mode);
+
+/* exec 时按被加载文件的属主/权限应用凭据（标准 UNIX 语义）：
+ *   - nosuid 为真，或文件无可执行位(mode & 0111 == 0)：忽略 setuid/setgid 位；
+ *   - 04000：euid/suid = file_uid，fsuid 跟随 euid；
+ *   - 02000：egid/sgid = file_gid，fsgid 跟随 egid；
+ *   - 其余情况：suid/sgid 跟随当前 euid/egid（普通 exec 继承）。
+ * 调用前先 SkyCredCopy 继承调用者凭据。返回 0 成功；NULL 入参 -EINVAL。 */
+int32_t SkyCredApplyExec(sky_cred_t *c, uint32_t file_mode, uint32_t file_uid,
+                         uint32_t file_gid, int nosuid);
+
+/* 设置 securebits：仅 root(euid==0) 可调用；已锁定的位保持置位不可清除。
+ * 返回 0 成功；非 root -EPERM；NULL 入参 -EINVAL。 */
+int32_t SkyCredSetSecurebits(sky_cred_t *c, uint32_t bits);
 
 #ifdef __cplusplus
 }

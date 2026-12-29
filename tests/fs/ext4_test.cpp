@@ -817,6 +817,68 @@ int main(void)
           s1.atime == 1700000100ULL && s1.mtime == 1700000100ULL &&
           s1.ctime == 1700000100ULL, "utimens now values");
 
+    /* ---- 属主/权限元数据贯通：core 层持久化语义（宿主测试不链接 perm.cpp） ---- */
+    {
+        /* chmod 保留文件类型位，只改 07777。 */
+        SkyExt4File fa;
+        CHECK(skyext4_open(&fa, "/mp/perm_meta.txt",
+                            O_RDWR | O_CREAT | O_TRUNC) == 0, "create perm_meta");
+        CHECK(skyext4_close(&fa) == 0, "close perm_meta");
+        CHECK(skyext4_chmod("/mp/perm_meta.txt", 0600) == 0, "chmod 0600 perm");
+        SkyExt4Stat ma;
+        CHECK(skyext4_stat("/mp/perm_meta.txt", &ma, 1) == 0, "stat perm_meta");
+        CHECK((ma.mode & 0xF000u) == 0x8000u, "chmod keeps regular type");
+        CHECK((ma.mode & 07777u) == 0600u, "chmod low bits 0600");
+
+        /* chown 透传 SKY_INVALID_ID：对应 uid/gid 保持不变。 */
+        CHECK(skyext4_chown("/mp/perm_meta.txt", 1000, 1001) == 0,
+              "chown before passthrough");
+        CHECK(skyext4_chown("/mp/perm_meta.txt", 0xFFFFFFFFu, 0xFFFFFFFFu) == 0,
+              "chown passthrough invalid id");
+        CHECK(skyext4_stat("/mp/perm_meta.txt", &ma, 1) == 0 &&
+              ma.uid == 1000 && ma.gid == 1001,
+              "chown invalid id keeps uid/gid");
+
+        /* chown 成功后清除 suid/sgid 位并落盘。 */
+        CHECK(skyext4_chmod("/mp/perm_meta.txt", 04755) == 0, "chmod suid 4755");
+        CHECK(skyext4_chown("/mp/perm_meta.txt", 2000, 2001) == 0,
+              "chown clears special");
+        CHECK(skyext4_stat("/mp/perm_meta.txt", &ma, 1) == 0 &&
+              ma.uid == 2000 && ma.gid == 2001 &&
+              (ma.mode & (04000u | 02000u)) == 0, "chown drops suid/sgid");
+
+        /* setgid 目录：新建文件继承目录属组；子目录继承属组与 setgid 位。 */
+        CHECK(skyext4_dir_mk("/mp/perm_dir") == 0, "mkdir perm_dir");
+        CHECK(skyext4_chown("/mp/perm_dir", 0, 3000) == 0, "perm_dir chown gid 3000");
+        CHECK(skyext4_chmod("/mp/perm_dir", 02755) == 0, "perm_dir setgid 2755");
+        SkyExt4File fc;
+        CHECK(skyext4_open(&fc, "/mp/perm_dir/child.txt",
+                           O_RDWR | O_CREAT | O_TRUNC) == 0,
+              "create child in setgid dir");
+        CHECK(skyext4_close(&fc) == 0, "close child");
+        SkyExt4Stat mc;
+        CHECK(skyext4_stat("/mp/perm_dir/child.txt", &mc, 1) == 0 &&
+              mc.gid == 3000 && (mc.mode & 02000u) == 0,
+              "child inherits setgid dir gid, no sgid bit");
+        CHECK(skyext4_dir_mk("/mp/perm_dir/grand") == 0,
+              "mkdir grand in setgid");
+        SkyExt4Stat mg;
+        CHECK(skyext4_stat("/mp/perm_dir/grand", &mg, 1) == 0 &&
+              mg.gid == 3000 && (mg.mode & 02000u) != 0,
+              "grandchild inherits gid and sgid bit");
+
+        /* sticky 位持久化：01000 落盘可读回。 */
+        CHECK(skyext4_chmod("/mp/perm_dir", 01755) == 0, "perm_dir sticky 1755");
+        CHECK(skyext4_stat("/mp/perm_dir", &mg, 1) == 0 &&
+              (mg.mode & 01000u) != 0, "sticky bit persisted");
+
+        /* stat 字段完整性：inode/size/blocks512/nlink/mtime 可读回。 */
+        CHECK(mc.inode != 0 && mc.size == 0 && mc.blocks512 == 0 &&
+              mc.links == 1 && mc.mtime == g_clock_val,
+              "stat fields complete");
+    }
+
+
     CHECK(skyext4_link("/mp/modern.txt", "/mp/modern_hard.txt") == 0,
           "hard link create");
     CHECK(skyext4_link("/mp/modern.txt", "/mp/modern_hard.txt") ==

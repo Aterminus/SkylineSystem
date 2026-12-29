@@ -7,8 +7,14 @@
 #include <mem/pmm.h>
 #include <fs/fd.h>
 #include <fs/fc.h>
+#include <fs/skyfat.h>
 #include <security/perm.h>
 #include <security/cred_syscalls.h>
+
+/* 与 skyext4_internal.h 对齐的特殊位（core 私有头不对外暴露）。 */
+#define FOP_S_ISUID 04000u
+#define FOP_S_ISGID 02000u
+#define FOP_S_ISVTX 01000u
 
 extern volatile bool IsPM5LVL;
 
@@ -38,6 +44,25 @@ static void fops_parent_dir(const char *path, char *out, size_t cap)
 static int32_t fops_stat(const char *path, SkyExt4Stat *out)
 {
     return ext4_stat(path, out, 1);
+}
+static int32_t fops_fat_stat(const char *path, SkyFatStat *out)
+{
+    return fatfs_stat(path, out);
+}
+
+/* 非属主/非 root 写入带 setuid/setgid 位的文件后，清除这两个特殊位并落盘。 */
+static void fops_drop_special_on_write(proc_t *proc, fd_t *FD)
+{
+    if (!FD || !FD->MP || !FD->path) return;
+    __hmap_s_mp *mp = (__hmap_s_mp *)FD->MP;
+    if (mp->FST != FSType::FS_EXT4) return;
+    const sky_cred_t *cred = cur_cred(proc);
+    SkyExt4Stat st;
+    if (ext4_stat(FD->path, &st, 1) != 0) return;
+    if (cred->fsuid == 0u || cred->fsuid == st.uid) return;
+    if ((st.mode & (FOP_S_ISUID | FOP_S_ISGID)) == 0) return;
+    ext4_chmod(FD->path,
+               st.mode & 07777u & ~(FOP_S_ISUID | FOP_S_ISGID));
 }
 
 /* 已打开 fd 保持 open-time 授权: 读/写不再在每次 IO 上复核属主/位,
@@ -381,6 +406,9 @@ GENERATE_IGN3()) {
         // 修复 Bug 5: 不能盲目 +=，必须从文件系统获取真实大小
         FD->file_size = FD->FSOPS->fsize(FD->filedesc);
         FD->offset = cur_offset + wcnt;
+
+        /* 非属主/非 root 写带 suid/sgid 位的文件：清除特殊位并落盘。 */
+        fops_drop_special_on_write(proc, FD);
     }
 
     kfree(kbuf);
@@ -475,22 +503,30 @@ uint64_t sys_fopen(uint64_t path, uint64_t flags, GENERATE_IGN4()) {
 
     const sky_cred_t *cred = cur_cred(proc);
     const uint32_t umask = cur_umask(proc);
-    const bool ext4 = (MP->FST == FSType::FS_EXT4);
+    const bool is_ext4 = (MP->FST == FSType::FS_EXT4);
+    const bool is_fat  = (MP->FST == FSType::FS_FATFS);
     bool exists = false;
     SkyExt4Stat st;
     _memset(&st, 0, sizeof(st));
+    SkyFatStat fst;
+    _memset(&fst, 0, sizeof(fst));
+    SkyExt4Stat pst;
+    _memset(&pst, 0, sizeof(pst));
+    SkyFatStat pfst;
+    _memset(&pfst, 0, sizeof(pfst));
 
-    if (ext4) {
+    uint32_t want;
+    switch (flags & 3) {
+        case O_WRONLY: want = SKY_PERM_W; break;
+        case O_RDWR:   want = SKY_PERM_R | SKY_PERM_W; break;
+        default:       want = SKY_PERM_R; break;
+    }
+
+    if (is_ext4) {
         int32_t sr = fops_stat(kpath, &st);
         exists = (sr == 0);
         if (exists) {
             /* 已存在: 按访问模式判 R/W。O_PATH 走 O_RDONLY 语义。 */
-            uint32_t want;
-            switch (flags & 3) {
-                case O_WRONLY: want = SKY_PERM_W; break;
-                case O_RDWR:   want = SKY_PERM_R | SKY_PERM_W; break;
-                default:       want = SKY_PERM_R; break;
-            }
             if (!SkyPermCheckFile(cred, st.mode, st.uid, st.gid, want)) {
                 kfree(kpath);
                 return -EACCES;
@@ -502,13 +538,37 @@ uint64_t sys_fopen(uint64_t path, uint64_t flags, GENERATE_IGN4()) {
             /* 新建: 父目录需 W|X; 授权失败不分配 fd、不泄露句柄。 */
             char parent[PATH_MAX];
             fops_parent_dir(kpath, parent, sizeof(parent));
-            SkyExt4Stat pst;
             int32_t pr = fops_stat(parent, &pst);
             if (pr != 0) {
                 kfree(kpath);
                 return (uint64_t)(int64_t)pr;
             }
             if (!SkyPermCheckFile(cred, pst.mode, pst.uid, pst.gid,
+                                  SKY_PERM_W | SKY_PERM_X)) {
+                kfree(kpath);
+                return -EACCES;
+            }
+        }
+    } else if (is_fat) {
+        int32_t sr = fops_fat_stat(kpath, &fst);
+        exists = (sr == 0);
+        if (exists) {
+            if (!SkyPermCheckFile(cred, fst.mode, fst.uid, fst.gid, want)) {
+                kfree(kpath);
+                return -EACCES;
+            }
+        } else if (!(flags & O_CREAT)) {
+            kfree(kpath);
+            return (uint64_t)(int64_t)sr;
+        } else {
+            char parent[PATH_MAX];
+            fops_parent_dir(kpath, parent, sizeof(parent));
+            int32_t pr = fops_fat_stat(parent, &pfst);
+            if (pr != 0) {
+                kfree(kpath);
+                return (uint64_t)(int64_t)pr;
+            }
+            if (!SkyPermCheckFile(cred, pfst.mode, pfst.uid, pfst.gid,
                                   SKY_PERM_W | SKY_PERM_X)) {
                 kfree(kpath);
                 return -EACCES;
@@ -563,11 +623,13 @@ uint64_t sys_fopen(uint64_t path, uint64_t flags, GENERATE_IGN4()) {
         return -ENOMEM;
     }
 
-    if (ext4 && !exists) {
-        /* 新文件: 属主 = fsuid/fsgid; mode = 0666 & ~umask。
-           元数据写入失败为 best-effort: 句柄已建立, 不回滚已创建的 inode
-           (见 Agent 4 报告"已知边界")。 */
-        ext4_chown(kpath, cred->fsuid, cred->fsgid);
+    if (is_ext4 && !exists) {
+        /* 新文件: 属主 = fsuid; 父目录 setgid 时继承父目录属组, 否则 fsgid;
+           mode = 0666 & ~umask。元数据写入失败为 best-effort: 句柄已建立,
+           不回滚已创建的 inode。 */
+        uint32_t new_gid = cred->fsgid;
+        if (pst.mode & FOP_S_ISGID) new_gid = pst.gid;
+        ext4_chown(kpath, cred->fsuid, new_gid);
         ext4_chmod(kpath, SkyPermFileMode(0666u, umask));
     }
 
@@ -603,9 +665,9 @@ uint64_t sys_fclose(uint64_t fd,GENERATE_IGN5()){
  * sys_mkdir —— 固定 syscall 22（ABI: path, mode）
  * ------------------------------------------------------------
  * 目录创建（Setup 安装器用它建 /mp/system/ 下的目录树）。
- *   - 只支持 ext4 挂载：SAF/FAT 等实现返回 -ENOSYS（诚实语义，不假装成功）；
- *   - ext4_dir_mk() 对已存在的目录返回 EOK（幂等），所以调用方可以按路径
- *     逐段无脑 mkdir；
+ *   - 支持 ext4 与 FATFS 挂载；其它文件系统返回 -ENOSYS（诚实语义，不假装成功）；
+ *   - 父目录需 W|X 权限；ext4_dir_mk() 对已存在的目录返回 EOK（幂等），
+ *     所以调用方可以按路径逐段无脑 mkdir；
  *   - 返回 0 成功；负 errno（-ENOENT 无挂载点 / -ENOMEM / -EFAULT / -EIO…）。
  * 注意：lwext4 的目录创建走同一挂载点锁与事务，本函数不额外持锁。
  * ============================================================ */
@@ -631,7 +693,9 @@ uint64_t sys_mkdir(uint64_t path, uint64_t mode, GENERATE_IGN4()) {
         kfree(kpath);
         return -ENOENT;
     }
-    if (MP->FST != FSType::FS_EXT4) {
+    const bool is_ext4 = (MP->FST == FSType::FS_EXT4);
+    const bool is_fat  = (MP->FST == FSType::FS_FATFS);
+    if (!is_ext4 && !is_fat) {
         kfree(kpath);
         return -ENOSYS;
     }
@@ -643,24 +707,42 @@ uint64_t sys_mkdir(uint64_t path, uint64_t mode, GENERATE_IGN4()) {
        逐级授权为已知边界(见报告)。 */
     char parent[PATH_MAX];
     fops_parent_dir(kpath, parent, sizeof(parent));
-    SkyExt4Stat pst;
-    int32_t pr = fops_stat(parent, &pst);
-    if (pr == 0) {
-        if (!SkyPermCheckFile(cred, pst.mode, pst.uid, pst.gid,
-                              SKY_PERM_W | SKY_PERM_X)) {
+    bool existed = false;
+    bool parent_ok = false;
+    SkyExt4Stat pst, dst;
+    _memset(&pst, 0, sizeof(pst));
+    _memset(&dst, 0, sizeof(dst));
+    SkyFatStat pfst, dfst;
+    _memset(&pfst, 0, sizeof(pfst));
+    _memset(&dfst, 0, sizeof(dfst));
+    if (is_ext4) {
+        int32_t pr = fops_stat(parent, &pst);
+        parent_ok = (pr == 0);
+        if (parent_ok && !SkyPermCheckFile(cred, pst.mode, pst.uid, pst.gid,
+                                           SKY_PERM_W | SKY_PERM_X)) {
             kfree(kpath);
             return -EACCES;
         }
+        existed = (fops_stat(kpath, &dst) == 0);
+    } else {
+        int32_t pr = fops_fat_stat(parent, &pfst);
+        parent_ok = (pr == 0);
+        if (parent_ok && !SkyPermCheckFile(cred, pfst.mode, pfst.uid, pfst.gid,
+                                           SKY_PERM_W | SKY_PERM_X)) {
+            kfree(kpath);
+            return -EACCES;
+        }
+        existed = (fops_fat_stat(kpath, &dfst) == 0);
     }
 
     /* 目录已存在时 core 幂等返回 EOK; 不覆盖既有属主/mode。 */
-    SkyExt4Stat dst;
-    bool existed = (fops_stat(kpath, &dst) == 0);
-
-    int32_t r = ext4_dir_mk(kpath);
-    if (r == 0 && !existed) {
-        /* 新目录: 属主=fsuid/fsgid, mode = mode & ~umask & 0777。 */
-        ext4_chown(kpath, cred->fsuid, cred->fsgid);
+    int32_t r = is_ext4 ? ext4_dir_mk(kpath) : fatfs_dir_mk(kpath);
+    if (r == 0 && !existed && is_ext4) {
+        /* 新目录: 属主=fsuid; 父目录存在且 setgid 时继承父属组;
+           mode = mode & ~umask & 0777。 */
+        uint32_t new_gid = cred->fsgid;
+        if (parent_ok && (pst.mode & FOP_S_ISGID)) new_gid = pst.gid;
+        ext4_chown(kpath, cred->fsuid, new_gid);
         ext4_chmod(kpath, SkyPermDirMode((uint32_t)mode, umask));
     }
     kfree(kpath);

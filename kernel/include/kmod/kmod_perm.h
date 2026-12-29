@@ -79,21 +79,23 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 /* 预定义域掩码（编译期常量）                                          */
 /* ------------------------------------------------------------------ */
-/* 原生非信任桌面应用：文件/内存/自省派生/IPC/基础网络/输入输出/时钟随机自省 */
+/* 原生非信任桌面应用：文件/内存/自省派生/IPC/基础网络/输入输出/时钟随机自省。
+ * 不授予身份凭据变更（PROC_SET_CRED）：凭据切换只属于信任/根上下文。 */
 #define VPERM_NATIVE_USER_MASK \
     (VPERM_FS_READ | VPERM_FS_WRITE | VPERM_FS_CREATE | VPERM_FS_DELETE | \
      VPERM_FS_META | VPERM_FS_ENUM | \
      VPERM_MEM_ALLOC | VPERM_MEM_MAP | VPERM_MEM_DEVMAP | \
      VPERM_PROC_SELF_INFO | VPERM_PROC_FORK | VPERM_PROC_LOAD_EXEC | \
-     VPERM_PROC_SELF_EXIT | VPERM_PROC_SET_CRED | \
+     VPERM_PROC_SELF_EXIT | \
      VPERM_IPC_PIPE | VPERM_IPC_SHM | VPERM_IPC_SIGNAL | \
      VPERM_NET_CONNECT | VPERM_NET_IO | \
      VPERM_DEV_CONSOLE | VPERM_DEV_INPUT | VPERM_DEV_INFO | \
      VPERM_GOV_MOD_QUERY | VPERM_SYS_CLOCK | VPERM_SYS_RANDOM | VPERM_SYS_DEBUG)
 
-/* 原生信任进程：在 USER 之上追加他进程信号/设备 ioctl/eco 切换/调度控制/监听 */
+/* 原生信任进程：在 USER 之上追加凭据变更/他进程信号/设备 ioctl/eco 切换/调度控制/监听 */
 #define VPERM_NATIVE_TRUSTED_MASK \
-    (VPERM_NATIVE_USER_MASK | VPERM_DEV_IOCTL | VPERM_PROC_KILL_OTHER | \
+    (VPERM_NATIVE_USER_MASK | VPERM_PROC_SET_CRED | VPERM_DEV_IOCTL | \
+     VPERM_PROC_KILL_OTHER | \
      VPERM_PROC_CTRL_OTHER | VPERM_PROC_SWITCH_ECO | VPERM_GOV_SCHED_CTL | \
      VPERM_NET_LISTEN)
 

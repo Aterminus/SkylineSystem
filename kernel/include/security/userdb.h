@@ -23,6 +23,10 @@ extern "C" {
 #define SKY_USERDB_MAX_GROUPS   16u
 #define SKY_SESSION_MAX         16u
 
+/* 登录失败锁定策略：同一用户名连续失败 N 次后锁定 T 毫秒；成功清零。 */
+#define SKY_USERDB_LOCK_MAX_FAIL  5u
+#define SKY_USERDB_LOCK_MS        60000u
+
 /* 按名字（name 非 NULL）或按 uid（name 为 NULL、uid 给出）查用户。
  * 找到填 out（cap 必须 ≥ sizeof(sky_user_info_t)），返回 0；
  * 未找到返回 -ENOENT；容量不足返回 -EINVAL。 */
@@ -52,6 +56,15 @@ int32_t SkySessionInfo(uint32_t index, sky_session_info_t *out, uint32_t cap);
 
 /* 会话表项数（诊断/自省用）。 */
 uint32_t SkySessionCount(void);
+
+#ifdef __KERNEL_TEST_HOST__
+/* 宿主测试钩子：导出账户盐与散列摘要（不落明文），供校验散列方案。 */
+int32_t SkyUserDbGetCredentialForTest(const char *name,
+                                     uint8_t out_salt[16], uint8_t out_hash[32]);
+/* 宿主测试钩子：注入可控时钟（返回毫秒）；复位失败计数与锁定状态。 */
+void SkyLoginSetClockForTest(uint64_t (*fn)(void));
+void SkyLoginResetLockoutForTest(void);
+#endif
 
 #ifdef __cplusplus
 }

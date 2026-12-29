@@ -62,7 +62,23 @@ void SkyCredCopy(sky_cred_t *dst, const sky_cred_t *src)
 
 int32_t SkyCredIsRoot(const sky_cred_t *c)
 {
-    return (c && c->euid == 0u) ? 1 : 0;
+    if (!c) return 0;
+    /* NOROOT 已剥离特权：uid 0 不再按 root 判定。 */
+    if ((c->securebits & SECBIT_NOROOT) != 0u) return 0;
+    return c->euid == 0u ? 1 : 0;
+}
+
+/* 降权 fixup：euid/egid 由 0 变为非 0 时，若无 NO_SETUID_FIXUP 且未 KEEP_CAPS，
+ * 把 saved set uid/gid 收到新的有效身份（杜绝切回 0）。 */
+static void uid_fixup(sky_cred_t *c, uint32_t old_euid)
+{
+    if ((c->securebits & (SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS)) != 0u) return;
+    if (old_euid == 0u && c->euid != 0u) c->suid = c->euid;
+}
+static void gid_fixup(sky_cred_t *c, uint32_t old_egid)
+{
+    if ((c->securebits & (SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS)) != 0u) return;
+    if (old_egid == 0u && c->egid != 0u) c->sgid = c->egid;
 }
 
 int32_t SkyCredInGroup(const sky_cred_t *c, uint32_t gid)
@@ -82,12 +98,17 @@ int32_t SkyCredSetUid(sky_cred_t *c, uint32_t uid)
 {
     if (!c) return -EINVAL;
     if (SkyCredIsRoot(c)) {
-        c->uid = c->euid = c->suid = c->fsuid = uid;
+        uint32_t old = c->euid;
+        int keep_saved = (c->securebits & (SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS)) != 0u;
+        c->uid = c->euid = c->fsuid = uid;
+        if (!keep_saved) c->suid = uid;
+        uid_fixup(c, old);
         return 0;
     }
     /* 非 root：只能在 real/effective/saved 三者之间切换。 */
     if (uid == c->uid || uid == c->euid || uid == c->suid) {
         c->euid = uid;
+        c->fsuid = uid;   /* fsuid 跟随 euid */
         return 0;
     }
     return -EPERM;
@@ -96,12 +117,17 @@ int32_t SkyCredSetUid(sky_cred_t *c, uint32_t uid)
 int32_t SkyCredSetGid(sky_cred_t *c, uint32_t gid)
 {
     if (!c) return -EINVAL;
-    if (c->egid == 0u) {
-        c->gid = c->egid = c->sgid = c->fsgid = gid;
+    if (SkyCredIsRoot(c)) {
+        uint32_t old = c->egid;
+        int keep_saved = (c->securebits & (SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS)) != 0u;
+        c->gid = c->egid = c->fsgid = gid;
+        if (!keep_saved) c->sgid = gid;
+        gid_fixup(c, old);
         return 0;
     }
     if (gid == c->gid || gid == c->egid || gid == c->sgid) {
         c->egid = gid;
+        c->fsgid = gid;   /* fsgid 跟随 egid */
         return 0;
     }
     return -EPERM;
@@ -113,10 +139,12 @@ int32_t SkyCredSetReUid(sky_cred_t *c, uint32_t ruid, uint32_t euid)
     uint32_t nru = (ruid == SKY_INVALID_ID) ? c->uid : ruid;
     uint32_t neu = (euid == SKY_INVALID_ID) ? c->euid : euid;
     if (SkyCredIsRoot(c)) {
+        uint32_t old = c->euid;
         c->uid = nru;
         c->euid = neu;
         c->suid = neu;        /* saved set follows effective */
         c->fsuid = neu;
+        uid_fixup(c, old);
         return 0;
     }
     /* 非 root：新值必须落在当前 r/e/s 集合内。 */
@@ -128,6 +156,7 @@ int32_t SkyCredSetReUid(sky_cred_t *c, uint32_t ruid, uint32_t euid)
     c->uid = nru;
     c->euid = neu;
     c->suid = c->euid;
+    c->fsuid = neu;
     return 0;
 }
 
@@ -136,11 +165,13 @@ int32_t SkyCredSetReGid(sky_cred_t *c, uint32_t rgid, uint32_t egid)
     if (!c) return -EINVAL;
     uint32_t nrg = (rgid == SKY_INVALID_ID) ? c->gid : rgid;
     uint32_t neg = (egid == SKY_INVALID_ID) ? c->egid : egid;
-    if (c->egid == 0u) {
+    if (SkyCredIsRoot(c)) {
+        uint32_t old = c->egid;
         c->gid = nrg;
         c->egid = neg;
         c->sgid = neg;
         c->fsgid = neg;
+        gid_fixup(c, old);
         return 0;
     }
     int32_t ok_rg = (rgid == SKY_INVALID_ID) ||
@@ -151,6 +182,7 @@ int32_t SkyCredSetReGid(sky_cred_t *c, uint32_t rgid, uint32_t egid)
     c->gid = nrg;
     c->egid = neg;
     c->sgid = c->egid;
+    c->fsgid = neg;
     return 0;
 }
 
@@ -183,7 +215,7 @@ int32_t SkyCredSetResGid(sky_cred_t *c, uint32_t rgid, uint32_t egid, uint32_t s
     uint32_t nr = (rgid == SKY_INVALID_ID) ? c->gid : rgid;
     uint32_t ne = (egid == SKY_INVALID_ID) ? c->egid : egid;
     uint32_t ns = (sgid == SKY_INVALID_ID) ? c->sgid : sgid;
-    if (c->egid == 0u) {
+    if (SkyCredIsRoot(c)) {
         c->gid = nr; c->egid = ne; c->sgid = ns;
         c->fsgid = ne;
         return 0;
@@ -216,7 +248,7 @@ uint32_t SkyCredSetFsgid(sky_cred_t *c, uint32_t fsgid)
 {
     if (!c) return 0u;
     uint32_t old = c->fsgid;
-    if (c->egid == 0u) {
+    if (SkyCredIsRoot(c)) {
         c->fsgid = fsgid;
     } else if (fsgid == c->gid || fsgid == c->egid || fsgid == c->sgid) {
         c->fsgid = fsgid;
@@ -238,9 +270,52 @@ int32_t SkyCredSetGroups(sky_cred_t *c, uint32_t ngroups, const uint32_t *groups
 
 uint32_t SkyCredDetectSetX(uint32_t mode)
 {
-    /* 04000 setuid；02000 setgid。当前实现仅检测落位并记录到 securebits，
-       按属主库切换凭据的完整 apply 见报告已知边界。 */
+    /* 04000 setuid；02000 setgid。 */
     return (mode & 04000u) ? 1u : ((mode & 02000u) ? 1u : 0u);
+}
+
+int32_t SkyCredApplyExec(sky_cred_t *c, uint32_t file_mode, uint32_t file_uid,
+                         uint32_t file_gid, int nosuid)
+{
+    if (!c) return -EINVAL;
+    const uint32_t perm = file_mode & 0777u;
+    const int exec_ok = (perm & 0111u) != 0u;
+    if (!nosuid && exec_ok) {
+        if ((file_mode & 04000u) != 0u) {
+            c->euid = file_uid;
+            c->suid = file_uid;
+            c->fsuid = file_uid;
+        } else {
+            c->suid = c->euid;   /* 普通 exec：saved set 跟随有效身份 */
+        }
+        if ((file_mode & 02000u) != 0u) {
+            c->egid = file_gid;
+            c->sgid = file_gid;
+            c->fsgid = file_gid;
+        } else {
+            c->sgid = c->egid;
+        }
+    } else {
+        /* nosuid 或无可执行位：忽略 setx 位，saved 跟随有效身份。 */
+        c->suid = c->euid;
+        c->sgid = c->egid;
+    }
+    return 0;
+}
+
+int32_t SkyCredSetSecurebits(sky_cred_t *c, uint32_t bits)
+{
+    if (!c) return -EINVAL;
+    if (c->euid != 0u) return -EPERM;   /* 设置本身要求真实 root（不被 NOROOT 豁免） */
+    /* 已锁定的位强制保持置位，不可清除；锁定位同时钉住对应标志位。 */
+    const uint32_t locked = c->securebits &
+        (SECBIT_NOROOT_LOCKED | SECBIT_NO_SETUID_FIXUP_LOCKED | SECBIT_KEEP_CAPS_LOCKED);
+    uint32_t eff = bits | locked;
+    if ((eff & SECBIT_NOROOT_LOCKED) != 0u)          eff |= SECBIT_NOROOT;
+    if ((eff & SECBIT_NO_SETUID_FIXUP_LOCKED) != 0u) eff |= SECBIT_NO_SETUID_FIXUP;
+    if ((eff & SECBIT_KEEP_CAPS_LOCKED) != 0u)       eff |= SECBIT_KEEP_CAPS;
+    c->securebits = eff;
+    return 0;
 }
 
 /* ---- 当前进程上下文 ---- */

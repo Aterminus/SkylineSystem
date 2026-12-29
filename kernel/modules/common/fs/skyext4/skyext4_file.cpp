@@ -165,6 +165,9 @@ int skyext4_open(SkyExt4File *f, const char *path, int flags)
     SkyInode in;
     sf_memset(&in, 0, sizeof(in));
     in.mode = (uint16_t)(S_IFREG | 0644);
+    in.uid = 0;
+    /* setgid 目录：新建文件继承父目录属组（文件不继承 setgid 位）。 */
+    in.gid = (parent_in.mode & S_ISGID) ? parent_in.gid : 0u;
     in.links = 1;
     in.flags = EXT4_EXTENTS_FL;
     in.size = 0;

@@ -29,6 +29,11 @@
 #include <graphic/kbdshare.h>
 #include <base/font/ttf/ttf.h>
 #include <base/prof.h>
+#include "../desktop/include/sky_cred_abi.h"
+
+/* Settings -> desktop 私有命令：注销当前会话并回到登录门禁（与 desktop 端
+   SKY_CMD_LOGOUT 对齐；lib 协议号只到 5，6 为本地约定）。 */
+#define SKY_CMD_LOGOUT 6u
 
 #define SET_THEME_MAX   64
 #define SET_NAME_MAX    64
@@ -59,6 +64,23 @@ static char g_status[192];
 static int  g_status_kind = 0;         /* 0=info 1=ok 2=warn */
 static bool g_quit = false;
 static volatile uint64_t *g_q = nullptr;
+
+/* ---- 用户与账户页状态 ---------------------------------------------------- */
+#define SET_ACC_MAX   8
+#define SET_SESS_MAX  16
+static int  g_tab = 0;            /* 0=外观  1=账户 */
+struct SetAccount { char name[32]; uint32_t uid, gid; };
+static SetAccount g_accs[SET_ACC_MAX];
+static int  g_accCount = 0;
+static char g_curName[32] = "root";
+static uint32_t g_curUid = 0, g_curGid = 0, g_curEuid = 0;
+static uint32_t g_curGroups[SET_ACC_MAX];
+static int  g_curNgroups = 0;
+struct SetSession { uint32_t sid, uid, gid, pid; char name[32]; char tty[32]; };
+static SetSession g_sess[SET_SESS_MAX];
+static int  g_sessCount = 0;
+static int32_t g_btnX = 0, g_btnY = 0, g_btnW = 0, g_btnH = 0;
+static int32_t g_tabX0 = 0, g_tabX1 = 0, g_tabY = 0, g_tabW = 72, g_tabH = 22;
 
 /* ---- 小工具 ------------------------------------------------------------- */
 static void str_copy_bounded(char *dst, size_t cap, const char *src)
@@ -292,6 +314,50 @@ static bool write_selected_theme(const char *name, const char *path)
     return ok;
 }
 
+/* ---- 用户与账户：当前身份 / 内置用户 / 活动会话 --------------------------- */
+static void refresh_accounts(void)
+{
+    g_curUid  = sky_cred_getuid();
+    g_curEuid = sky_cred_geteuid();
+    g_curGid  = sky_cred_getgid();
+
+    sky_user_info_t usr;
+    if (sky_cred_userdb_lookup(nullptr, g_curUid, &usr) == 0) {
+        str_copy_bounded(g_curName, sizeof(g_curName), usr.name);
+        g_curNgroups = (int)usr.ngroups;
+        for (int i = 0; i < g_curNgroups && i < SET_ACC_MAX; i++)
+            g_curGroups[i] = usr.groups[i];
+    } else {
+        snprintf(g_curName, sizeof(g_curName), "uid%u", g_curUid);
+        g_curNgroups = 0;
+    }
+
+    g_accCount = 0;
+    static const char *kBuiltins[] = { "root", "sky", "guest" };
+    for (size_t i = 0; i < sizeof(kBuiltins) / sizeof(kBuiltins[0]); i++) {
+        if (g_accCount >= SET_ACC_MAX) break;
+        if (sky_cred_userdb_lookup(kBuiltins[i], SKY_INVALID_ID, &usr) == 0) {
+            str_copy_bounded(g_accs[g_accCount].name,
+                             sizeof(g_accs[g_accCount].name), usr.name);
+            g_accs[g_accCount].uid = usr.uid;
+            g_accs[g_accCount].gid = usr.gid;
+            g_accCount++;
+        }
+    }
+
+    g_sessCount = 0;
+    for (uint32_t i = 0; i < SET_SESS_MAX; i++) {
+        if (g_sessCount >= SET_SESS_MAX) break;
+        sky_session_info_t s;
+        if (sky_cred_session_info(i, &s) == 0 && s.active) {
+            SetSession *d = &g_sess[g_sessCount++];
+            d->sid = s.sid; d->uid = s.uid; d->gid = s.gid; d->pid = s.pid;
+            str_copy_bounded(d->name, sizeof(d->name), s.name);
+            str_copy_bounded(d->tty, sizeof(d->tty), s.tty_name);
+        }
+    }
+}
+
 /* ---- WM 命令邮箱 -------------------------------------------------------- */
 static void send_cmd(uint64_t cmd, const char *arg)
 {
@@ -326,6 +392,72 @@ static void apply_selected_theme(void)
         set_status(1, "Applied: %s  (Requested: %s)", name, path);
     else
         set_status(2, "Sent LOAD_LUA, but failed to write %s", SET_SELECTED_FILE);
+}
+
+/* 注销当前会话并通知 desktop 回到登录门禁（锁定 / 切换用户共用）。 */
+static void act_logout(void)
+{
+    send_cmd(SKY_CMD_LOGOUT, "switch");
+    set_status(1, "已请求注销当前会话并返回登录界面");
+}
+
+/* 账户页绘制（当前身份 / 内置用户 / 活动会话 / 注销按钮）。 */
+static void render_accounts(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
+                            uint32_t contentW, uint32_t contentH)
+{
+    const uint32_t INK    = 0xFFE9E9EFu;
+    const uint32_t DIM    = 0xFF9AA0A8u;
+    const uint32_t ACCENT = 0xFF60CDFFu;
+    const int32_t PAD = 16;
+    char line[SET_LINE_MAX];
+    int32_t y = lineH + 16;
+
+    snprintf(line, sizeof(line), "当前用户: %s  (uid %u, gid %u)",
+             g_curName, g_curUid, g_curGid);
+    draw_text_fit(cb, font, PAD, y, line, INK, contentW - 2u * PAD);
+    y += lineH;
+
+    char grp[64]; grp[0] = '\0';
+    int gn = 0;
+    for (int i = 0; i < g_curNgroups; i++)
+        gn += snprintf(grp + gn, sizeof(grp) - gn, "%u ", g_curGroups[i]);
+    snprintf(line, sizeof(line), "用户组: %s", grp[0] ? grp : "(无)");
+    draw_text_fit(cb, font, PAD, y, line, DIM, contentW - 2u * PAD);
+    y += lineH + 8;
+
+    TTF_DrawText(cb, font, PAD, y, "用户", DIM);
+    y += lineH;
+    for (int i = 0; i < g_accCount; i++) {
+        snprintf(line, sizeof(line), "%s  (uid %u, gid %u)",
+                 g_accs[i].name, g_accs[i].uid, g_accs[i].gid);
+        draw_text_fit(cb, font, PAD + 8, y, line, INK, contentW - 2u * PAD);
+        y += lineH;
+    }
+    y += 8;
+
+    TTF_DrawText(cb, font, PAD, y, "活动会话", DIM);
+    y += lineH;
+    if (g_sessCount == 0)
+        draw_text_fit(cb, font, PAD + 8, y, "(无活动会话)", DIM,
+                      contentW - 2u * PAD);
+    for (int i = 0; i < g_sessCount; i++) {
+        snprintf(line, sizeof(line), "#%u %s  uid %u  pid %u  %s",
+                 g_sess[i].sid, g_sess[i].name, g_sess[i].uid,
+                 g_sess[i].pid, g_sess[i].tty);
+        draw_text_fit(cb, font, PAD + 8, y, line, INK, contentW - 2u * PAD);
+        y += lineH;
+    }
+
+    /* 注销 / 切换用户 按钮（命中矩形供鼠标处理） */
+    g_btnX = PAD;
+    g_btnY = (int32_t)contentH - lineH - 22;
+    g_btnW = 168;
+    g_btnH = 30;
+    BasicDraw bd(cb);
+    bd.DrawRoundedRect(g_btnX, g_btnY, g_btnW, g_btnH, 7, ACCENT, true);
+    if (font)
+        TTF_DrawText(cb, font, g_btnX + 16, g_btnY + 6, "注销 / 切换用户",
+                     0xFF101014u);
 }
 
 /* ---- 布局 + 滚动条几何 -------------------------------------------------- */
@@ -450,9 +582,22 @@ static void render(FrameBuffer *cb, TTF_Font *font, int32_t lineH,
 
     DrawFillRect(cb, 0, 0, contentW, contentH, PAPER);
 
-    /* 标题 */
+    /* 标题 + 右侧页签（外观 / 账户） */
     TTF_DrawText(cb, font, (int32_t)PAD, L.titleY, "Settings", ACCENT);
+    g_tabX1 = (int32_t)contentW - (int32_t)PAD - 8;
+    g_tabX0 = g_tabX1 - g_tabW - 8;
+    g_tabY  = (int32_t)L.titleY;
+    TTF_DrawText(cb, font, g_tabX0 + 10, g_tabY, "外观", g_tab == 0 ? ACCENT : DIM);
+    TTF_DrawText(cb, font, g_tabX1 + 10, g_tabY, "账户", g_tab == 1 ? ACCENT : DIM);
     DrawFillRect(cb, PAD, (uint64_t)L.sepY, contentW - 2u * PAD, 1u, SEP);
+
+    /* 账户页：当前身份 / 内置用户 / 活动会话 / 注销 */
+    if (g_tab == 1) {
+        render_accounts(cb, font, lineH, contentW, contentH);
+        if (g_q)
+            __atomic_add_fetch(&g_q[SKYWIN_PROTO_OUT_SEQ], 1u, __ATOMIC_RELEASE);
+        return;
+    }
 
     /* 当前已应用主题 */
     char line[SET_LINE_MAX];
@@ -659,6 +804,18 @@ static void set_drag_scroll(const SetLayout& L, int32_t lineH,
 /* 返回 true 表示需要重绘。Esc 在搜索词非空时先清搜索，再按一次退出。 */
 static bool handle_key(uint16_t key)
 {
+    /* 账户页：回车触发注销 / 切换用户，Tab 切回外观，Esc 退出。 */
+    if (g_tab == 1) {
+        switch (key) {
+        case '\n': case '\r': act_logout(); return true;
+        case 0x09: g_tab = 0; return true;
+
+        case 0x1B: g_quit = true; return false;
+        case KBD_KEY_UP: case KBD_KEY_DOWN: return true;
+        default: return false;
+        }
+    }
+
     /* 搜索框有内容（或鼠标点进搜索框）时，字母键先当输入，不再触发快捷键。 */
     const bool typing = g_searchTyping || g_query[0] != '\0';
 
@@ -695,6 +852,10 @@ static bool handle_key(uint16_t key)
         return true;
     case KBD_KEY_END:
         if (g_filt_count > 0) g_sel = g_filt_count - 1;
+        return true;
+    case 0x09:
+        g_tab = 1;
+        refresh_accounts();
         return true;
     case '\n':
     case '\r':
@@ -781,6 +942,7 @@ int main()
     /* 初始化数据：当前主题 -> 主题列表（预选当前项）。 */
     load_current_theme();
     load_theme_list();
+    refresh_accounts();
 
     render(&cb, font, lineH, contentW, contentH);
     /* 就绪屏障：初始画面已绘好，WM 可挂载窗口。 */
@@ -850,6 +1012,22 @@ int main()
                 }
 
                 if (press) {
+                    bool handled = false;
+                    if (mmy >= g_tabY && mmy < g_tabY + g_tabH) {
+                        if (mmx >= g_tabX0 && mmx < g_tabX0 + g_tabW) {
+                            g_tab = 0; changed = true; handled = true;
+                        } else if (mmx >= g_tabX1 && mmx < g_tabX1 + g_tabW) {
+                            g_tab = 1; refresh_accounts(); changed = true;
+                            handled = true;
+                        }
+                    } else if (g_tab == 1 && mmx >= g_btnX &&
+                               mmx < g_btnX + g_btnW && mmy >= g_btnY &&
+                               mmy < g_btnY + g_btnH) {
+                        act_logout();
+                        changed = true;
+                        handled = true;
+                    }
+                    if (!handled) {
                     const int32_t sx = L.pad;
                     const int32_t sy = L.searchY;
                     const int32_t sw = (int32_t)contentW - 2 * L.pad;
@@ -906,6 +1084,7 @@ int main()
                                 }
                             }
                         }
+                    }
                     }
                 } else if (left && scrollDrag) {
                     set_drag_scroll(L, lineH, contentW, mmy, scrollGrab);

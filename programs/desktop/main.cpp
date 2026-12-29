@@ -11,6 +11,11 @@
 #include "sky_style.h"
 #include "sky_policy.h"
 #include "lua_glue.h"
+#include <sky_cred_abi.h>
+
+/* Settings -> desktop 私有命令：注销当前会话并回到登录门禁（lib 协议号只到 5，
+   6 为本外壳与 Settings 之间的本地约定，不进 lib ABI）。 */
+#define SKY_CMD_LOGOUT 6u
 #include <graphic/flanterm.h>
 #include <graphic/kbdshare.h>
 #include <stdlib.h>
@@ -240,15 +245,15 @@ struct TBRect {
 #define SKY_START_BTN_W    46
 #define SKY_START_MENU_X   10
 #define SKY_START_MENU_W  300
-#define SKY_START_MENU_H  410
+#define SKY_START_MENU_H  440
 #define SKY_START_ITEM_H   34
 #define SKY_START_ITEM_TOP 92
-#define SKY_START_ITEMS     8
+#define SKY_START_ITEMS     10
 
 /* 药丸区从开始按钮右侧开始；所有调用点（绘制 + 命中测试）共用这个宏，
    不会出现"画在 A 处、点在 B 处"的漂移。 */
 #define TB_LEFT_MARGIN  (SKY_START_BTN_X + SKY_START_BTN_W + TB_GAP)
-#define SKY_TRAY_RESERVE 164
+#define SKY_TRAY_RESERVE 216
 
 struct StartItem {
     const char* label;
@@ -270,6 +275,8 @@ static const StartItem kStartItems[SKY_START_ITEMS] = {
     {"GCC Toolchain",     "GCC Toolchain", nullptr,        600u, 360u, 0xFF0F0F12u,120u, 80u, 3},
     {"Console",           nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 1},
     {"About...",          nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 2},
+    {"锁定",              nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 4},
+    {"切换用户",          nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 5},
 };
 
 /* 文件级状态：desktop 是单进程，任务栏绘制（文件级函数）与主循环共用。 */
@@ -281,6 +288,76 @@ static int32_t    g_startX = 0, g_startY = 0;
 static Window     g_startWin;                 /* 全局零初始化 */
 static CompLayer* g_startLayer   = nullptr;
 static uint32_t*  g_startSurf    = nullptr;
+
+/* ---- 多用户 / 登录会话状态（门禁交互逻辑在 main 内的 lambda） ------------ */
+struct SkyAccount { char name[32]; uint32_t uid, gid; };
+static SkyAccount g_accounts[8];
+static int        g_accountCount = 0;
+static bool       g_loginOpen    = false;
+static bool       g_loginBoot    = true;   /* true=首启门禁, false=锁屏/切换 */
+static int        g_loginSel      = 0;      /* 选中的账户行 */
+static int        g_loginField   = 0;      /* 0=用户名 1=密码 */
+static char       g_loginUser[32];
+static char       g_loginPass[32];
+static char       g_loginErr[96];
+static char       g_curName[32]  = "root";
+static uint32_t   g_curUid = 0, g_curGid = 0, g_curSid = 0;
+static Window     g_loginWin;
+static CompLayer* g_loginLayer = nullptr;
+static uint32_t*  g_loginSurf  = nullptr;
+static bool       g_requestLogout = false;   /* 菜单/客户端请求注销 */
+static bool       g_forceDirty     = false;   /* 门禁变化需要整屏重组 */
+
+/* 定长串拷贝（本地，避免依赖 libc strlcpy）。 */
+static void sky_str_copy(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        for (; i + 1u < cap && src[i]; i++) dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+/* 刷新当前进程身份快照（uid/gid/会话/用户名）。 */
+static void cred_current_refresh(void)
+{
+    g_curUid = sky_cred_getuid();
+    g_curGid = sky_cred_getgid();
+    sky_session_info_t sess;
+    if (sky_cred_session_info(SKY_SESSION_CURRENT, &sess) == 0) {
+        g_curSid = sess.sid;
+        sky_str_copy(g_curName, sizeof(g_curName), sess.name);
+    } else {
+        sky_user_info_t usr;
+        if (sky_cred_userdb_lookup(nullptr, g_curUid, &usr) == 0)
+            sky_str_copy(g_curName, sizeof(g_curName), usr.name);
+        else
+            snprintf(g_curName, sizeof(g_curName), "uid%u", g_curUid);
+    }
+}
+
+/* 拉取内置账户列表（root/sky/guest）；全部失败时回退只显示 root。 */
+static void cred_load_accounts(void)
+{
+    g_accountCount = 0;
+    static const char *kBuiltins[] = { "root", "sky", "guest" };
+    for (size_t i = 0; i < sizeof(kBuiltins) / sizeof(kBuiltins[0]); i++) {
+        if (g_accountCount >= (int)(sizeof(g_accounts) / sizeof(g_accounts[0])))
+            break;
+        sky_user_info_t usr;
+        if (sky_cred_userdb_lookup(kBuiltins[i], SKY_INVALID_ID, &usr) == 0) {
+            SkyAccount *a = &g_accounts[g_accountCount++];
+            sky_str_copy(a->name, sizeof(a->name), usr.name);
+            a->uid = usr.uid; a->gid = usr.gid;
+        }
+    }
+    if (g_accountCount == 0) {
+        sky_str_copy(g_accounts[0].name, sizeof(g_accounts[0].name), "root");
+        g_accounts[0].uid = 0; g_accounts[0].gid = 0;
+        g_accountCount = 1;
+    }
+}
 
 /* 开始菜单的锚点由外壳策略决定：Windows 任务栏在底部 -> 菜单从开始按钮上方
    弹出；macOS 菜单栏在顶部 -> 菜单从 "Skyline" 菜单项下方展开。 */
@@ -683,8 +760,16 @@ static void wm_draw_windows_taskbar(uint32_t* wall, const uint32_t* cleanBar,
         const int32_t sepX = right - cw - 18;
         DrawFillRect(&lb, sepX, (uint32_t)(cy - 9), 1, 18, 0xFF3A3A44u);
 
+        /* 当前用户（名称 + uid，来自 getuid/geteuid 后的身份快照） */
+        char userLabel[48];
+        snprintf(userLabel, sizeof(userLabel), "%s (%u)", g_curName, g_curUid);
+        const int32_t userW = (int32_t)strlen(userLabel) * 9;
+        if (tf)
+            TTF_DrawText(&lb, tf, sepX - userW - 12, cy - 9, userLabel,
+                         SKYRGB_TRAY_INK);
+
         /* 网络：四根递增信号条 */
-        const int32_t nx = sepX - 26;
+        const int32_t nx = sepX - userW - 30;
         for (int b = 0; b < 4; b++) {
             const int32_t bh = 4 + b * 3;
             DrawFillRect(&lb, nx + b * 5, (uint32_t)(cy + 7 - bh), 3, (uint32_t)bh,
@@ -2516,6 +2601,11 @@ int main(){
             start_menu_repaint();
             return true;
         }
+        if (it->kind == 4 || it->kind == 5) {  /* 锁定 / 切换用户 */
+            start_menu_close();
+            g_requestLogout = true;
+            return true;
+        }
         /* 必须先关菜单再启动：关闭后 wm_refocus 走常规路径，
            raise_or_spawn 的 wm_focus_immediate 才能落到新窗口上。 */
         start_menu_close();
@@ -2552,6 +2642,230 @@ int main(){
                         0,0,0,0);
         }
         return true;
+    };
+
+    /* ================================================================== */
+    /* 登录门禁：首启 / 锁定 / 切换用户共用同一模态覆盖层。                    */
+    /* ================================================================== */
+    auto login_card_geom = [&](int32_t *cx, int32_t *cy, int32_t *cw, int32_t *ch) {
+        *cw = 400; *ch = 316;
+        *cx = (int32_t)scrW / 2 - *cw / 2;
+        *cy = (int32_t)scrH / 2 - *ch / 2;
+    };
+
+    auto login_paint = [&]() {
+        if (!g_loginSurf) return;
+        const int32_t W = (int32_t)scrW, H = (int32_t)scrH;
+        FrameBuffer fb;
+        fb.BaseAddress       = g_loginSurf;
+        fb.BufferSize        = (uint64_t)W * H * sizeof(uint32_t);
+        fb.Width = W; fb.PixelsPerScanLine = W; fb.Height = H;
+        memset(g_loginSurf, 0, (size_t)W * H * sizeof(uint32_t));
+        /* 半透明暗化桌面背景 */
+        for (uint32_t i = 0; i < (uint32_t)W * (uint32_t)H; i++)
+            g_loginSurf[i] = 0xC0101014u;
+
+        int32_t cx, cy, cw, ch; login_card_geom(&cx, &cy, &cw, &ch);
+        BasicDraw d(&fb);
+        d.DrawRoundedRect(cx, cy, cw, ch, 14, 0xFF1B1F27u, true);
+        d.DrawRoundedRect(cx, cy, cw, ch, 14, 0xFF4A5260u, false);
+
+        TTF_Font *f = console_font();
+        const uint32_t INK    = 0xFFE9E9EFu;
+        const uint32_t DIM    = 0xFF9AA0A8u;
+        const uint32_t ACCENT = 0xFF000000u | (g_sky_policy.accent_rgb & 0xFFFFFFu);
+        const uint32_t WARN   = 0xFFF06292u;
+
+        if (f) TTF_DrawText(&fb, f, cx + 24, cy + 20, "登录 SkylineSystem", ACCENT);
+
+        /* 内置账户行（单选） */
+        const int32_t rowY = cy + 60, rowH = 30;
+        for (int i = 0; i < g_accountCount; i++) {
+            const int32_t ry = rowY + i * rowH;
+            const bool sel = i == g_loginSel;
+            if (sel)
+                d.DrawRoundedRect(cx + 16, ry, cw - 32, 26, 6, 0xFF2B3644u, true);
+            d.DrawRoundedRect(cx + 28, ry + 8, 12, 12, 6,
+                              sel ? ACCENT : 0xFF7A8494u, true);
+            if (f) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "%s  (%u)", g_accounts[i].name,
+                         g_accounts[i].uid);
+                TTF_DrawText(&fb, f, cx + 52, ry + 4, buf,
+                             sel ? 0xFFFFFFFFu : INK);
+            }
+        }
+
+        /* 用户名 / 密码框 */
+        const int32_t boxX = cx + 24, boxW = cw - 48;
+        const int32_t uy = cy + 168, py = cy + 208, boxH = 32;
+        auto paint_field = [&](int field, int32_t y, const char *label,
+                               const char *val, bool secret) {
+            if (f) TTF_DrawText(&fb, f, boxX, y - 16, label, DIM);
+            const uint32_t border = g_loginField == field ? ACCENT : 0xFF3A3A42u;
+            d.DrawRoundedRect(boxX, y, boxW, boxH, 6, 0xFF1F1F23u, true);
+            d.DrawRoundedRect(boxX, y, boxW, boxH, 6, border, false);
+            if (f) {
+                char shown[32];
+                if (secret) {
+                    size_t n = strlen(val);
+                    for (size_t k = 0; k < n && k < 31; k++) shown[k] = '*';
+                    shown[n < 31 ? n : 31] = '\0';
+                } else {
+                    sky_str_copy(shown, sizeof(shown), val);
+                }
+                TTF_DrawText(&fb, f, boxX + 12, y + (boxH - 22) / 2,
+                             shown[0] ? shown : (field == 0 ? "用户名" : "密码"),
+                             shown[0] ? INK : DIM);
+            }
+        };
+        paint_field(0, uy, "用户名", g_loginUser, false);
+        paint_field(1, py, "密码",   g_loginPass, true);
+
+        /* 错误提示 */
+        if (g_loginErr[0] && f)
+            TTF_DrawText(&fb, f, boxX, cy + 250, g_loginErr, WARN);
+
+        /* 登录按钮 + 提示 */
+        d.DrawRoundedRect(cx + 24, cy + 282, 120, 30, 7, ACCENT, true);
+        if (f) TTF_DrawText(&fb, f, cx + 24 + 34, cy + 288, "登录", 0xFF101014u);
+        if (f) TTF_DrawText(&fb, f, cx + 160, cy + 288,
+                            "Enter 登录 · Esc 取消", DIM);
+    };
+
+    auto login_open = [&](bool boot) {
+        g_loginBoot = boot;
+        cred_load_accounts();
+        if (!g_loginSurf)
+            g_loginSurf = (uint32_t*)malloc((size_t)scrW * scrH * sizeof(uint32_t));
+        g_loginSel = 0; g_loginField = 0;
+        g_loginUser[0] = '\0'; g_loginPass[0] = '\0'; g_loginErr[0] = '\0';
+        if (g_loginSurf) {
+            g_loginWin.PosX = 0; g_loginWin.PosY = 0;
+            g_loginWin.SizeX = scrW; g_loginWin.SizeY = scrH;
+            g_loginWin.FrameStartX = 0; g_loginWin.FrameStartY = 0;
+            g_loginWin.FrameEndX = scrW; g_loginWin.FrameEndY = scrH;
+            g_loginWin.FbAddr = (uint64_t)(uintptr_t)g_loginSurf;
+            g_loginWin.HasAlpha = 1;
+            g_loginLayer = comp.RegisterWindowAuto(&g_loginWin);
+        }
+        g_loginOpen = true;
+        login_paint();
+        comp.ForceFullCompose();
+        wm_refocus();
+    };
+
+    auto login_close = [&]() {
+        g_loginOpen = false;
+        if (g_loginLayer) {
+            comp.UnregisterWindow(&g_loginWin);
+            g_loginLayer = nullptr;
+        }
+        comp.ForceFullCompose();
+        g_forceDirty = true;
+    };
+
+    auto login_submit = [&]() {
+        const char *user = g_loginUser[0] ? g_loginUser
+                                         : g_accounts[g_loginSel].name;
+        int rc = sky_cred_login(user, g_loginPass, "console");
+        if (rc >= 1) {
+            cred_current_refresh();
+            char m[96];
+            int n = snprintf(m, sizeof(m),
+                             "[desktop] login ok user=%s uid=%u sid=%d\n",
+                             g_curName, g_curUid, rc);
+            if (n > 0)
+                syscall(SYS_DBGSOUT, (uint64_t)(uintptr_t)m, (uint64_t)n,
+                        0, 0, 0, 0);
+            login_close();
+        } else {
+            switch (rc) {
+            case -SKY_EACCES:
+                sky_str_copy(g_loginErr, sizeof(g_loginErr), "密码错误"); break;
+            case -SKY_ENOENT:
+                sky_str_copy(g_loginErr, sizeof(g_loginErr), "用户不存在"); break;
+            case -SKY_EAGAIN:
+                sky_str_copy(g_loginErr, sizeof(g_loginErr), "会话已满，请稍后再试"); break;
+            case -SKY_EBUSY:
+                sky_str_copy(g_loginErr, sizeof(g_loginErr), "账户已锁定，请稍后再试"); break;
+            case -SKY_EPERM:
+                sky_str_copy(g_loginErr, sizeof(g_loginErr), "登录失败：权限不足"); break;
+            default:
+                snprintf(g_loginErr, sizeof(g_loginErr), "登录失败 (%d)", rc);
+            }
+            login_paint();
+            comp.ForceFullCompose();
+        }
+    };
+
+    auto login_handle_key = [&](uint16_t key) {
+        if (key == '\n' || key == '\r') { login_submit(); return; }
+        if (key == 0x1B) {               /* Esc：取消，停留在门禁 */
+            g_loginErr[0] = '\0';
+            login_paint(); comp.ForceFullCompose(); return;
+        }
+        if (key == KBD_KEY_UP) {
+            g_loginSel = (g_loginSel + g_accountCount - 1) % g_accountCount;
+            login_paint(); comp.ForceFullCompose(); return;
+        }
+        if (key == KBD_KEY_DOWN) {
+            g_loginSel = (g_loginSel + 1) % g_accountCount;
+            login_paint(); comp.ForceFullCompose(); return;
+        }
+        if (key == '\t' || key == KBD_KEY_LEFT || key == KBD_KEY_RIGHT) {
+            g_loginField ^= 1;
+            login_paint(); comp.ForceFullCompose(); return;
+        }
+        if (key == 0x08 || key == 0x7F) {
+            char *fld = g_loginField == 0 ? g_loginUser : g_loginPass;
+            size_t n = strlen(fld);
+            if (n > 0) fld[n - 1] = '\0';
+            login_paint(); comp.ForceFullCompose(); return;
+        }
+        if (key >= 0x20u && key < 0x7Fu) {
+            char *fld = g_loginField == 0 ? g_loginUser : g_loginPass;
+            size_t n = strlen(fld);
+            if (n + 1 < 32) {
+                char c = (char)key;
+                if (g_loginField == 0 && c >= 'A' && c <= 'Z')
+                    c = (char)(c - 'A' + 'a');
+                fld[n] = c; fld[n + 1] = '\0';
+            }
+            login_paint(); comp.ForceFullCompose();
+        }
+    };
+
+    auto login_press = [&](int32_t mx, int32_t my) {
+        int32_t cx, cy, cw, ch; login_card_geom(&cx, &cy, &cw, &ch);
+        const int32_t rowY = cy + 60, rowH = 30;
+        for (int i = 0; i < g_accountCount; i++) {
+            if (my >= rowY + i * rowH && my < rowY + i * rowH + 26) {
+                g_loginSel = i; login_paint(); comp.ForceFullCompose(); return;
+            }
+        }
+        const int32_t boxX = cx + 24, boxW = cw - 48;
+        const int32_t uy = cy + 168, py = cy + 208, boxH = 32;
+        if (mx >= boxX && mx < boxX + boxW && my >= uy && my < uy + boxH) {
+            g_loginField = 0; login_paint(); comp.ForceFullCompose(); return;
+        }
+        if (mx >= boxX && mx < boxX + boxW && my >= py && my < py + boxH) {
+            g_loginField = 1; login_paint(); comp.ForceFullCompose(); return;
+        }
+        if (mx >= cx + 24 && mx < cx + 144 && my >= cy + 282 && my < cy + 312)
+            login_submit();
+    };
+
+    /* 注销当前会话并回到登录门禁（锁定 / 切换用户共用）。 */
+    auto login_logout = [&]() {
+        int rc = sky_cred_logout(0);
+        cred_current_refresh();
+        char m[96];
+        int n = snprintf(m, sizeof(m), "[desktop] logout rc=%d uid=%u\n",
+                         rc, g_curUid);
+        if (n > 0)
+            syscall(SYS_DBGSOUT, (uint64_t)(uintptr_t)m, (uint64_t)n, 0, 0, 0, 0);
+        login_open(false);
     };
 
     bool wmForceFullCompose = false;
@@ -2632,6 +2946,11 @@ int main(){
 
     bool wmShortcutDirty = false;
 
+    /* 首启登录门禁：先刷新当前身份快照，再进入登录界面。
+       "desktop ready" 打点已在上游发出，无头冒烟不受门禁阻塞。 */
+    cred_current_refresh();
+    login_open(true);
+
     for(;;){
         /* take the newest available mouse snapshot (seqlock retry) */
         while (true) {
@@ -2671,6 +2990,14 @@ int main(){
             while (wmKbdCursor < kh) {
                 KbdEvent ke = wmKbd->ring[wmKbdCursor & (KBD_RING_CAP - 1u)];
                 if (ke.action == KBD_ACTION_DOWN) {
+                    /* 登录门禁模态独占键盘：任何键先交给门禁，不落到
+                       对话框/开始菜单/全局快捷键/客户端。 */
+                    if (g_loginOpen) {
+                        login_handle_key(ke.key);
+                        shortcutDirty = true;
+                        wmKbdCursor++;
+                        continue;
+                    }
                     /* 对话框模态独占键盘：任何键都先交给对话框，不落到
                        开始菜单/全局快捷键/客户端。 */
                     if (g_dlg.open) {
@@ -2835,7 +3162,7 @@ int main(){
                 }
                 /* Linux 窗口键盘转发：焦点在 Linux 窗口时经 403 INPUT 投递；
                  * 对话框 / 开始菜单独占期间不转发，避免快捷键泄漏到对端。 */
-                if (!g_dlg.open && !g_startOpen)
+                if (!g_dlg.open && !g_startOpen && !g_loginOpen)
                     linuxgui_keyboard(&ke);
                 wmKbdCursor++;
             }
@@ -3117,12 +3444,20 @@ int main(){
             comp.SetCursorShape(want);
         }
 
-        bool wmDirty = wmShortcutDirty;
-        wmShortcutDirty = false;
+        bool wmDirty = wmShortcutDirty || g_forceDirty;
+        g_forceDirty = false;
+        if (g_requestLogout) {
+            g_requestLogout = false;
+            login_logout();
+        }
 
         if (leftDown && !prevLeft) {                 /* press edge: classify  */
             pressHit = 0; rzDir = 0;
 
+            if (g_loginOpen) {
+                /* 门禁模态：点击全部交给门禁，不穿透到下面的外壳/客户端。 */
+                login_press(mx, my);
+            } else {
             /* 模态对话框最优先：打开期间任何点击都由它独占，外面的点击
                直接吞掉，不穿透到开始菜单/任务栏/其它窗口。 */
             bool dlgClaim = false;
@@ -3318,6 +3653,7 @@ int main(){
                             pressHit = 5; tbPressId = tr[i].id; break;
                         }
                 }
+            }
             }
         }
 
@@ -3914,6 +4250,9 @@ int main(){
                         dmg_y0 = 0;
                         dmg_y1 = (int32_t)fb_height;
                     }
+                } else if (cmd == SKY_CMD_LOGOUT) {
+                    /* Settings 请求：注销当前会话并回到登录门禁（锁定/切换用户）。 */
+                    login_logout();
                 }
             }
         }

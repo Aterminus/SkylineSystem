@@ -304,6 +304,10 @@ static int create_dir_in_parent(SkyExt4Mount *mp, uint32_t parent_ino,
     SkyInode nd;
     sf_memset(&nd, 0, sizeof(nd));
     nd.mode = (uint16_t)(S_IFDIR | 0755);
+    /* setgid 目录：子目录继承父目录属组与 setgid 位。 */
+    nd.uid = 0;
+    nd.gid = (parent->mode & S_ISGID) ? parent->gid : 0u;
+    if (parent->mode & S_ISGID) nd.mode |= (uint16_t)S_ISGID;
     nd.links = 2;
     nd.flags = EXT4_EXTENTS_FL;
     nd.generation = ngen;

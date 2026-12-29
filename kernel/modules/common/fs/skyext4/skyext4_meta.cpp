@@ -210,6 +210,8 @@ int skyext4_symlink(const char *target, const char *link_path)
     sf_memset(&in, 0, sizeof(in));
     uint64_t now = ext4_now();
     in.mode = (uint16_t)(S_IFLNK | 0777);
+    in.uid = 0;
+    in.gid = (parent_in.mode & S_ISGID) ? parent_in.gid : 0u;
     in.links = 1;
     in.generation = make_inode_generation((uint32_t)ino, now);
     in.atime = now;
@@ -337,6 +339,8 @@ int skyext4_chown(const char *path, uint32_t uid, uint32_t gid)
     if (rc) return rc;
     if (uid != 0xFFFFFFFFu) in.uid = uid;
     if (gid != 0xFFFFFFFFu) in.gid = gid;
+    /* chown 成功后清除 setuid/setgid 位（与 Linux 一致），落盘保存。 */
+    in.mode &= (uint16_t)~(S_ISUID | S_ISGID);
     in.ctime = ext4_now();
     return inode_write(mp, ino, &in, false);
 }

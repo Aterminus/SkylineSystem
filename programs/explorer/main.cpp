@@ -37,6 +37,7 @@
 #include <graphic/kbdshare.h>
 #include <base/font/ttf/ttf.h>
 #include <base/prof.h>          // sky_rdtsc / SkyLat (输入延迟量化)
+#include "../desktop/include/sky_cred_abi.h"
 
 #define EXP_MAX_ENTRIES   96
 #define EXP_NAME_MAX      96
@@ -409,8 +410,13 @@ static void enter_entry(int vi)
 
     FILE *f = fopen(full, "r");
     if (!f) {
-        set_status(2, "Cannot open: %s", e->name);
-        explorer_log("[explorer] preview path=%s open=failed\n", full);
+        int rc = sky_cred_access(full, SKY_R_OK);
+        if (rc == -SKY_EACCES || rc == -SKY_EPERM) {
+            set_status(2, "权限不足：%s", e->name);
+        } else {
+            set_status(2, "Cannot open: %s", e->name);
+        }
+        explorer_log("[explorer] preview path=%s open=failed rc=%d\n", full, rc);
         return;
     }
     char data[2049];
