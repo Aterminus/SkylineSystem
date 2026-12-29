@@ -984,8 +984,15 @@ static int32_t apply_rela_section(const ParseCtx *ctx, uint8_t *mem,
                 }
             }
             if (!resolved) {
-                /* 无法解析的符号直接拒绝（关键错误：E9 打印模块名由上层补充??*/
-                err_set(err, "unresolved kernel symbol", symidx, true);
+                /* 无法解析的符号直接拒绝，并把符号名写入错误缓冲便于定位。 */
+                char umsg[96];
+                uint32_t up = 0;
+                const char *pfx = "unresolved symbol ";
+                while (*pfx && up + 1 < sizeof(umsg)) umsg[up++] = *pfx++;
+                for (const char *q = sname; *q && up + 1 < sizeof(umsg); q++)
+                    umsg[up++] = *q;
+                umsg[up] = '\0';
+                err_set(err, umsg, 0, false);
                 return KMOD_ERR_UNRESOLVED;
             }
         } else if (sym.shndx == SHN_ABS) {
