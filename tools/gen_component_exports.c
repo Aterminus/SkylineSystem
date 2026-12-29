@@ -220,10 +220,11 @@ static int emit(const sky_strlist_t *syms, const char *path,
 
 int main(int argc, char **argv)
 {
-    char *ko_root = NULL, *out_path = NULL;
+    char *ko_root = NULL, *extra_ko = NULL, *out_path = NULL;
     sky_args_t a;
     sky_args_init(&a);
     sky_args_opt(&a, "--ko-root", &ko_root, NULL);
+    sky_args_opt(&a, "--extra-ko", &extra_ko, NULL);
     sky_args_opt(&a, "--out", &out_path, NULL);
     sky_args_parse(&a, argc, argv);
     if (!ko_root) ko_root = sky_xstrdup(DEFAULT_KO_ROOT);
@@ -246,6 +247,7 @@ int main(int argc, char **argv)
         sky_strlist_free(&kos);
         return 0;
     }
+    if (extra_ko) sky_strlist_push(&kos, extra_ko);
     sky_strlist_sort(&kos);
 
     sky_strset_t undef, defined;

@@ -380,10 +380,17 @@ endforeach()
 # kout table generation (runs after component .ko exist).
 # ---------------------------------------------------------------------------
 set(GEN_EXPORTS "${SKY_ROOT_DIR}/tools/bin/gen_component_exports")
+set(_KOUT_EXTRA_ARGS "")
+set(_KOUT_DEPS gen_component_exports ${COMP_KOS})
+if(SKY_ARCH_CONFIG STREQUAL "x86_64" AND SKY_HAVE_SSFL)
+  list(APPEND _KOUT_EXTRA_ARGS --extra-ko "${SKY_KERNEL_BIN}/modules/ssfl_linux.ko")
+  list(APPEND _KOUT_DEPS ssfl)
+endif()
 add_custom_command(
   OUTPUT "${KOUT_SRC}"
-  COMMAND "${GEN_EXPORTS}" --ko-root "${SKY_KERNEL_BIN}/components" --out "${KOUT_SRC}"
-  DEPENDS gen_component_exports ${COMP_KOS}
+  COMMAND "${GEN_EXPORTS}" --ko-root "${SKY_KERNEL_BIN}/components"
+          ${_KOUT_EXTRA_ARGS} --out "${KOUT_SRC}"
+  DEPENDS ${_KOUT_DEPS}
   COMMENT "Generating kernel component export table"
   VERBATIM)
 add_custom_command(
