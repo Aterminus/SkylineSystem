@@ -11,7 +11,7 @@ version = 1
 [[annotations]]
 path = ["LICENSE"]
 SPDX-FileCopyrightText = "2026 Yo-yo-ooo"
-SPDX-License-Identifier = "GPL-2.0-only OR MIT OR GPL-3.0-or-later WITH GCC-exception-3.1"
+SPDX-License-Identifier = "GPL-2.0-only AND MIT AND GPL-3.0-or-later WITH GCC-exception-3.1"
 
 # --- GCC freestanding headers (vendored, verbatim) ---------------------------
 [[annotations]]
