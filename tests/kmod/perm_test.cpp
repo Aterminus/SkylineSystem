@@ -157,6 +157,15 @@ extern "C" int32_t test_perm_run(void)
             KCHECK_EQ(r, VPERM_PROC_SELF_INFO);
             KCHECK((kCompat & r) == r);
         }
+        /* 时钟读写归 SYS_CLOCK，兼容集内可正常调用。 */
+        const uint32_t clock_ops[] = {159, 164, 227, 305};
+        for (uint32_t nr : clock_ops) {
+            int k = 0;
+            const uint64_t r = KmodPermLinuxReq(nr, &k);
+            KCHECK(k);
+            KCHECK_EQ(r, VPERM_SYS_CLOCK);
+            KCHECK((kCompat & r) == r);
+        }
         const uint32_t priv[] = {101, 165, 169};
         for (uint32_t nr : priv) {
             int k = 0;
