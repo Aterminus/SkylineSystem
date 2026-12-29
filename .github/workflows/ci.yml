@@ -76,6 +76,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # SSFL 是独立仓库：拉入 SSFL/ 后 CMake 才会构建协议栈 ELF
+      # （x11/wayland server+demo）并打进 disk.img，同时构建内核模块。
+      - name: Checkout SSFL
+        uses: actions/checkout@v4
+        with:
+          repository: Aterminus/SSFL
+          ref: main
+          path: SSFL
+
       - name: Install toolchain and image tools
         run: |
           sudo apt-get update
