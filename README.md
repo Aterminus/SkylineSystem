@@ -598,6 +598,12 @@ pwsh -File res/scripts/test/desktop_features_smoke.ps1 -Root C:\ZSY\SkylineSyste
 pwsh -File res/scripts/test/setup_os_smoke.ps1          # Setup 安装整个 OS
 ```
 
+X11 / Wayland 协议栈冒烟（无头 ISO + 镜像，断言两套栈服务端/客户端打点与首帧齐全、无崩溃；`-HostOnly` 只跑宿主侧镜像条目、ABI 布局与打包 dry-run）：
+
+```powershell
+pwsh -File res/scripts/test/linux_gui_protocol_smoke.ps1 -Root C:\ZSY\SkylineSystem
+```
+
 GitHub Actions 的 `.github/workflows/ci.yml` 已接入宿主套件、kmod/ASAN、stdc、静态分析与金样门禁，
 以及一次完整的干净构建（`make kernel` → lib/programs/disk.img → ISO）和
 [qemu_smoke.sh](res/scripts/test/qemu_smoke.sh) 启动冒烟：后者会实际引导 ISO，

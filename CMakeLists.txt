@@ -147,6 +147,14 @@ if(SKY_HAVE_SSFL AND EXISTS "${SKY_SSFL_DIR}/gui/Makefile")
     COMMENT "External build: SSFL/gui protocol ELFs"
     VERBATIM)
   add_dependencies(linux-protocols ssfl_gui)
+  # Build the four protocol ELFs before programs staging, so the post-pack
+  # scripts in StageProgramsImage.cmake find them in a default build. Guarded
+  # by TARGET: on architectures without a `programs` target (or clean checkout
+  # without SSFL) this is a no-op. `check`/host-suites only build `tests`, so
+  # they do not pull ssfl_gui in.
+  if(TARGET programs)
+    add_dependencies(programs ssfl_gui)
+  endif()
 endif()
 endif()
 

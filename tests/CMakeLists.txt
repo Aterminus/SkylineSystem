@@ -29,7 +29,19 @@ function(sky_test_executable NAME)
     RUNTIME_OUTPUT_DIRECTORY "${TEST_BIN}")
   target_include_directories(${NAME} PRIVATE
     "${SKY_ROOT_DIR}/tests/common" "${SKY_KERNEL_INC}" ${ARG_INCLUDES})
-  target_compile_options(${NAME} PRIVATE ${TEST_CXXFLAGS} ${ARG_DEFS})
+  # Pure-C targets get the C flag set; C++/mixed targets keep the C++ flags,
+  # otherwise cc1 warns that -std=gnu++17 is invalid for the C compiler.
+  set(_all_c TRUE)
+  foreach(_s IN LISTS ARG_SOURCES)
+    if(NOT _s MATCHES "\\.c$")
+      set(_all_c FALSE)
+    endif()
+  endforeach()
+  if(_all_c)
+    target_compile_options(${NAME} PRIVATE ${TEST_CFLAGS} ${ARG_DEFS})
+  else()
+    target_compile_options(${NAME} PRIVATE ${TEST_CXXFLAGS} ${ARG_DEFS})
+  endif()
   target_link_libraries(${NAME} PRIVATE pthread ${ARG_LIBS})
 endfunction()
 
@@ -116,6 +128,13 @@ sky_test_executable(skygui_abi_check
   SOURCES "${SKY_ROOT_DIR}/tests/skygui/abi_check.c"
   INCLUDES "${SKY_LIB_INC}")
 
+# X11 / Wayland wire byte-level golden test (pure C, host libc + sockets).
+sky_test_executable(proto_golden
+  SOURCES "${SKY_ROOT_DIR}/tests/x11_wayland/proto_golden_main.c"
+          "${SKY_ROOT_DIR}/tests/x11_wayland/x11_check.c"
+          "${SKY_ROOT_DIR}/tests/x11_wayland/wayland_check.c"
+  INCLUDES "${SKY_ROOT_DIR}/tests/x11_wayland")
+
 # memmove regression.
 sky_test_executable(meme_test
   SOURCES "${SKY_ROOT_DIR}/tests/meme/main.cpp"
@@ -154,13 +173,14 @@ add_test(NAME pmu_test         COMMAND pmu_test)
 add_test(NAME skyext4_test     COMMAND skyext4_test)
 add_test(NAME skyfat_test      COMMAND skyfat_test)
 add_test(NAME skygui_abi_check COMMAND skygui_abi_check)
+add_test(NAME proto_golden      COMMAND proto_golden)
 add_test(NAME kprintf_fuzz    COMMAND kprintf_fuzz)
 add_test(NAME alloc_test      COMMAND alloc_test)
 add_test(NAME meme_test       COMMAND meme_test)
 add_test(NAME art_mini        COMMAND art_mini)
 # art_replay 是需要显式 ops 文件参数的重放工具，不注册为无参 CTest。
 set(_sky_all_tests slub_test slub_poison fc_test fc_reg sched_test slub_mt fc_mt
-    pmu_test skyext4_test skyfat_test skygui_abi_check kprintf_fuzz alloc_test
+    pmu_test skyext4_test skyfat_test skygui_abi_check proto_golden kprintf_fuzz alloc_test
     meme_test art_mini)
 set_tests_properties(${_sky_all_tests} PROPERTIES
   WORKING_DIRECTORY "${SKY_ROOT_DIR}/tests" TIMEOUT 180)
@@ -168,7 +188,7 @@ set_tests_properties(${_sky_all_tests} PROPERTIES
 # Aggregate legacy target: builds every host suite.
 set(_sky_test_targets
   slub_test slub_poison slub_mt fc_test fc_reg fc_mt sched_test pmu_test
-  kprintf_fuzz alloc_test skyext4_test skyfat_test skygui_abi_check
+  kprintf_fuzz alloc_test skyext4_test skyfat_test skygui_abi_check proto_golden
   meme_test art_mini art_replay kmod_test kmod_test_asan stdc_test)
 if(TARGET uidgid_cred_test)
   list(APPEND _sky_test_targets uidgid_cred_test)
