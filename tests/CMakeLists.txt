@@ -85,13 +85,30 @@ sky_test_executable(alloc_test
   INCLUDES "${SKY_LIB_INC}" "${SKY_ABLIB_INC}")
 
 # Original filesystem host suites.
+set(SKYEXT4_SRCS
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_io.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_inode.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_extent.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_path.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_dir.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_file.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_meta.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_mount.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_journal.cpp")
 sky_test_executable(skyext4_test
-  SOURCES "${SKY_ROOT_DIR}/tests/fs/ext4_test.cpp"
-          "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyext4/skyext4_core.cpp"
+  SOURCES "${SKY_ROOT_DIR}/tests/fs/ext4_test.cpp" ${SKYEXT4_SRCS}
   DEFS -DSKYFS_HOST_TEST)
+set(SKYFAT_SRCS
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_io.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_alloc.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_name.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_path.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_dir.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_file.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_check.cpp"
+  "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_mount.cpp")
 sky_test_executable(skyfat_test
-  SOURCES "${SKY_ROOT_DIR}/tests/fs/fat_test.cpp"
-          "${SKY_ROOT_DIR}/kernel/modules/common/fs/skyfat/skyfat_core.cpp"
+  SOURCES "${SKY_ROOT_DIR}/tests/fs/fat_test.cpp" ${SKYFAT_SRCS}
   DEFS -DSKYFS_HOST_TEST)
 
 # skygui ABI layout check (pure C).

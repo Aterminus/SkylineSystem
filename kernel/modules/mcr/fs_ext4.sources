@@ -2,5 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 
 # kernel.fs.ext4 (SkyExt4 原创实现) sources -> linked into fs_ext4.ko
-common/fs/skyext4/skyext4_core.cpp
+# 按职责拆分：每个实现文件只包含一个子系统的逻辑，共享声明在 skyext4_internal.h。
+common/fs/skyext4/skyext4_io.cpp
+common/fs/skyext4/skyext4_inode.cpp
+common/fs/skyext4/skyext4_extent.cpp
+common/fs/skyext4/skyext4_path.cpp
+common/fs/skyext4/skyext4_dir.cpp
+common/fs/skyext4/skyext4_file.cpp
+common/fs/skyext4/skyext4_meta.cpp
+common/fs/skyext4/skyext4_mount.cpp
+common/fs/skyext4/skyext4_journal.cpp
 common/fs/skyext4/ext4_api.cpp

@@ -124,7 +124,7 @@ static void extent_tree_test(void)
     char path[] = "/tmp/skyext4_tree_XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) { perror("mkstemp tree"); fails++; return; }
-    const uint32_t blocks = 2048;
+    const uint32_t blocks = 4096;
     if (ftruncate(fd, (off_t)blocks * 4096u) != 0) {
         perror("ftruncate tree");
         close(fd);
@@ -261,7 +261,7 @@ static void multigroup_test(void)
     CHECK(skyext4_stats("/mg", &st) == 0 &&
           st.blocks_count == blocks && st.block_group_count == 2u &&
           st.inodes_count == 1024u && st.free_inodes_count == 1014u &&
-          st.desc_size == 64u && st.free_blocks_count == 32927u,
+          st.desc_size == 64u && st.free_blocks_count == 31903u,
           "multigroup stats");
     SkyExt4File f;
     size_t wcnt = 0;
@@ -288,7 +288,7 @@ static void multigroup_test(void)
     CHECK(skyext4_close(&f) == 0, "mg close read");
     CHECK(skyext4_unlink("/mg/file.bin") == 0, "mg unlink");
     CHECK(skyext4_stats("/mg", &st) == 0 &&
-          st.free_blocks_count == 32927u, "mg free blocks restored");
+          st.free_blocks_count == 31903u, "mg free blocks restored");
     CHECK((st.features_ro_compat & 0x0400u) != 0 &&
           (st.features_incompat & 0x2000u) != 0,
           "mg metadata_csum features");
@@ -305,7 +305,7 @@ static void metadata_csum_test(void)
     char path[] = "/tmp/skyext4_csum_XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) { perror("mkstemp csum"); fails++; return; }
-    const uint32_t blocks = 2048;
+    const uint32_t blocks = 4096;
     if (ftruncate(fd, (off_t)blocks * 4096u) != 0) {
         perror("ftruncate csum");
         close(fd);
@@ -445,10 +445,12 @@ static void metadata_csum_test(void)
     CHECK(skyext4_stat("/cs/a.bin", &statbuf, 1) != 0,
           "corrupt directory checksum rejected");
     poke_byte(fd, 36 * 4096 + 8, 0x01);
-    /* 外部 extent 叶块损坏 -> 读取返回错误。 */
+    /* 外部 extent 叶块损坏 -> 读取返回错误。
+       跳过 37..1060 的日志区（inode 8 的 1024 块）：日志数据块里留着历史
+       元数据副本，同样带 extent 头，不能把日志副本当成在用的叶块。 */
     uint8_t blk[4096];
     uint64_t leaf_blk = 0;
-    for (uint64_t b = 36; b < blocks; b++) {
+    for (uint64_t b = 1061; b < blocks; b++) {
         if (pread(fd, blk, sizeof(blk), (off_t)b * 4096) != (ssize_t)sizeof(blk))
             break;
         if (blk[0] == 0x0A && blk[1] == 0xF3 && blk[4] == 0x54 &&
@@ -530,12 +532,135 @@ static void real_image_test(const char *path)
     close(fd);
 }
 
+/* ------------------------------------------------------------------ */
+/* 日志（journal）与断电恢复                                            */
+/* ------------------------------------------------------------------ */
+struct CrashDev {
+    int fd;
+    int crash_after; /* <0 不限；否则从第 crash_after 次写起全部丢弃 */
+    int writes;      /* 已发生的写次数（含被丢弃的写） */
+};
+static int crash_read(void *ctx, uint64_t lba, uint32_t count, void *buf)
+{
+    CrashDev *d = (CrashDev *)ctx;
+    size_t off = (size_t)lba * 512u, len = (size_t)count * 512u;
+    ssize_t r = pread(d->fd, buf, len, (off_t)off);
+    return r == (ssize_t)len ? 0 : -1;
+}
+static int crash_write(void *ctx, uint64_t lba, uint32_t count, const void *buf)
+{
+    CrashDev *d = (CrashDev *)ctx;
+    if (d->crash_after >= 0 && d->writes >= d->crash_after) {
+        d->writes++; /* 掉电：写不落盘，调用方仍看到“成功” */
+        return 0;
+    }
+    d->writes++;
+    size_t off = (size_t)lba * 512u, len = (size_t)count * 512u;
+    ssize_t r = pwrite(d->fd, buf, len, (off_t)off);
+    return r == (ssize_t)len ? 0 : -1;
+}
+
+/* 断电恢复：对 mkdir 事务的写序列逐点注入掉电，重挂载后必须满足
+   要么目录不存在（事务回滚）、要么目录完整可读（事务重放），且 e2fsck 干净。 */
+static void journal_recovery_test(void)
+{
+    char path[] = "/tmp/skyext4_journal_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { perror("mkstemp journal"); fails++; return; }
+    const uint32_t blocks = 4096;
+    const size_t img_bytes = (size_t)blocks * 4096u;
+    if (ftruncate(fd, (off_t)img_bytes) != 0) {
+        perror("ftruncate journal");
+        close(fd);
+        unlink(path);
+        fails++;
+        return;
+    }
+    CrashDev cd = { fd, -1, 0 };
+    SkyBlkDev dev = { &cd, crash_read, crash_write, (uint64_t)blocks * 8u };
+    CHECK(skyext4_format(dev, blocks) == 0, "journal format");
+    CHECK(run_e2fsck(path) <= 0, "e2fsck clean on fresh journal image");
+    CHECK(skyext4_mount(dev, "/jr/", 0) == 0, "journal mount");
+    SkyExt4Stats st;
+    CHECK(skyext4_stats("/jr", &st) == 0 && (st.features_compat & 0x0004u) != 0,
+          "has_journal compat bit");
+    CHECK(skyext4_dir_mk("/jr/base") == 0, "journal base mkdir");
+    CHECK(skyext4_umount("/jr/") == 0, "journal base umount");
+    /* 快照：/jr/base 存在且卷干净的镜像。 */
+    uint8_t *snap = (uint8_t *)malloc(img_bytes);
+    CHECK(snap != NULL, "journal snapshot alloc");
+    if (!snap) { close(fd); unlink(path); return; }
+    CHECK(pread(fd, snap, img_bytes, 0) == (ssize_t)img_bytes,
+          "journal snapshot read");
+    CHECK(run_e2fsck(path) <= 0, "e2fsck clean on journal base image");
+
+    /* 不注入故障的一次完整 mkdir：统计该事务的写次数（挂载本身不计）。 */
+    CHECK(pwrite(fd, snap, img_bytes, 0) == (ssize_t)img_bytes,
+          "journal restore warmup");
+    cd.crash_after = -1;
+    cd.writes = 0;
+    CHECK(skyext4_mount(dev, "/jr/", 0) == 0, "journal warmup mount");
+    cd.writes = 0;
+    int rc_norm = skyext4_dir_mk("/jr/warm");
+    int tx_writes = cd.writes;
+    CHECK(rc_norm == 0 && tx_writes > 3, "journal warmup mkdir");
+    CHECK(skyext4_umount("/jr/") == 0, "journal warmup umount");
+    CHECK(run_e2fsck(path) <= 0, "e2fsck clean after journaled mkdir");
+
+    /* 掉电矩阵：mkdir 事务的写序列在第 k 次写后中断，再“重启”挂载。 */
+    int absent = 0, present = 0, bad = 0;
+    for (int k = 0; k <= tx_writes; k++) {
+        if (pwrite(fd, snap, img_bytes, 0) != (ssize_t)img_bytes) { bad++; continue; }
+        cd.crash_after = -1;
+        cd.writes = 0;
+        if (skyext4_mount(dev, "/jr/", 0) != 0) { bad++; continue; }
+        cd.writes = 0;
+        cd.crash_after = k;
+        (void)skyext4_dir_mk("/jr/crash");
+        /* 掉电：之后的写全部丢弃；恢复供电后换一个挂载上下文（模拟重启）。 */
+        cd.crash_after = -1;
+        if (skyext4_mount(dev, "/jr2/", 0) != 0) { bad++; (void)skyext4_umount("/jr/"); continue; }
+        SkyExt4Stat dst;
+        int exists = (skyext4_stat("/jr2/crash", &dst, 1) == 0);
+        if (exists) {
+            present++;
+            SkyExt4Dir d2;
+            int de_count = 0;
+            if (skyext4_dir_open(&d2, "/jr2/crash") != 0) {
+                bad++;
+            } else {
+                const SkyExt4DirEntry *e;
+                while ((e = skyext4_dir_next(&d2)) != nullptr) {
+                    if (e->name_length == 1 && e->name[0] == '.') continue;
+                    if (e->name_length == 2 && e->name[0] == '.' && e->name[1] == '.')
+                        continue;
+                    de_count++;
+                }
+                skyext4_dir_close(&d2);
+            }
+            if (de_count != 0) bad++;
+        } else {
+            absent++;
+        }
+        if (skyext4_umount("/jr2/") != 0) bad++;
+        /* 此时卷应当是干净的：先查 e2fsck，再丢掉崩溃会话的陈旧挂载上下文。 */
+        if (run_e2fsck(path) > 0) bad++;
+        if (skyext4_umount("/jr/") != 0) bad++;
+    }
+    CHECK(bad == 0, "power-loss matrix: every crash point recovers cleanly");
+    CHECK(absent > 0 && present > 0,
+          "power-loss matrix covers rollback and replay");
+    free(snap);
+    close(fd);
+    unlink(path);
+}
+
 int main(void)
 {
     char path[] = "/tmp/skyext4_test_XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) { perror("mkstemp"); return 2; }
-    const uint32_t blocks = 2048;
+    const uint32_t blocks = 4096;
     if (ftruncate(fd, (off_t)blocks * 4096u) != 0) { perror("ftruncate"); return 2; }
     HostDev hd = { fd };
     SkyBlkDev dev = { &hd, host_read, host_write, (uint64_t)blocks * 8u };
@@ -954,6 +1079,7 @@ int main(void)
     extent_tree_test();
     multigroup_test();
     metadata_csum_test();
+    journal_recovery_test();
     const char *real_img = getenv("SKYEXT4_REAL_IMAGE");
     if (real_img && real_img[0]) real_image_test(real_img);
 

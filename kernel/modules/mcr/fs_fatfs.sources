@@ -2,6 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-Skyline-Kernel-Linking-Exception
 
 # kernel.fs.fatfs (SkyFAT 原创实现) sources -> linked into fs_fatfs.ko
-common/fs/skyfat/skyfat_core.cpp
+# 按职责拆分：每个实现文件只包含一个子系统的逻辑，共享声明在 skyfat_internal.h。
+common/fs/skyfat/skyfat_io.cpp
+common/fs/skyfat/skyfat_alloc.cpp
+common/fs/skyfat/skyfat_name.cpp
+common/fs/skyfat/skyfat_path.cpp
+common/fs/skyfat/skyfat_dir.cpp
+common/fs/skyfat/skyfat_file.cpp
+common/fs/skyfat/skyfat_check.cpp
+common/fs/skyfat/skyfat_mount.cpp
 common/fs/skyfat/fat_api.cpp
 common/partition/identfstype.cpp
