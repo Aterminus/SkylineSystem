@@ -30,6 +30,7 @@
 ![Boot](https://img.shields.io/badge/boot-SkylineBoot%20BIOS%2BUEFI%2BMultiboot-blue)
 [![kmod](https://img.shields.io/badge/kernel-modular%20%C2%B7%20private--contract%20kmod-orange)](./docs/kernel-modules.md)
 [![Lua](https://img.shields.io/badge/desktop-Lua%205.4%20theme%20scripting-yellow)](./docs/lua-desktop.md)
+[![Docs](https://img.shields.io/badge/docs-aterminus.github.io-blue)](https://aterminus.github.io/)
 
 > SkylineSystem 是个 x86_64 SMP 的业余系统。内核、libc 和系统调用都是自有语义，
 > 外部 ABI 兼容交给独立模块。调度器、虚拟内存、syscall 边界、合成器、窗口管理器都是自己写的。
@@ -52,6 +53,8 @@
 
 > [!CAUTION]
 > 仅在 QEMU 中测试，不要在真机上运行（仍处于开发/测试阶段）。
+
+> **文档站点**：架构笔记、设计台账、实测数据与调试报告都在 https://aterminus.github.io/ 。
 
 ---
 
