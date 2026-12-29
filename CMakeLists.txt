@@ -46,6 +46,16 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O2 -g" CACHE STRING "" FORCE)
 add_custom_target(menuconfig)
 add_custom_target(userspace)
 
+# SSFL external repository target must exist before kernel/CMakeLists.txt wires
+# modules-saf -> ssfl so ssfl_linux.ko is packed into modules.saf on clean CI.
+if(SKY_ARCH_CONFIG STREQUAL "x86_64" AND SKY_HAVE_SSFL)
+  add_custom_target(ssfl
+    COMMAND make -C "${SKY_SSFL_DIR}"
+    WORKING_DIRECTORY "${SKY_ROOT_DIR}"
+    COMMENT "External build: SSFL/Makefile"
+    VERBATIM)
+endif()
+
 # ---------------------------------------------------------------------------
 # Subdirectories. Target-level dependencies enforce the real build order.
 # ---------------------------------------------------------------------------
@@ -175,11 +185,6 @@ if(SKY_ARCH_CONFIG STREQUAL "x86_64")
 
   # ---- SSFL external repository (present only in local dev checkouts) -----
   if(SKY_HAVE_SSFL)
-    add_custom_target(ssfl
-      COMMAND make -C "${SKY_SSFL_DIR}"
-      WORKING_DIRECTORY "${SKY_ROOT_DIR}"
-      COMMENT "External build: SSFL/Makefile"
-      VERBATIM)
     add_dependencies(iso ssfl)
   endif()
 

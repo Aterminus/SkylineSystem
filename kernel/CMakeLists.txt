@@ -452,6 +452,11 @@ add_custom_command(
 
 add_custom_target(modules-saf DEPENDS "${MODULES_SAF}")
 add_dependencies(modules-saf kernel_image)
+# SSFL 独立仓构建的 ssfl_linux.ko 必须在打包 modules.saf 之前落盘，
+# 否则干净 CI 镜像里缺少该模块，eco=1 探针无法激活。
+if(SKY_HAVE_SSFL)
+  add_dependencies(modules-saf ssfl)
+endif()
 
 # Aggregate legacy targets.
 add_custom_target(components)
