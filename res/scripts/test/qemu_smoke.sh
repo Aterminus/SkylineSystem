@@ -109,6 +109,9 @@ forbid "KMOD_SELFTEST FAIL"  "kmod selftest failure"
 
 if [ "$fail" -ne 0 ]; then
     echo "qemu-smoke: serial log kept at $LOG" >&2
+    echo "qemu-smoke: serial log tail (last 80 lines):" >&2
+    tail -n 80 "$LOG" >&2 || true
+    echo "qemu-smoke: end of serial log" >&2
     exit 1
 fi
 rm -f "$LOG"

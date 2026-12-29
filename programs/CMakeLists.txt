@@ -19,6 +19,8 @@ set(PROG_INIT_S "${SKY_ROOT_DIR}/lib/base/arch/${SKY_ARCH_CONFIG}/init.S")
 
 file(MAKE_DIRECTORY "${SKY_PROGRAMS_BIN}")
 
+find_program(SKY_STAGE_BASH bash)
+
 function(sky_program PROJ ELF_NAME)
   cmake_parse_arguments(ARG "" "" "SOURCES;EXTRA_LIBS;EXTRA_FLAGS;EXTRA_INCLUDES;LANG" ${ARGN})
   separate_arguments(ARG_EXTRA_FLAGS UNIX_COMMAND "${ARG_EXTRA_FLAGS}")
@@ -154,4 +156,15 @@ add_custom_command(
 add_custom_target(programs
   DEPENDS prog_desktop prog_helloworld prog_helloworld2 prog_notepad
           prog_installer prog_settings prog_explorer prog_dos prog_PureDOOM
-          "${PROGRAMS_SAF}")
+          "${PROGRAMS_SAF}" lib_so luajit_so
+  COMMAND "${CMAKE_COMMAND}"
+          -DSKY_STAGE_IMG="${SKY_ROOT_DIR}/disk.img"
+          -DSKY_STAGE_BIN="${SKY_PROGRAMS_BIN}"
+          -DSKY_STAGE_LIB="${SKY_LIB_BIN}"
+          -DSKY_STAGE_ROOT="${SKY_ROOT_DIR}"
+          -DSKY_E2CP="${SKY_E2CP}"
+          -DSKY_E2RM="${SKY_E2RM}"
+          -DSKY_STAGE_BASH="${SKY_STAGE_BASH}"
+          -P "${SKY_ROOT_DIR}/cmake/StageProgramsImage.cmake"
+  COMMENT "Staging programs into disk.img"
+  VERBATIM)
