@@ -158,13 +158,13 @@ add_custom_target(programs
           prog_installer prog_settings prog_explorer prog_dos prog_PureDOOM
           "${PROGRAMS_SAF}" lib_so luajit_so
   COMMAND "${CMAKE_COMMAND}"
-          -DSKY_STAGE_IMG="${SKY_ROOT_DIR}/disk.img"
-          -DSKY_STAGE_BIN="${SKY_PROGRAMS_BIN}"
-          -DSKY_STAGE_LIB="${SKY_LIB_BIN}"
-          -DSKY_STAGE_ROOT="${SKY_ROOT_DIR}"
-          -DSKY_E2CP="${SKY_E2CP}"
-          -DSKY_E2RM="${SKY_E2RM}"
-          -DSKY_STAGE_BASH="${SKY_STAGE_BASH}"
+          "-DSKY_STAGE_IMG=${SKY_ROOT_DIR}/disk.img"
+          "-DSKY_STAGE_BIN=${SKY_PROGRAMS_BIN}"
+          "-DSKY_STAGE_LIB=${SKY_LIB_BIN}"
+          "-DSKY_STAGE_ROOT=${SKY_ROOT_DIR}"
+          "-DSKY_E2CP=${SKY_E2CP}"
+          "-DSKY_E2RM=${SKY_E2RM}"
+          "-DSKY_STAGE_BASH=${SKY_STAGE_BASH}"
           -P "${SKY_ROOT_DIR}/cmake/StageProgramsImage.cmake"
   COMMENT "Staging programs into disk.img"
   VERBATIM)
