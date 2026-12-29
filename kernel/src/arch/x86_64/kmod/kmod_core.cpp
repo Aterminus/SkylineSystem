@@ -150,26 +150,48 @@ extern "C" int32_t KmodBootIngest(void)
 extern "C" int32_t KmodBootLoad(void)
 {
     uint32_t attempted = 0, loaded = 0, failed = 0;
-    /* 镜像池顺序 = SkylineBoot 配置顺序；模块间依赖由 KmodGovLoad 事务拉平，
-       这里的循环顺序不影响正确性（已加载的 provider 会被复用）。 */
     for (uint32_t i = 0; i < g_kmod_image_count; i++) {
-        kmod_image_t *img = &g_kmod_images[i];
-        if (img->parse_ret != KMOD_OK)
-            continue;
-        if (!(img->flags & KMOD_MF_BOOT))
-            continue;
-        attempted++;
-        if (KmodModuleFind(img->name) != nullptr) {
-            loaded++;
-            continue;
+        const kmod_image_t *img = &g_kmod_images[i];
+        if (img->parse_ret == KMOD_OK && (img->flags & KMOD_MF_BOOT))
+            attempted++;
+    }
+    /* 多轮加载：模块可能引用归档中排在它后面的 provider（例如 ssfl_linux
+       依赖 syscall_proc 导出的 sys_load/sys_launch）。首轮失败的模块在后续
+       轮次重试，直到全部就绪或某轮无进展，避免把可解析的依赖误判为失败。 */
+    uint32_t prev_loaded = 0;
+    for (uint32_t pass = 0; pass <= attempted; pass++) {
+        uint32_t pass_loaded = 0, pass_failed = 0;
+        for (uint32_t i = 0; i < g_kmod_image_count; i++) {
+            kmod_image_t *img = &g_kmod_images[i];
+            if (img->parse_ret != KMOD_OK || !(img->flags & KMOD_MF_BOOT))
+                continue;
+            if (KmodModuleFind(img->name) != nullptr) {
+                pass_loaded++;
+                continue;
+            }
+            int32_t rc = KmodGovLoad(img->name, nullptr, KMOD_LOAD_NORMAL);
+            if (rc == KMOD_OK) {
+                pass_loaded++;
+            } else {
+                pass_failed++;
+            }
         }
-        int32_t rc = KmodGovLoad(img->name, nullptr, KMOD_LOAD_NORMAL);
-        if (rc == KMOD_OK) {
-            loaded++;
-        } else {
-            failed++;
-            kmod_log("[kmod] boot load FAILED %s@%s rc=%d (%s)\n",
-                     img->name, img->version, (int)rc, KmodElfErrorString(rc));
+        loaded = pass_loaded;
+        failed = pass_failed;
+        if (failed == 0u)
+            break;
+        if (pass > 0u && loaded <= prev_loaded)
+            break;
+        prev_loaded = loaded;
+    }
+    if (failed != 0u) {
+        for (uint32_t i = 0; i < g_kmod_image_count; i++) {
+            kmod_image_t *img = &g_kmod_images[i];
+            if (img->parse_ret != KMOD_OK || !(img->flags & KMOD_MF_BOOT))
+                continue;
+            if (KmodModuleFind(img->name) == nullptr)
+                kmod_log("[kmod] boot load FAILED %s@%s rc=%d (unresolved)\n",
+                         img->name, img->version, (int)KMOD_ERR_UNRESOLVED);
         }
     }
     kmod_log("[kmod] boot load: %u requested, %u ready, %u failed\n",
