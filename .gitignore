@@ -27,7 +27,7 @@ a.si4project/
 *.zip
 *.log
 *.png
-!_qemu_doom_ingame.png
+!_qemu_desktop.png
 # CMake build directories (configure + intermediate objects)
 /build/
 /build-agent1/

@@ -15,9 +15,10 @@
                      \______/                                        \______/
 ```
 <p align="center">
-  <img src="_qemu_doom_ingame.png" alt="SkylineSystem desktop in QEMU" width="820">
-  <br><em>A hobby x86_64 SMP OS: CPU-parallel software compositor, window
-  manager, and a kernel assembled from private-contract loadable modules.
+  <img src="_qemu_desktop.png" alt="SkylineSystem desktop with Wayland and X11 Linux GUI windows in QEMU" width="820">
+  <br><em>SkylineSystem in QEMU: CPU-parallel software compositor, Lua-themed
+  desktop, and Linux GUI applications running through native Wayland and X11
+  compatibility on top of private-contract loadable modules.
   QEMU only, tested between 512 MB and 2 GB of guest RAM.</em>
 </p>
 
