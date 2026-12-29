@@ -139,6 +139,15 @@ extern "C" int32_t test_perm_run(void)
         const uint64_t r0 = KmodPermLinuxReq(0, &known);
         KCHECK(known);
         KCHECK((r0 & kCompat) == r0);                    /* read 在兼容集内 */
+        /* 普通套接字 I/O 不占 NET_MGMT 管理位，受信原生进程切 Linux 行仍可用。 */
+        const uint32_t sock_io[] = {48, 51, 52, 54, 55};
+        for (uint32_t nr : sock_io) {
+            int k = 0;
+            const uint64_t r = KmodPermLinuxReq(nr, &k);
+            KCHECK(k);
+            KCHECK_EQ(r, VPERM_NET_IO);
+            KCHECK((VPERM_NATIVE_TRUSTED_MASK & r) == r);
+        }
         const uint32_t priv[] = {101, 165, 169};
         for (uint32_t nr : priv) {
             int k = 0;
