@@ -1,9 +1,0 @@
-# SPDX-FileCopyrightText: 2026 Yo-yo-ooo
-# SPDX-License-Identifier: MIT
-
-*.lmp
-object/
-bin/
-CMakeFiles/
-CMakeCache.txt
-cmake_install.cmake

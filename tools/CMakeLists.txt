@@ -25,8 +25,6 @@ set(TOOLS_LIST
   input_latency_probe
   mouse_cursor_probe
   start_explorer_smoke
-  raw2png
-  wadtrim
   gen_fc_nn
   gen_nn)
 

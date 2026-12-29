@@ -73,7 +73,7 @@ endfunction()
 # ---- Required userspace ELFs (programs/bin) -------------------------------
 set(_required_elfs
   desktop.elf hw.elf hw2.elf notepad.elf installer.elf
-  settings.elf explorer.elf dos.elf doom.elf)
+  settings.elf explorer.elf dos.elf)
 foreach(_elf IN LISTS _required_elfs)
   _sky_stage_file("${SKY_STAGE_BIN}/${_elf}" "${_elf}" TRUE)
 endforeach()
@@ -85,8 +85,6 @@ _sky_stage_file("${SKY_STAGE_LIB}/luajit.so" "luajit.so" TRUE)
 _sky_stage_file("${SKY_STAGE_ROOT}/README.md" "README.md" TRUE)
 
 # ---- Optional resources (present only if the source file exists) -----------
-_sky_stage_file("${SKY_STAGE_ROOT}/programs/PureDOOM/doom.wad"  "doom.wad"  FALSE)
-_sky_stage_file("${SKY_STAGE_ROOT}/programs/PureDOOM/doom1.wad" "doom1.wad" FALSE)
 _sky_stage_file("${SKY_STAGE_ROOT}/res/font/SourceHanSerifTC_Medium.ttf"
   "SourceHanSerifTC_Medium.ttf" FALSE)
 

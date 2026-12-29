@@ -243,7 +243,7 @@ struct TBRect {
 #define SKY_START_MENU_H  410
 #define SKY_START_ITEM_H   34
 #define SKY_START_ITEM_TOP 92
-#define SKY_START_ITEMS     9
+#define SKY_START_ITEMS     8
 
 /* 药丸区从开始按钮右侧开始；所有调用点（绘制 + 命中测试）共用这个宏，
    不会出现"画在 A 处、点在 B 处"的漂移。 */
@@ -256,22 +256,20 @@ struct StartItem {
     const char* elf;
     uint32_t    w, h, paper, dx, dy;
     int         kind;       /* 0=应用, 1=Console, 2=About */
-    bool        needsWad;
 };
 
 static const StartItem kStartItems[SKY_START_ITEMS] = {
-    {"Explorer",          "Explorer",  "/mp/explorer.elf",  640u, 460u, 0xFF0F0F12u, 110u, 50u, 0, false},
-    {"Notepad",           "Notepad",   "/mp/notepad.elf",   560u, 420u, 0xFF0F0F12u,  90u, 70u, 0, false},
-    {"Settings",          "Settings",  "/mp/settings.elf",  620u, 360u, 0xFF121218u,  40u, 40u, 0, false},
-    {"Installer / Setup", "Installer", "/mp/installer.elf", 560u, 380u, 0xFF14141Au,  70u, 60u, 0, false},
-    {"DOOM",              "DOOM",      "/mp/doom.elf",      640u, 440u, 0xFF000000u, 120u, 60u, 0, true},
+    {"Explorer",          "Explorer",  "/mp/explorer.elf",  640u, 460u, 0xFF0F0F12u, 110u, 50u, 0},
+    {"Notepad",           "Notepad",   "/mp/notepad.elf",   560u, 420u, 0xFF0F0F12u,  90u, 70u, 0},
+    {"Settings",          "Settings",  "/mp/settings.elf",  620u, 360u, 0xFF121218u,  40u, 40u, 0},
+    {"Installer / Setup", "Installer", "/mp/installer.elf", 560u, 380u, 0xFF14141Au,  70u, 60u, 0},
     /* 272 而不是 248：contentH = h - TITLE_H(32) - radius(8) - 其余装饰，
      * 248 实测只给 200px，放不下 8px 状态栏 + 25*8=200px 文本屏（末行被裁）。
      * 272 给 224px，状态栏/文本屏都能完整居中显示。 */
-    {"DOS Console",       "DOS",       "/mp/dos.elf",       660u, 272u, 0xFF000000u,  90u, 60u, 0, false},
-    {"GCC Toolchain",     "GCC Toolchain", nullptr,        600u, 360u, 0xFF0F0F12u,120u, 80u, 3, false},
-    {"Console",           nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 1, false},
-    {"About...",          nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 2, false},
+    {"DOS Console",       "DOS",       "/mp/dos.elf",       660u, 272u, 0xFF000000u,  90u, 60u, 0},
+    {"GCC Toolchain",     "GCC Toolchain", nullptr,        600u, 360u, 0xFF0F0F12u,120u, 80u, 3},
+    {"Console",           nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 1},
+    {"About...",          nullptr,     nullptr,               0u,   0u, 0u,            0u,  0u, 2},
 };
 
 /* 文件级状态：desktop 是单进程，任务栏绘制（文件级函数）与主循环共用。 */
@@ -516,7 +514,6 @@ static void wm_paint_start_menu(uint32_t H, uint32_t barH) {
             "Boot: SkylineBoot | FS: ext4",
             "User-space WM + compositor",
             "Apps: Explorer, Notepad,",
-            "      Settings, Setup, DOOM",
             "Ctrl+Alt+B  open Start menu",
             "Ctrl+Alt+E  open Explorer",
             "Ctrl+Alt+T  open DOS Console",
@@ -2127,13 +2124,10 @@ int main(){
        colour, stacking offset. Caption drag / close / click-to-front /
        dead-process cleanup are app-agnostic (wm_client.cpp); adding
        another windowed app is one more wm_client_spawn() line.
-       低内存（<80MiB）下优先常驻 Notepad/Settings，DOOM 改为 Ctrl+Alt+D 按需。 */
+       低内存（<80MiB）下优先常驻 Console，Notepad/Settings 延迟。 */
     const uint64_t bootMemMB = wm_total_mem_mb();
     const bool lowMemMode = (bootMemMB && bootMemMB < 80);
-    bool bootHasDoomWad = false;
-    /* 低内存下优先桌面应用（Notepad/Settings），DOOM 用 Ctrl+Alt+D 按需独占；
-       ≥80MiB 时全部自动启动，保持原行为。 */
-    /* 低内存（<80MiB）下把 RAM 留给 DOOM：Notepad/Settings 延迟，
+    /* 低内存（<80MiB）下 Notepad/Settings 延迟，
        用户可随时 Ctrl+Alt+N / Ctrl+Alt+S 打开。 */
     if (!lowMemMode) {
         wm_client_spawn(comp, &fb, "/mp/notepad.elf", "Notepad",
@@ -2146,67 +2140,15 @@ int main(){
         if (nn > 0) syscall(SYS_DBGSOUT, (uint64_t)nm, (uint64_t)nn, 0, 0, 0, 0);
     }
 
-    /* DOOM (PureDOOM shim). The game is only spawned when an IWAD is
-       actually present at /mp/doom.wad (registered) or /mp/doom1.wad
-       (shareware) — otherwise the client would I_Error() and exit during
-       boot. Body 640x440 leaves the WM a 640x400 content area, i.e. exactly
-       2x DOOM's fixed 320x200 framebuffer. Sound and music are hidden:
-       there is no audio driver. */
-    {
-        FILE* wad = fopen("/mp/doom.wad", "rb");
-        if (!wad) wad = fopen("/mp/doom1.wad", "rb");
-        if (wad) {
-            fclose(wad);
-            bootHasDoomWad = true;
-            /* DOOM 的峰值需求约 25-30 MiB (ELF + 4 MiB zone + 运行时堆)。
-               在 64 MiB 的目标机上, 桌面 + 控制台 + 记事本本身只用约 30 MiB,
-               整机零 OOM、完全正常; 一旦再拉起 DOOM, 内核就开始连环 OOM,
-               DOOM 自己也会因为读盘失败 (lwext4 拿不到块缓冲) 中途退出。
-               实测: 不含 DOOM 时 64 MiB 与 56 MiB 都是 OOM=0、无崩溃;
-               含 DOOM 需要 84 MiB 才稳定。
-
-               所以默认**不自动启动** DOOM。需要 DOOM 时把下面这个开关改成 1
-               (相应地整机内存请给到 84 MiB 以上)。
-               注: 曾经尝试过"运行时探测剩余内存再决定", 但那需要在低内存下
-               真的分配并触碰 24 MiB, 会把整机拖进剧烈换页 (64 MiB 下
-               OOM 4806 次), 反而更糟 —— 故改回编译期开关。 */
-#define DESKTOP_ENABLE_DOOM 1
-            /* 运行时按**内存总量**决定是否拉起 DOOM, 而不是编译期写死:
-               64 MiB 目标机跳过 (否则内核连锁 OOM, DOOM 也会读盘失败),
-               >=84 MiB 正常启动。同一份镜像在两种配置下都对, 无需改代码重编。
-               阈值 84 MiB 来自实测 (72 MiB 时 37 次 OOM, 96 MiB 完全干净)。 */
-            const uint64_t memMB = wm_total_mem_mb();
-            (void)memMB;
-            /* 不在启动路径自动拉起 DOOM：它的 R_Init/WAD 冷读会把桌面 ready
-               推迟数十秒，并在 64MiB 目标机上与桌面应用抢内存。DOOM 改为
-               Ctrl+Alt+D 按需启动；低内存下建议先关闭 Notepad/Settings。 */
-            {
-                char msg[128];
-                int mn = snprintf(msg, sizeof(msg),
-                                  "[desktop] DOOM on demand (Ctrl+Alt+D, mem=%lu MiB%s)\n",
-                                  (unsigned long)wm_total_mem_mb(),
-                                  lowMemMode ? ", low-memory" : "");
-                if (mn > 0)
-                    syscall(SYS_DBGSOUT, (uint64_t)msg, (uint64_t)mn, 0, 0, 0, 0);
-            }
-            /* 低内存目标机优先保证 DOOM 可运行：Notepad/Settings 已延迟，
-               这里自动拉起 DOOM（仍可用 Ctrl+Alt+D 重新聚焦/恢复）。 */
-            if (lowMemMode) {
-                wm_client_spawn(comp, &fb, "/mp/doom.elf", "DOOM",
-                                640u, 440u, 0xFF000000u, 120u, 60u);
-            }
-        }
-    }
-
-    /* 内存分档（与 DOOM zone/启动策略共用；QEMU -m64M 时总量约 56MiB）。 */
+    /* 内存分档（QEMU -m64M 时总量约 56MiB）。 */
 
     /* ---- Installer / Settings ------------------------------------------------
        Installer 不随桌面自动启动：首启时 Settings 窗口显示 "press I to run
        Installer"，用户按 I（或 Ctrl+Alt+I）再拉起它。这样安装写盘发生在桌面
-       完成启动之后，避免与启动期大量并发 FS 读（DOOM WAD/字体/程序加载）
+       完成启动之后，避免与启动期大量并发 FS 读（字体/程序加载）
        叠在一起；安装完成后 Settings 重新读 index。
        Settings: 自动拉起并置顶（桌面设置 + .lua 加载界面）。低内存下优先保证
-       桌面应用常驻；DOOM 由 Ctrl+Alt+D 按需独占（切换时关闭其它重型窗口）。 */
+       桌面应用常驻。 */
     WmClient* bootSettingsClient = nullptr;
     if (!lowMemMode) {
         bootSettingsClient =
@@ -2599,13 +2541,6 @@ int main(){
             if (ln > 0)
                 syscall(SYS_DBGSOUT, (uint64_t)(uintptr_t)lm, (uint64_t)ln,
                         0,0,0,0);
-        } else if (it->needsWad && !bootHasDoomWad) {
-            char lm[96];
-            int ln = snprintf(lm, sizeof(lm),
-                              "[wm] start menu: launch=DOOM skipped (no WAD)\n");
-            if (ln > 0)
-                syscall(SYS_DBGSOUT, (uint64_t)(uintptr_t)lm, (uint64_t)ln,
-                        0,0,0,0);
         } else {
             raise_or_spawn(it->title, it->elf, it->w, it->h,
                            it->paper, it->dx, it->dy, it->kind == 3);
@@ -2829,10 +2764,7 @@ int main(){
                         else if (k == 'i' || k == 'I')
                             shortcutDirty |= raise_or_spawn("Installer", "/mp/installer.elf",
                                                             560u, 380u, 0xFF14141Au, 70u, 60u);
-                        else if ((k == 'd' || k == 'D') && bootHasDoomWad)
-                            shortcutDirty |= raise_or_spawn("DOOM", "/mp/doom.elf",
-                                                            640u, 440u, 0xFF000000u, 120u, 60u);
-                        /* Ctrl+Alt+D 已被 DOOM 占用，DOS 控制台固定用 T。 */
+                        /* DOS 控制台固定用 T。 */
                         else if (k == 't' || k == 'T')
                             shortcutDirty |= raise_or_spawn("DOS", "/mp/dos.elf",
                                                             660u, 272u, 0xFF000000u, 90u, 60u);

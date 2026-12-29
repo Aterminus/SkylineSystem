@@ -11,7 +11,7 @@
  *       char magic[8]      "SKYOS1\0\0"
  *       u32  version       1
  *       u32  entry_count
- *       u32  flags         bit0 = 含 data/doom.wad；其余保留 0
+ *       u32  flags         reserved，固定写 0
  *       u32  reserved      0
  *     每条 entry:
  *       u16  path_len      安装路径（相对 /mp/system/，"/" 分隔，不含 ".."）
@@ -38,8 +38,7 @@
  * 一致性有构建期证据。
  *
  * 用法：
- *   build_os_pkg                       默认：不含 doom.wad
- *   build_os_pkg --with-doom-wad
+ *   build_os_pkg
  *   build_os_pkg --root <dir> --out /tmp/os.pkg
  * ==========================================================================*/
 #include "skytool.h"
@@ -47,7 +46,6 @@
 static const unsigned char MAGIC[8] = { 'S', 'K', 'Y', 'O', 'S', '1', 0, 0 };
 #define PKG_VERSION   1u
 #define PKG_BLOCK     (64u * 1024u)
-#define PKG_FLAG_WAD  (1u << 0)
 #define HEADER_SIZE   24u
 
 typedef struct {
@@ -78,12 +76,10 @@ static const struct { const char *install_path; const char *rel; } FIXED_ENTRIES
 #define N_FIXED (sizeof FIXED_ENTRIES / sizeof FIXED_ENTRIES[0])
 
 static const char *PROGRAM_ELFS[] = {
-    "desktop", "notepad", "settings", "installer", "doom",
+    "desktop", "notepad", "settings", "installer",
     "explorer", "hw", "hw2", "dos"
 };
 #define N_PROGRAMS (sizeof PROGRAM_ELFS / sizeof PROGRAM_ELFS[0])
-
-static const char *DOOM_WAD = "programs/PureDOOM/doom.wad";
 
 /* ---- LZ4 block 压缩 ------------------------------------------------------ */
 
@@ -246,7 +242,7 @@ static int entry_cmp(const void *a, const void *b)
     return strcmp(x->install_path, y->install_path);
 }
 
-static void collect_entries(const char *root, int with_wad)
+static void collect_entries(const char *root)
 {
     for (size_t i = 0; i < N_FIXED; i++)
         add_entry(root, FIXED_ENTRIES[i].install_path, FIXED_ENTRIES[i].rel);
@@ -255,16 +251,6 @@ static void collect_entries(const char *root, int with_wad)
         snprintf(ip, sizeof ip, "programs/%s.elf", PROGRAM_ELFS[i]);
         snprintf(rel, sizeof rel, "programs/bin/%s.elf", PROGRAM_ELFS[i]);
         add_entry(root, ip, rel);
-    }
-    if (with_wad) {
-        add_entry(root, "data/doom.wad", DOOM_WAD);
-    } else {
-        char *p = sky_path_join(root, DOOM_WAD);
-        if (sky_file_exists(p))
-            printf("[os-pkg] note: %s present but excluded "
-                   "(use --with-doom-wad to include; keeps QEMU install fast)\n",
-                   DOOM_WAD);
-        free(p);
     }
     if (g_nentries > 1) qsort(g_entries, g_nentries, sizeof(pkg_entry_t), entry_cmp);
 }
@@ -464,12 +450,11 @@ static void self_test(const char *pkg_path)
 int main(int argc, char **argv)
 {
     char *root_arg = NULL, *out_arg = NULL;
-    int with_wad = 0, no_self_test = 0;
+    int no_self_test = 0;
     sky_args_t a;
     sky_args_init(&a);
     sky_args_opt(&a, "--root", &root_arg, NULL);
     sky_args_opt(&a, "--out", &out_arg, NULL);
-    sky_args_opt(&a, "--with-doom-wad", NULL, &with_wad);
     sky_args_opt(&a, "--no-self-test", NULL, &no_self_test);
     sky_args_parse(&a, argc, argv);
 
@@ -496,7 +481,7 @@ int main(int argc, char **argv)
     }
 
     double t0 = sky_mono_sec();
-    collect_entries(root, with_wad);
+    collect_entries(root);
     if (g_nentries == 0) {
         fprintf(stderr, "[os-pkg] ERROR: no source files found under %s\n", root);
         return 1;
@@ -514,11 +499,7 @@ int main(int argc, char **argv)
         if (index[i].method == 1) lz4_files++; else raw_files++;
     }
 
-    uint32_t flags = 0;
-    if (with_wad) {
-        for (size_t i = 0; i < g_nentries; i++)
-            if (!strcmp(g_entries[i].install_path, "data/doom.wad")) flags |= PKG_FLAG_WAD;
-    }
+    uint32_t flags = 0;   /* 保留字段，固定 0 */
 
     unsigned char header[HEADER_SIZE];
     memcpy(header, MAGIC, 8);

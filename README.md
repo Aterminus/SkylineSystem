@@ -153,7 +153,7 @@
          ↓
 sti 前单线程 KMOD_SELFTEST（14 个用例，含加载/回滚/热替换/座位/共享服务/动态注入）
          ↓
-sti + SCHED_VEC IPI → 调度器接管 → 桌面/DOOM/lwIP
+sti + SCHED_VEC IPI → 调度器接管 → 桌面/lwIP
 ```
 
 串口实测片段：
@@ -192,14 +192,14 @@ SkylineSystem/
 │   ├── include/kmod/           #   ABI / manifest / 组件宏 / 契约 / 共享服务 / kdll 注入面
 │   ├── bin-x86_64/             #   kernel + components/**/*.ko + modules/*.ko + modules.saf
 │   └── Makefile                #   组件 .ko + demo .ko + SAF 打包
-├── programs/                   # 用户态：desktop（WM+合成器）、helloworld、PureDOOM…
+├── programs/                   # 用户态：desktop（WM+合成器）、helloworld…
 ├── lib/                        # 用户态 libc / 图形库
 ├── ablib/                      # 高频 libc 原语（memops/AVX 分发）+ freestanding 头
 ├── tests/                      # 宿主测试套件（含 tests/kmod 模块/组件门禁）
 ├── docs/                       # 设计文档（见 §6）
 ├── boot/                       # SkylineBoot：自研 BIOS/UEFI 引导器与 SBP v1 协议
 ├── res/                        # skyboot.cfg、SAF 打包、QEMU/测试脚本
-├── disk.img                    # 用户程序 ext4 镜像（desktop/DOOM 等）
+├── disk.img                    # 用户程序 ext4 镜像（desktop 等）
 └── Makefile                    # 顶层构建：ISO / HDD / run / clean / cm
 ```
 
@@ -239,8 +239,7 @@ AUTO→PMU（复现见 `tests/pmu/`）。`/mp/sched.mode` 可在启动时切换�
 
 - 并行分条合成已恢复（最多 3 条带：主线程条带 0 + 2 个 worker，pin 到其它核）。
   实测（4 vCPU QEMU，开/关开始菜单 12 次）：合成中位 **10.1ms**，单线程基线
-  **26.0ms**（同机同负载），约 2.6x；条带数上限 3 是为了留一个核给 DOOM/客户端
-  （2026-10 的 3-worker + 自旋版本曾把 DOOM `R_InitData` 从 +8.6s 拖到 +18.2s）。
+  **26.0ms**（同机同负载），约 2.6x；条带数上限 3 是为了给客户端留一个核。
 - 屏障是按条带的 generation 计数（`worker_done_seq_[id] == frame_seq_`）而不是
   共享计数器，迟到帧的 ack 不会满足当前帧；超时降级只补画"worker 没在写"的
   条带，并等待在飞 worker 退出后再改链表。
@@ -266,20 +265,12 @@ AUTO→PMU（复现见 `tests/pmu/`）。`/mp/sched.mode` 可在启动时切换�
 - 子进程退出事件：内核在 `FinalizeProcExit`/`DeleteProc` 把 `{pid, code}` 推入
   父进程 ring，桌面每帧通过 syscall 31 `child_event` 立即回收窗口；不再依赖
   500ms `sys_kill(pid,0)` 轮询（仅保留 2s 兜底）。
-- 64MB 低内存模式：`<80MiB` 时自动启动 Console + DOOM，Notepad/Settings
-  延迟（Ctrl+Alt+N/S 可按需拉起），把 56MiB 优先给 DOOM；`Ctrl+Alt+D` 始终可
-  raise/restore/spawn DOOM。PureDOOM zone 按内存分档（DOOM_TINY 下 ≤80MiB 为 8MiB）并
-  在 64MB QEMU 下验证可 init/持续渲染。完整说明与 QEMU 证据见
+- 64MB 低内存模式：`<80MiB` 时自动启动 Console，Notepad/Settings 延迟
+  （Ctrl+Alt+N/S 可按需拉起），把内存优先留给 Console 与桌面。详见
   [docs/desktop-features.md](docs/desktop-features.md)。
-- DOOM_TINY 极限压缩：帧缓冲别名 + 去 RGBA 副本，固定 buffer 由 640KiB
-  降到 65KiB（省 575KiB）；WAD trim 删除音频 lump
-  `11,159,840 → 9,071,551 B`；ADPCM-XQ 思路的 IMA-ADPCM 工具 3.93:1。
-  详见 [docs/doom-extreme.md](docs/doom-extreme.md)。
-- 键盘兜底入口：`Ctrl+Alt+C/M/H` 聚焦 Console、切换最大化、最小化焦点窗口；
-  `Ctrl+Alt+D` 拉起 DOOM。
+- 键盘兜底入口：`Ctrl+Alt+C/M/H` 聚焦 Console、切换最大化、最小化焦点窗口。
 
-已知边界：56MiB 可用内存下 DOOM 与 Notepad/Settings 同时常驻会触发 PMM
-OOM；低内存模式优先 DOOM，桌面应用延迟/独立启动。详见
+已知边界：低内存模式下桌面应用延迟/独立启动。详见
 [docs/desktop-features.md](docs/desktop-features.md) 与
 [docs/gui.md](docs/gui.md)。
 
@@ -305,7 +296,7 @@ OOM；低内存模式优先 DOOM，桌面应用延迟/独立启动。详见
 - 网络：e1000 + lwIP 已接线：DHCP、ICMP ping、UDP/TCP 收发（QEMU slirp）；
   见 [docs/network.md](docs/network.md)。
 - 用户态：自有 libc/`printf`、ELF 加载器、线程 + TLS、共享内存；`programs/` 内
-  自带桌面、终端、PureDOOM 等。
+  自带桌面、终端等。
 
 ### 3.5 工具链与构建
 
@@ -360,7 +351,7 @@ sky.set_window_style{
   6 个主题/配置资源安装的同时，读取构建期生成的 `/mp/os.pkg`
   （`SKYOS1` 容器 + 64KiB LZ4 block），递归 `mkdir`（syscall 22）并流式解压
   安装到 `/mp/system`：kernel、modules.saf（58 个 `.ko`）、SkylineBoot 配置/引导文件、libsky、
-  desktop/notepad/settings/installer/doom 等程序以及 desktop.lua；写
+  desktop/notepad/settings/installer 等程序以及 desktop.lua；写
   `/mp/system/os.manifest`。首启由 Settings 提示 + `I` / Ctrl+Alt+I 拉起；
 - 构建：`make os-pkg`（生成 `programs/bin/os.pkg` 并 e2cp 到 `disk.img:/os.pkg`；
   `cm`/`ma` 在 kernel/programs 后自动调用）；
@@ -370,7 +361,7 @@ sky.set_window_style{
 - Notepad 增加 Ctrl+O Open 文件对话框（读 `/mp/files.index`）、
   Ctrl+W Close 对话框（Save and Close / Discard / Cancel）、Ctrl+S 保存；
 - 开始菜单（任务栏最左侧按钮 / Ctrl+Alt+B）：WM 自绘的最高 z 层
-  overlay，列出 Explorer / Notepad / Settings / Setup / DOOM / Console / About；
+  overlay，列出 Explorer / Notepad / Settings / Setup / Console / About；
   鼠标点击或 Up/Down/Enter/Esc 键盘导航，点击外部关闭；菜单打开时键盘焦点
   钉在 WM 自己的 reader slot，Esc 不会误关当前应用；
 - Explorer 文件浏览器（`programs/explorer/`，Ctrl+Alt+E 或菜单首项）：
@@ -379,10 +370,9 @@ sky.set_window_style{
   旧内核（槽 23 仍 reserved）自动降级到 `/mp/files.index`；
 - 桌面全局快捷键：Ctrl+Alt+B 开始菜单、Ctrl+Alt+E Explorer、
   Ctrl+Alt+S Settings、Ctrl+Alt+N Notepad、Ctrl+Alt+I Setup、
-  Ctrl+Alt+D DOOM、Ctrl+Alt+C/M/H 窗口键盘兜底；
+  Ctrl+Alt+C/M/H 窗口键盘兜底；
 - 详见 [docs/desktop-features.md](docs/desktop-features.md)，QEMU 自动验证脚本：
   `res/scripts/test/desktop_features_smoke.ps1`、`res/scripts/test/setup_os_smoke.ps1`、
-  `res/scripts/test/doom_compact_smoke.ps1`、
   `tools/bin/start_explorer_smoke`。
 
 ---
@@ -475,7 +465,7 @@ make -C kernel modules-check          # 58/58 [OK]
 - `SkylineSystem-x86_64.hdd` — 可选 HDD 镜像：`make all-hdd`
 - `kernel/bin-x86_64/modules.saf` — 58 个 DynModule（40 组件 + 18 demo）
 - `kernel/bin-x86_64/components/**/*.ko` — 40 个组件 .ko 的中间产物
-- `disk.img` — 用户程序 ext4 镜像（desktop/DOOM 等）；已存在时 `make cm` 不会重建，
+- `disk.img` — 用户程序 ext4 镜像（desktop 等）；已存在时 `make cm` 不会重建，
   需要全新文件系统请手动删除。
 
 > [!NOTE]
@@ -603,8 +593,6 @@ Installer / Settings / Notepad 对话框门禁（QEMU HMP 注入按键 + 串口�
 ```powershell
 pwsh -File res/scripts/test/desktop_features_smoke.ps1 -Root C:\ZSY\SkylineSystem
 pwsh -File res/scripts/test/setup_os_smoke.ps1          # Setup 安装整个 OS
-pwsh -File res/scripts/test/doom_compact_smoke.ps1      # DOOM_TINY
-pwsh -File res/scripts/test/doom_compact_smoke.ps1 -MemMB 64
 ```
 
 GitHub Actions 的 `.github/workflows/ci.yml` 已接入宿主套件、kmod/ASAN、stdc、静态分析与金样门禁，
@@ -619,30 +607,6 @@ make -C kernel modules-check             # .ko 段/重定位白名单
 cd kernel && make kaslr-check            # KASLR 32 位重定位清零检查
 readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
 ```
-
----
-
-## 7. 文档
-
-完整文档索引见 [docs/README.md](docs/README.md)。常用入口：
-
-| 文档 | 内容 |
-|---|---|
-| [kernel-modules.md](docs/kernel-modules.md) | kmod ABI、ET_REL 加载器、拓扑图、能力、事务加载/回滚、热替换、席位、Tier0 共享服务 |
-| [kernel-components.md](docs/kernel-components.md) | 全内核组件化台账：Tier 划分、内建组件线格式、启动映射、契约清单、迁移状态与路线图 |
-| [architecture.md](docs/architecture.md) | 分层、目录、启动序列（Tier0 + 组件拓扑） |
-| [scheduler.md](docs/scheduler.md) | EEVDF（START_DEBIT、±2S lag、加权虚拟 deadline、avg-cap 预算）+ AUTO/RIP/PMU 反馈、1ms LAPIC 重臂与 HPET 细时钟、唤醒/tick-gap/慢 syscall 诊断（含"它不做什么"说明） |
-| [memory.md](docs/memory.md) | 4 级页表、大页、CoW、SLUB、TLB shootdown、W^X |
-| [smp.md](docs/smp.md) | AP bring-up、per-CPU、GS base、XSave、SMAP/SMEP |
-| [syscall.md](docs/syscall.md) | 非 POSIX syscall ABI 参考 |
-| [gui.md](docs/gui.md) | 并行软件合成器、窗口层、光标层、SDF 圆角/阴影与已知缺陷 |
-| [filesystems.md](docs/filesystems.md) | VFS / SAF / 原创 SkyExt4 / 原创 SkyFAT / 每 CPU 文件缓存 |
-| [network.md](docs/network.md) | e1000 驱动 + lwIP 移植、DHCP/ping/TCP 与边界 |
-| [lua-desktop.md](docs/lua-desktop.md) | 桌面 Lua 主题脚本（LuaJIT 2.1，`lib/bin/luajit.so`）：预置 `wallpaper` FrameBuffer 变量（addr/width/height/pitch + 绘制方法）、`sky.set_window_style` 窗口主题、Lua 5.1 语法注意事项、freestanding 构建开关、标准 C 补充与 QEMU 截图门禁 |
-| [desktop-features.md](docs/desktop-features.md) | Setup 安装整个 OS（SKYOS1/LZ4 + mkdir syscall + manifest）、Settings/Lua 主题、Notepad 对话框、开始菜单 + Explorer（readdir syscall 23）、桌面快捷键、命令邮箱、QEMU 验证与 AHCI/ext4 SMP 修复 |
-| [doom-extreme.md](docs/doom-extreme.md) | DOOM_TINY 极限压缩：帧缓冲别名、去 RGBA 副本（省 575KiB）、WAD trim（11.16→9.07MB）、ADPCM 工具、64MiB zone=8 与 RP2040 对照 |
-| [stability-report.md](docs/stability-report.md) · [stability-audit.md](docs/stability-audit.md) | 长稳运行报告与稳定性审计 |
-| [../SECURITY.md](SECURITY.md) | 安全状态、明确边界、已知风险与漏洞上报流程 |
 
 ---
 
@@ -673,13 +637,11 @@ readelf -r kernel/bin-x86_64/kernel | grep 32S   # 应为空
    持锁的 `file_cache_idle_handler` 同核自死锁）；LRU/ART 衰减移到
    `file_cache_maybe_decay()`，由 get/put/idle 在进程上下文推进。其余并发
    缺口与根治方向记录在 [kernel-components.md §11](docs/kernel-components.md)。
-7. GUI/DOOM 内存与 Setup 边界：56MiB 可用内存下 DOOM 与
-   Notepad/Settings 同时常驻会触发 PMM OOM；低内存模式优先 DOOM、桌面应用
-   延迟。Setup 安装的是完整 OS 系统树到 ext4 `/mp/system`，不做分区/MBR/
-   SkylineBoot 的裸机写盘；默认不复制专有 doom.wad/TTF。DOOM_TINY
-   压的是固定 buffer/WAD 音频体积，不是 RP2040 384KB 级别。
+7. GUI 内存与 Setup 边界：低内存模式下桌面应用（Notepad/Settings）延迟启动。
+   Setup 安装的是完整 OS 系统树到 ext4 `/mp/system`，不做分区/MBR/
+   SkylineBoot 的裸机写盘；默认不复制 TTF。
 8. 调度器进度反馈没有大规模量化基准：默认 `AUTO`（PMU 可用则启用模式 2，否则关闭；RIP 仅在显式
-   设置时启用），已有 DOOM A/B（33.96 vs 33.84 FPS，在噪声内）与唤醒延迟观测，但不宣称性能收益。
+   设置时启用），有唤醒延迟观测，但不宣称性能收益。
 9. 调度器/PMU 未完成项：`fread`/`load` 的长关中断段已用 `[syscall] slow` 定位但尚未修复；
    间歇性停摆的根因仍在查（kmod 锁自旋诊断进行中）；PMU fixed0 计数、自检和 AUTO→PMU 已在
    定制 QEMU 8.2.2 TCG 原型中跑通（见 `tests/pmu/`），但真机时序、异常边界与完整事件仍待验证。

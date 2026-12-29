@@ -130,14 +130,6 @@ foreach(_asm hello filedemo)
   list(APPEND DOS_COMS "${_com}")
 endforeach()
 
-# PureDOOM: single C TU, gnu17, compact build.
-sky_program(PureDOOM doom
-  SOURCES "${SKY_ROOT_DIR}/programs/PureDOOM/skyline/doom_main.c"
-  EXTRA_FLAGS "-std=gnu17 -fno-strict-aliasing -DDOOM_TINY=1
-    -Wno-unused-variable -Wno-unused-but-set-variable -Wno-parentheses
-    -Wno-enum-compare -Wno-unknown-pragmas -Wno-sign-compare
-    -Wno-implicit-fallthrough -Wno-maybe-uninitialized")
-
 # programs.saf: pack all ELFs into one archive (res/saf/saf-make).
 set(PROGRAMS_SAF "${SKY_ROOT_DIR}/programs/programs.saf")
 add_custom_command(
@@ -149,13 +141,13 @@ add_custom_command(
           "${SKY_PROGRAMS_BIN}/hw2.elf" "${SKY_PROGRAMS_BIN}/notepad.elf"
           "${SKY_PROGRAMS_BIN}/installer.elf" "${SKY_PROGRAMS_BIN}/settings.elf"
           "${SKY_PROGRAMS_BIN}/explorer.elf" "${SKY_PROGRAMS_BIN}/dos.elf"
-          "${SKY_PROGRAMS_BIN}/doom.elf" ${DOS_COMS}
+          ${DOS_COMS}
   COMMENT "Packing programs.saf"
   VERBATIM)
 
 add_custom_target(programs
   DEPENDS prog_desktop prog_helloworld prog_helloworld2 prog_notepad
-          prog_installer prog_settings prog_explorer prog_dos prog_PureDOOM
+          prog_installer prog_settings prog_explorer prog_dos
           "${PROGRAMS_SAF}" lib_so luajit_so
   COMMAND "${CMAKE_COMMAND}"
           "-DSKY_STAGE_IMG=${SKY_ROOT_DIR}/disk.img"

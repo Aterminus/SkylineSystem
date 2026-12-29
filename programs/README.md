@@ -14,6 +14,5 @@
 | `explorer/` | 文件浏览器，用 syscall 23 `readdir` 真枚举 ext4 目录 |
 | `dos/` | DOS 相关程序，说明见 [docs/dosvm.md](../docs/dosvm.md) |
 | `helloworld/`、`helloworld2/` | 最小 ELF，用来验证加载器和 syscall 通路 |
-| `PureDOOM/` | DOOM 移植，DOOM_TINY 压缩后 64MiB 内存也能跑 |
 
 `bin/`、`object/` 是构建产物，不进版本库。产物由顶层 Makefile 打进 `disk.img` 或 `os.pkg`。
