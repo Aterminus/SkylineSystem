@@ -58,7 +58,15 @@ struct WmClient {
     bool            linux_mirrored;    /* 首帧内容是否已镜像过                 */
     uint32_t        linux_buttons;     /* 上一次样本按键位图（边沿判定用）      */
     char            linux_title[48];    /* 标题自有拷贝（desc.title 寿命不保证） */
+    char            title_buf[48];      /* 通用标题自有拷贝（异步 spawn 用）      */
 };
+
+/* ---- 异步 spawn 预加载 (性能: sys_load 不占 CPU0) ----
+ * 运行期拉起应用时, 主循环只登记请求, 由专用线程在后台 CPU 上执行
+ * sys_load(ELF+libsky 读盘/动态链接), 主循环每轮 poll 完成挂窗。
+ * 返回 nullptr 的请求会经 wm_client_poll_spawns 在后续轮次完成。 */
+void wm_client_enable_async_spawn(void);
+void wm_client_poll_spawns (Compositor& comp, FrameBuffer* fb, bool* dirty);
 
 WmClient* wm_client_spawn   (Compositor& comp, FrameBuffer* fb, const char* elf,
                              const char* title, uint32_t bodyW, uint32_t bodyH,
@@ -106,6 +114,8 @@ void      wm_client_release (Compositor& comp, int32_t mx, int32_t my,
 void      wm_client_drag_all(Compositor& comp, int32_t mx, int32_t my,
                              int32_t scrW, int32_t scrH, int32_t taskbarH);
 bool      wm_client_any_drag(void);
+/* 当前正在标题栏拖动中的客户端 (没有则 nullptr)。 */
+WmClient* wm_client_dragging(void);
 void      wm_clients_sweep  (Compositor& comp, bool* dirty);
 /* 按 pid 立即摘除一个已退出子进程的窗口（内核 child-exit 事件消费者用）。
  * 找不到（已关闭/未知 pid）返回 false。 */

@@ -9,7 +9,9 @@
 #include "sky_policy.h"
 #include "linux_gui.h"
 #include <syscall.h>
+#include <syscalln.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 /* Generic windowed-app spawn (defined in loader.cpp). */
@@ -19,6 +21,9 @@ uint64_t SpawnExternalTool(FrameBuffer* Fb, const char* title,
 uint64_t SpawnWindowedApp(FrameBuffer* Fb, const char* elf, const char* title,
                           uint32_t bodyW, uint32_t bodyH,
                           SkyWinPlacement* place, uint32_t paperRGB);
+uint64_t SpawnWindowedAppFromPid(FrameBuffer* Fb, const char* elf, const char* title,
+                          uint32_t bodyW, uint32_t bodyH,
+                          SkyWinPlacement* place, uint32_t paperRGB, uint64_t pid);
 
 /* 共享页的映射粒度 (与 loader.cpp 的 PAGE_SIZE 一致)。 */
 #define WM_SHARE_PAGE 4096UL
@@ -350,16 +355,88 @@ WmClient* wm_client_top_visible(void) {
     return best;
 }
 
-WmClient* wm_client_spawn(Compositor& comp, FrameBuffer* fb, const char* elf,
-                          const char* title, uint32_t bodyW, uint32_t bodyH,
-                          uint32_t paperRGB, uint32_t dx, uint32_t dy) {
+/* ---- 异步 spawn 预加载 ----
+ * 背景: 运行期拉起应用时 sys_load 要读 ELF + libsky.so 并做动态链接,
+ * TCG 下单次实测 1~2.4s; 它同步堵在主循环线程 (CPU0) 上, 既冻结桌面又
+ * 拖慢同核时钟 tick (光标睡眠唤醒迟滞 >2s, perf_audit/input_audit P4)。
+ * 方案: 主循环进入稳态后调用 wm_client_enable_async_spawn(), 此后
+ * wm_client_spawn 只登记请求并立即返回; 专用加载线程 (CPU3) 执行 sys_load;
+ * 主循环每轮 wm_client_poll_spawns 把加载完的 pid 映射/挂窗。 */
+struct PendingSpawn {
+    volatile uint8_t  used;
+    volatile uint8_t  state;    /* 1=请求 3=加载中 2=完成            */
+    volatile uint64_t pid;
+    char     title[40];
+    char     elf[64];
+    uint32_t bodyW, bodyH, paperRGB, dx, dy;
+};
+#define WM_PENDING_MAX 4
+static PendingSpawn g_pend[WM_PENDING_MAX];
+static bool g_async_spawn = false;
+static volatile uint32_t g_spawn_thread_started = 0;
+
+static void wm_async_log(const char* pre, const char* s) {
+    char b[112];
+    const int n = snprintf(b, sizeof(b), "[spawn] %s%s\n", pre, s ? s : "");
+    if (n > 0) syscall(SYS_DBGSOUT, (uint64_t)b, (uint64_t)n, 0, 0, 0, 0);
+}
+
+static void WmSpawnLoaderThread() {
+    for (;;) {
+        int slot = -1;
+        for (int i = 0; i < WM_PENDING_MAX; i++) {
+            if (g_pend[i].used &&
+                __atomic_load_n(&g_pend[i].state, __ATOMIC_ACQUIRE) == 1u) {
+                __atomic_store_n(&g_pend[i].state, 3u, __ATOMIC_RELEASE);
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            /* 空闲 20ms 轮询; 本线程固定在 CPU3, 不占 CPU0 桌面/光标核 */
+            syscall(SYSCALL_SLEEP_MS, 20, 0, 0, 0, 0, 0);
+            continue;
+        }
+        char elf[64];
+        memcpy(elf, g_pend[slot].elf, sizeof(elf));
+        uint64_t pid = sys_load((uint64_t)elf, 0, 0);
+        g_pend[slot].pid = pid;
+        __atomic_store_n(&g_pend[slot].state, 2u, __ATOMIC_RELEASE);
+    }
+}
+
+void wm_client_enable_async_spawn(void) {
+    g_async_spawn = true;
+    if (__atomic_exchange_n(&g_spawn_thread_started, 1u, __ATOMIC_ACQ_REL) == 0) {
+        /* hint=3: 4 vCPU 机器上独占 CPU3; 核数不足时内核回退负载选核 */
+        const long rc = (long)syscall(SYSCALL_THREAD_LAUNCH,
+                                      (uint64_t)WmSpawnLoaderThread, 3u, 3u,
+                                      0, 0, 0);
+        char m[64];
+        const int n = snprintf(m, sizeof(m),
+                               "[desktop] spawn loader thread rc=%ld\n", rc);
+        if (n > 0) syscall(SYS_DBGSOUT, (uint64_t)m, (uint64_t)n, 0, 0, 0, 0);
+    }
+}
+
+/* 成功挂窗后的公共收尾: 分配槽位 -> 建立共享页/涂装饰/启动握手 -> 注册层。
+ * preloaded_pid==0 时同步 sys_load; 否则复用后台线程已加载的 pid。 */
+static WmClient* wm_client_spawn_finish(Compositor& comp, FrameBuffer* fb,
+                                        const char* elf, const char* title,
+                                        uint32_t bodyW, uint32_t bodyH,
+                                        uint32_t paperRGB, uint32_t dx, uint32_t dy,
+                                        uint64_t preloaded_pid) {
     WmClient* c = nullptr;
     for (int i = 0; i < WM_MAX_CLIENTS; i++)
         if (!g_clients[i].used) { c = &g_clients[i]; break; }
     if (!c) return nullptr;
 
     memset(c, 0, sizeof(*c));
-    if (!SpawnWindowedApp(fb, elf, title, bodyW, bodyH, &c->place, paperRGB))
+    bool ok = preloaded_pid
+        ? (SpawnWindowedAppFromPid(fb, elf, title, bodyW, bodyH, &c->place,
+                                   paperRGB, preloaded_pid) != 0)
+        : (SpawnWindowedApp(fb, elf, title, bodyW, bodyH, &c->place, paperRGB) != 0);
+    if (!ok)
         return nullptr;
     if (!c->place.desk_surf) {
         if (c->place.client_pid) sys_kill(c->place.client_pid, 9);
@@ -367,7 +444,15 @@ WmClient* wm_client_spawn(Compositor& comp, FrameBuffer* fb, const char* elf,
     }
 
     c->used     = true;
-    c->title    = title;
+    /* 标题自有拷贝: 异步路径的标题来自待处理槽, 槽位会被回收 */
+    {
+        size_t n = 0;
+        if (title) while (n + 1 < sizeof(c->title_buf) && title[n]) {
+            c->title_buf[n] = title[n]; n++;
+        }
+        c->title_buf[n] = 0;
+    }
+    c->title    = c->title_buf;
     c->paperRGB = paperRGB;
     c->bodyW    = bodyW;
     c->bodyH    = bodyH;
@@ -389,6 +474,60 @@ WmClient* wm_client_spawn(Compositor& comp, FrameBuffer* fb, const char* elf,
     }
     wm_diag_str("spawn", title);
     return c;
+}
+
+WmClient* wm_client_spawn(Compositor& comp, FrameBuffer* fb, const char* elf,
+                          const char* title, uint32_t bodyW, uint32_t bodyH,
+                          uint32_t paperRGB, uint32_t dx, uint32_t dy) {
+    if (g_async_spawn && elf && title) {
+        /* 已在途的同标题请求不重复排队 */
+        for (int i = 0; i < WM_PENDING_MAX; i++)
+            if (g_pend[i].used && strcmp(g_pend[i].title, title) == 0)
+                return nullptr;
+        int slot = -1;
+        for (int i = 0; i < WM_PENDING_MAX; i++)
+            if (!g_pend[i].used) { slot = i; break; }
+        if (slot < 0) return nullptr;
+        PendingSpawn& p = g_pend[slot];
+        p.pid = 0;
+        p.state = 0;
+        {
+            size_t n = 0;
+            while (n + 1 < sizeof(p.title) && title[n]) { p.title[n] = title[n]; n++; }
+            p.title[n] = 0;
+            n = 0;
+            while (n + 1 < sizeof(p.elf) && elf[n]) { p.elf[n] = elf[n]; n++; }
+            p.elf[n] = 0;
+        }
+        p.bodyW = bodyW; p.bodyH = bodyH; p.paperRGB = paperRGB;
+        p.dx = dx; p.dy = dy;
+        p.used = 1;
+        __atomic_store_n(&p.state, 1u, __ATOMIC_RELEASE);
+        wm_async_log("enqueue ", title);
+        return nullptr;   /* 立即返回: 完成后由 poll 挂窗并置 dirty */
+    }
+    return wm_client_spawn_finish(comp, fb, elf, title, bodyW, bodyH,
+                                  paperRGB, dx, dy, 0);
+}
+
+void wm_client_poll_spawns(Compositor& comp, FrameBuffer* fb, bool* dirty) {
+    for (int i = 0; i < WM_PENDING_MAX; i++) {
+        PendingSpawn& p = g_pend[i];
+        if (!p.used) continue;
+        if (__atomic_load_n(&p.state, __ATOMIC_ACQUIRE) != 2u) continue;
+        uint64_t pid = p.pid;
+        WmClient* c = nullptr;
+        if ((int64_t)pid > 0) {
+            c = wm_client_spawn_finish(comp, fb, p.elf, p.title, p.bodyW, p.bodyH,
+                                       p.paperRGB, p.dx, p.dy, pid);
+        } else {
+            wm_async_log("load FAILED ", p.title);
+        }
+        p.used = 0;
+        p.state = 0;
+        p.pid = 0;
+        if (c && dirty) *dirty = true;
+    }
 }
 
 WmClient* wm_client_spawn_external(Compositor& comp, FrameBuffer* fb,
@@ -802,6 +941,12 @@ bool wm_client_any_drag(void) {
     for (int i = 0; i < WM_MAX_CLIENTS; i++)
         if (g_clients[i].used && g_clients[i].dragging) return true;
     return false;
+}
+
+WmClient* wm_client_dragging(void) {
+    for (int i = 0; i < WM_MAX_CLIENTS; i++)
+        if (g_clients[i].used && g_clients[i].dragging) return &g_clients[i];
+    return nullptr;
 }
 
 void wm_clients_sweep(Compositor& comp, bool* dirty) {

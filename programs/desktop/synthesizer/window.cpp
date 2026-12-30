@@ -3,6 +3,7 @@
 
 // synthesizer/window.cpp — double-buffered horizontal-strip compositor
 #include <synthesizer/window.h>
+#include <graphic/winstyle.h>
 #include <syscall.h>
 #include <syscalln.h>   /* SYSCALL_SLEEP_MS */
 #include <stdlib.h>
@@ -132,7 +133,9 @@ static inline void blend_row_argb(uint32_t* dst, const uint32_t* src, uint32_t n
             memcpy(dst + i, src + i, (size_t)(j - i) * sizeof(uint32_t));
             i = j;
         } else if (a == 0u) {
-            ++i;                                   /* keep what is underneath */
+            uint32_t j = i + 1;                    /* keep what is underneath */
+            while (j < n && src[j] == 0u) ++j;
+            i = j;
         } else {
             dst[i] = src_over_argb(src[i], dst[i]);
             ++i;
@@ -592,8 +595,10 @@ void Compositor::RaiseWindow(Window* w) {
 /*  Because dst is off-screen, the clear-to-black transient is never visible. */
 /* ========================================================================== */
 void Compositor::ComposeStripToBack(uint32_t id) {
-    ComposeRangeToBack(strips_[id].y0, strips_[id].y1,
-                       (id < COMP_CPUS_SANITY) ? stage_[id] : nullptr, true);
+    /* 直写扫描出缓冲 (stage = nullptr): 逐行单趟合成, 一行只有在背景与所有
+   窗口都叠好之后才会被写回 (旧的两遍: 先铺整屏背景再叠窗口才会闪)。
+   QEMU/TCG 下省掉的整屏暂存行 memcpy 约占单帧合成成本的三成。 */
+    ComposeRangeToBack(strips_[id].y0, strips_[id].y1, nullptr, true);
 }
 
 /* 所有可见"内容窗口"覆盖的屏幕行带 (无内容窗口时 *y0 >= *y1)。
@@ -640,133 +645,196 @@ void Compositor::ComputeCoverSpan(uint32_t* y0, uint32_t* y1) const {
 #endif
 
 void Compositor::ComposeRangeToBack(uint32_t ry0, uint32_t ry1, uint32_t* stage,
-                                    bool allow_skip) {
+                                    bool allow_skip, int32_t cx0, int32_t cx1) {
     uint32_t*      dst   = back_;                 /* 扫描出缓冲 (或合成目标) */
     const uint32_t pitch = (uint32_t)screen_.PixelsPerScanLine;
     const uint32_t sw    = (uint32_t)screen_.Width;
-    const uint32_t row_bytes = sw * COMP_BPP;
+    const uint32_t H     = (uint32_t)screen_.Height;
     const bool     force = force_full_ != 0;
     /* 背景可能是紧凑排布 (bg_pitch_ == Width); 未设置时退回扫描出 pitch */
     const uint32_t bgp = bg_pitch_ ? bg_pitch_ : pitch;
 
-    for (uint32_t y = ry0; y < ry1; y++) {
-        /* 先扫一遍本行: 最上层盖住它的窗口是谁, 以及有没有"内容窗口"
-           (壁纸窗口不算内容 —— 它就是 background_ 那份缓冲)。
-           (窗口数很少, 这一趟比一次整行 memcpy 便宜得多) */
-        const Window* top = nullptr;
-        bool content = false;
-        for (const CompLayer* L = layer_head_; L; L = L->l_next) {
-            for (const CompWinNode* node = L->win_head; node; node = node->next) {
-                const Window* w = node->win;
-                if (!node->visible || !w || w->FbAddr == 0) continue;
-                if ((int64_t)y <  (int64_t)w->PosY) continue;
-                if ((int64_t)y >= (int64_t)w->PosY + (int64_t)w->SizeY) continue;
-                const int64_t cx0 = max_i64((int64_t)w->PosX, 0);
-                const int64_t cx1 = min_i64((int64_t)w->PosX + (int64_t)w->SizeX, (int64_t)sw);
-                if (cx0 >= cx1) continue;
-                if (!comp_is_bg_window(w, background_, sw,
-                                       (uint32_t)screen_.Height)) content = true;
-                top = w;                 /* 自底向上遍历, 最后一次命中即最上层 */
+    /* 本次合成的 x 裁剪范围 (整屏时为 [0, sw))。 */
+    int32_t clip0 = (cx0 >= 0) ? cx0 : 0;
+    int32_t clip1 = (cx1 >= 0) ? cx1 : (int32_t)sw;
+    if (clip0 < 0) clip0 = 0;
+    if (clip1 > (int32_t)sw) clip1 = (int32_t)sw;
+    if (clip0 >= clip1) return;
+    const uint32_t clip_bytes = (uint32_t)(clip1 - clip0) * COMP_BPP;
+
+    /* ---- B2: 每帧只走一次链表, 把与本次范围相交的可绘制窗口拍平成连续数组 ----
+       旧实现的每一行都要遍历两遍 layer→window 链表 (第一遍找 top/content,
+       第二遍叠加)。窗口一多 (9~10 个) 指针追逐在 TCG 上非常贵。现在:
+         - 遍历一次链表, 过滤出与本帧 y 范围以及 x 裁剪相交的窗口;
+         - 同时为半透明窗口算出"不透明内部矩形" (圆角/阴影之外的区域,
+           采样验证 alpha 全 255), 行叠加时内部直接 memcpy, 只有边缘才逐像素
+           混合 —— 以前整窗每一行每一像素都在扫 alpha。 */
+    struct PlanItem {
+        const Window* w;
+        int32_t x0, x1;         /* 裁剪后的屏幕 x 范围 */
+        int32_t y0, y1;         /* 屏幕 y 范围 */
+        int32_t ix0, ix1;       /* 不透明内部矩形 x (屏幕坐标) */
+        int32_t iy0, iy1;       /* 不透明内部矩形 y */
+        uint8_t bg;
+        uint8_t opaque;
+    };
+    enum { PLAN_MAX = 64 };
+    const int32_t INSET = (int32_t)SKYWIN_SHADOW + 20;   /* 阴影 + 最大圆角 */
+    PlanItem plan[PLAN_MAX];
+    int32_t nplan = 0;
+    for (const CompLayer* L = layer_head_; L && nplan < PLAN_MAX; L = L->l_next) {
+        for (const CompWinNode* node = L->win_head; node && nplan < PLAN_MAX;
+             node = node->next) {
+            const Window* w = node->win;
+            if (!node->visible || !w || w->FbAddr == 0) continue;
+            const int64_t wx0 = (int64_t)w->PosX;
+            const int64_t wy0 = (int64_t)w->PosY;
+            const int64_t wx1 = wx0 + (int64_t)w->SizeX;
+            const int64_t wy1 = wy0 + (int64_t)w->SizeY;
+            if (wy1 <= (int64_t)ry0 || wy0 >= (int64_t)ry1) continue;
+            int64_t ax0 = max_i64(wx0, (int64_t)clip0);
+            int64_t ax1 = min_i64(wx1, (int64_t)clip1);
+            if (ax0 >= ax1) continue;
+
+            PlanItem& it = plan[nplan++];
+            it.w  = w;
+            it.x0 = (int32_t)ax0;
+            it.x1 = (int32_t)ax1;
+            it.y0 = (int32_t)(wy0 < 0 ? 0 : wy0);
+            it.y1 = (int32_t)(wy1 > (int64_t)H ? H : wy1);
+            it.bg = comp_is_bg_window(w, background_, sw, H) ? 1u : 0u;
+            it.opaque = 0;
+            it.ix0 = it.ix1 = it.iy0 = it.iy1 = 0;
+            if (w->HasAlpha &&
+                w->SizeX > (uint32_t)(2 * INSET + 4) &&
+                w->SizeY > (uint32_t)(2 * INSET + 4)) {
+                const uint32_t sx0 = (uint32_t)INSET;
+                const uint32_t sx1 = w->SizeX - (uint32_t)INSET - 1u;
+                const uint32_t sy0 = (uint32_t)INSET;
+                const uint32_t sy1 = w->SizeY - (uint32_t)INSET - 1u;
+                const uint32_t* fb = (const uint32_t*)w->FbAddr;
+                const uint32_t sxm = w->SizeX / 2u, sym = w->SizeY / 2u;
+                uint32_t m = fb[(uint64_t)sy0 * w->SizeX + sx0] >> 24;
+                m &= fb[(uint64_t)sy0 * w->SizeX + sx1] >> 24;
+                m &= fb[(uint64_t)sy1 * w->SizeX + sx0] >> 24;
+                m &= fb[(uint64_t)sy1 * w->SizeX + sx1] >> 24;
+                m &= fb[(uint64_t)sym * w->SizeX + sxm] >> 24;
+                if (m == 255u) {
+                    it.opaque = 1;
+                    int64_t ix0 = wx0 + INSET, ix1 = wx1 - INSET;
+                    it.ix0 = (int32_t)max_i64(ix0, (int64_t)clip0);
+                    it.ix1 = (int32_t)min_i64(ix1, (int64_t)clip1);
+                    it.iy0 = (int32_t)(wy0 + INSET);
+                    it.iy1 = (int32_t)(wy1 - INSET);
+                }
             }
         }
-        const bool cur_row = (cur_visible_ != 0) &&
+    }
+
+    const int32_t curx0 = cur_x_ < 0 ? 0 : cur_x_;
+    const int32_t curx1 = min_i64((int64_t)cur_x_ + SKY_CURS, (int64_t)sw);
+    const bool cur_in_clip = (cur_visible_ != 0) &&
+                             (clip0 <= curx0) && (clip1 >= curx1);
+
+    for (uint32_t y = ry0; y < ry1; y++) {
+        /* 本行: 最上层盖住它的窗口 + 是否有内容窗口 (壁纸窗不算内容) */
+        const Window* top = nullptr;
+        bool content = false;
+        for (int32_t i = 0; i < nplan; i++) {
+            const PlanItem& it = plan[i];
+            if ((int32_t)y < it.y0 || (int32_t)y >= it.y1) continue;
+            if (!it.bg) content = true;
+            top = it.w;
+        }
+        const bool cur_row = cur_in_clip &&
                              ((int32_t)y >= cur_y_) && ((int32_t)y < cur_y_ + SKY_CURS);
         const bool dyn_row = (((int32_t)y >= dyn_y0_) && ((int32_t)y < dyn_y1_)) ||
                              (((int32_t)y >= dyn2_y0_) && ((int32_t)y < dyn2_y1_));
 
-        /* ---- 快路 1: 静态背景行整行跳过 -------------------------------
-           本帧没有内容窗口盖住、光标也不在本行, 上一帧同样没有 ——
-           帧缓冲里那一行早就是壁纸了, 重新搬一遍壁纸再搬回去毫无意义。
-           桌面常态 (620x400 的窗口 + 1280x800 屏) 能省掉约 400 行,
-           约等于整帧 4 MB 的无用搬运。任务栏行带 (dyn) 永远不跳。 */
+        /* ---- 快路 1: 静态背景行整行跳过 ---- */
         if (allow_skip && !force && !content && !cur_row && !dyn_row &&
             !((int64_t)y >= (int64_t)cov_y0_ && (int64_t)y < (int64_t)cov_y1_))
             continue;
 
-        /* ---- 快路 2: 整行被一个不透明窗口盖满, 且光标不在本行 ---------
-           一次 memcpy 直出。省掉"壁纸行 + 窗口叠加 + 暂存行回写"三遍,
-           最大化窗口 (最常见的桌面状态) 就靠这条路径把整屏成本降到 1/3。 */
+        /* ---- 快路 2: 整段被一个不透明窗口盖满, 且光标不在本行 ---- */
         if (top && !cur_row && !top->HasAlpha &&
-            (int64_t)top->PosX <= 0 &&
-            (int64_t)top->PosX + (int64_t)top->SizeX >= (int64_t)sw) {
+            (int64_t)top->PosX <= (int64_t)clip0 &&
+            (int64_t)top->PosX + (int64_t)top->SizeX >= (int64_t)clip1) {
             const uint32_t sy = (uint32_t)((int64_t)y - (int64_t)top->PosY);
-            const uint32_t sx = (uint32_t)(0 - (int64_t)top->PosX);
+            const uint32_t sx = (uint32_t)((int64_t)clip0 - (int64_t)top->PosX);
             const uint32_t* s = (const uint32_t*)top->FbAddr
                               + (uint64_t)sy * top->SizeX + sx;
-            memcpy(dst + (uint64_t)y * pitch, s, row_bytes);
+            memcpy(dst + (uint64_t)y * pitch + clip0, s, clip_bytes);
             continue;
         }
 
-        /* 本行的合成目标: 优先用暂存行, 没有就直写扫描出缓冲 */
+        /* 本行的合成目标: 优先用暂存行 (按屏幕 x 对齐), 没有就直写扫描出缓冲 */
         uint32_t* row = stage ? stage : (dst + (uint64_t)y * pitch);
 
-        /* 1) 背景 */
+        /* 1) 背景 (只搬本次 x 裁剪范围) */
         if (background_)
-            memcpy(row, background_ + (uint64_t)y * bgp, row_bytes);
+            memcpy(row + clip0, background_ + (uint64_t)y * bgp + clip0, clip_bytes);
         else
-            memset(row, 0, row_bytes);
+            memset(row + clip0, 0, clip_bytes);
 
         /* 2) 叠加覆盖本行的窗口 (自底向上) */
-        const uint32_t H = (uint32_t)screen_.Height;
-        for (const CompLayer* L = layer_head_; L; L = L->l_next) {
-            for (const CompWinNode* node = L->win_head; node; node = node->next) {
-                const Window* w = node->win;
-                if (!node->visible || !w || w->FbAddr == 0) continue;
-
-                /* 壁纸窗口 == 上面第 1) 步刚 memcpy 的那块缓冲, 再叠一遍
-                   纯属重复搬运 (整屏 4 MB)。 */
-                if (comp_is_bg_window(w, background_, sw, H)) continue;
-
-                if ((int64_t)y <  (int64_t)w->PosY) continue;
-                if ((int64_t)y >= (int64_t)w->PosY + (int64_t)w->SizeY) continue;
-
-                int64_t cx0 = max_i64((int64_t)w->PosX, 0);
-                int64_t cx1 = min_i64((int64_t)w->PosX + (int64_t)w->SizeX, (int64_t)sw);
-                if (cx0 >= cx1) continue;
-
-                const uint32_t cw = (uint32_t)(cx1 - cx0);
-                const uint32_t sy = (uint32_t)((int64_t)y - (int64_t)w->PosY);
-                const uint32_t sx = (uint32_t)(cx0 - (int64_t)w->PosX);
-                const uint32_t* sline = (const uint32_t*)w->FbAddr
-                                      + (uint64_t)sy * w->SizeX + sx;
-                uint32_t* dline = row + cx0;
-                if (w->HasAlpha)
-                    blend_row_argb(dline, sline, cw);
-                else
-                    memcpy(dline, sline, (size_t)cw * COMP_BPP);
+        for (int32_t i = 0; i < nplan; i++) {
+            const PlanItem& it = plan[i];
+            if (it.bg) continue;
+            if ((int32_t)y < it.y0 || (int32_t)y >= it.y1) continue;
+            const Window* w = it.w;
+            const int32_t cx0 = it.x0, cx1 = it.x1;
+            const uint32_t sy = (uint32_t)((int32_t)y - (int32_t)w->PosY);
+            const uint32_t* sbase = (const uint32_t*)w->FbAddr
+                                  + (uint64_t)sy * w->SizeX;
+            if (!w->HasAlpha) {
+                memcpy(row + cx0, sbase + (cx0 - (int32_t)w->PosX),
+                       (size_t)(cx1 - cx0) * COMP_BPP);
+                continue;
             }
+            if (it.opaque && (int32_t)y >= it.iy0 && (int32_t)y < it.iy1 &&
+                (int32_t)y >= (int32_t)w->PosY && (int32_t)y < (int32_t)(w->PosY + w->SizeY)) {
+                int32_t a0 = it.ix0 > cx0 ? it.ix0 : cx0;
+                int32_t a1 = it.ix1 < cx1 ? it.ix1 : cx1;
+                if (a0 < a1) {
+                    if (cx0 < a0)
+                        blend_row_argb(row + cx0,
+                                       sbase + (cx0 - (int32_t)w->PosX),
+                                       (uint32_t)(a0 - cx0));
+                    memcpy(row + a0, sbase + (a0 - (int32_t)w->PosX),
+                           (size_t)(a1 - a0) * COMP_BPP);
+                    if (a1 < cx1)
+                        blend_row_argb(row + a1,
+                                       sbase + (a1 - (int32_t)w->PosX),
+                                       (uint32_t)(cx1 - a1));
+                    continue;
+                }
+            }
+            blend_row_argb(row + cx0, sbase + (cx0 - (int32_t)w->PosX),
+                           (uint32_t)(cx1 - cx0));
         }
 
-        /* 3) 光标直接画进这一行。
-           以前是"合成前先 eraseCursor、合成完再重画", 而 erase 到重画之间
-           屏幕上**没有光标** —— 每一次 Compose 都会闪一下, 这就是鼠标闪烁。
-           现在光标成为场景的一部分, 随行一起写回, 中间态不存在。 */
-        if (cur_visible_) {
-            const int32_t cy0 = cur_y_, cx0 = cur_x_;
-            if ((int32_t)y >= cy0 && (int32_t)y < cy0 + SKY_CURS) {
-                /* 画字形之前: 把本行场景像素 (不含光标) 记入快照对应行,
-                   供快速移动路径还原旧矩形。 */
-                RecordSnapshotRow(y, row);
-                const int32_t gy = (int32_t)y - cy0;
-                const char* const* gl = cursor_glyph(cur_shape_);
-                if (gl && gy >= 0 && gy < SKY_CURS) {
-                    const char* g = gl[gy];
-                    for (int32_t cx = 0; cx < SKY_CURS; ++cx) {
-                        const int32_t px = cx0 + cx;
-                        if (px < 0 || px >= (int32_t)sw) continue;
-                        if (g[cx] == '*')      row[px] = 0xFF000000u;
-                        else if (g[cx] == 'O') row[px] = 0xFFFFFFFFu;
-                    }
+        /* 3) 光标直接画进这一行 (与场景一起写回, 不闪) */
+        if (cur_row) {
+            RecordSnapshotRow(y, row);
+            const int32_t gy = (int32_t)y - cur_y_;
+            const char* const* gl = cursor_glyph(cur_shape_);
+            if (gl && gy >= 0 && gy < SKY_CURS) {
+                const char* g = gl[gy];
+                for (int32_t cx = 0; cx < SKY_CURS; ++cx) {
+                    const int32_t px = cur_x_ + cx;
+                    if (px < clip0 || px >= clip1) continue;
+                    if (g[cx] == '*')      row[px] = 0xFF000000u;
+                    else if (g[cx] == 'O') row[px] = 0xFFFFFFFFu;
                 }
             }
         }
 
-        /* 4) 整行一次写回 —— 暂存模式下这是对扫描出缓冲唯一的写 */
+        /* 4) 整行 (或裁剪段) 一次写回 */
         if (stage)
-            memcpy(dst + (uint64_t)y * pitch, row, row_bytes);
+            memcpy(dst + (uint64_t)y * pitch + clip0, row + clip0, clip_bytes);
     }
 }
-
 /* ========================================================================== */
 /*  SINGLE-POINT SCANOUT COMMIT - dirty-rect blit + cursor-last overlay       */
 /*  Scene work always lands in the invisible back_ first; the main thread is  */
@@ -805,9 +873,9 @@ void Compositor::ComposeSingleThreaded() {
     if (cur_visible_) BeginSnapshotCapture();
     if (strips_ && ncpus_ > 1) {
         for (uint32_t i = 0; i < ncpus_; i++)
-            ComposeRangeToBack(strips_[i].y0, strips_[i].y1, stage_[0], true);
+            ComposeRangeToBack(strips_[i].y0, strips_[i].y1, nullptr, true);
     } else {
-        ComposeRangeToBack(0, (uint32_t)screen_.Height, stage_[0], true);
+        ComposeRangeToBack(0, (uint32_t)screen_.Height, nullptr, true);
     }
     cov_y0_ = ny0; cov_y1_ = ny1;          /* 下一帧据此补"窗口挪走"的行 */
     force_full_ = 0;
@@ -850,7 +918,33 @@ void Compositor::ComposeRows(int32_t y0, int32_t y1) {
     const bool touchesCursor = cur_visible_ &&
         (y1 > cur_y_) && (y0 < cur_y_ + (int32_t)SKY_CURS);
     if (touchesCursor) BeginSnapshotCapture();
-    ComposeRangeToBack((uint32_t)y0, (uint32_t)y1, stage_[0], true);
+    ComposeRangeToBack((uint32_t)y0, (uint32_t)y1, nullptr, true);
+    if (cur_visible_) { committed_x_ = cur_x_; committed_y_ = cur_y_; }
+}
+
+/* 矩形损伤合成 (拖动窗口 / 对话框 hover): 只重画 [x0,x1) x [y0,y1)。
+   相比整行带, 拖动窗口时不必把整屏宽度的背景都搬一遍。 */
+void Compositor::ComposeRect(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    CompScanGuard _sg(this);
+    if (!back_) return;
+    const int32_t W = (int32_t)screen_.Width;
+    const int32_t H = (int32_t)screen_.Height;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    if (x0 >= x1 || y0 >= y1) return;
+    const bool touchesCursor = cur_visible_ &&
+        (y1 > cur_y_) && (y0 < cur_y_ + (int32_t)SKY_CURS);
+    if (touchesCursor) {
+        int32_t cx0 = cur_x_ < 0 ? 0 : cur_x_;
+        int32_t cx1 = cur_x_ + (int32_t)SKY_CURS;
+        if (cx1 > W) cx1 = W;
+        if (cx0 < x0) x0 = cx0;
+        if (cx1 > x1) x1 = cx1;
+        BeginSnapshotCapture();
+    }
+    ComposeRangeToBack((uint32_t)y0, (uint32_t)y1, nullptr, true, x0, x1);
     if (cur_visible_) { committed_x_ = cur_x_; committed_y_ = cur_y_; }
 }
 
@@ -864,7 +958,7 @@ void Compositor::ComposeCursorBand(int32_t y0, int32_t y1) {
     int32_t y1c = y1 > H ? H : y1;
     if (y0c >= y1c) return;
     if (cur_visible_) BeginSnapshotCapture();
-    ComposeRangeToBack((uint32_t)y0c, (uint32_t)y1c, stage_[0], false);
+    ComposeRangeToBack((uint32_t)y0c, (uint32_t)y1c, nullptr, false);
     if (cur_visible_) { committed_x_ = cur_x_; committed_y_ = cur_y_; }
 }
 

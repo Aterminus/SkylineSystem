@@ -451,12 +451,14 @@ void sky_paint_chrome_impl(FrameBuffer *wb, int32_t surfW, int32_t surfH,
 /* Spawn a windowed userspace app and hand it an ARGB surface (chrome painted
    by the WM before launch) plus the fixed protocol page. Generic over the elf
    path, title and body size; TLoad and the notepad launch both use this. */
-uint64_t SpawnWindowedApp(FrameBuffer *Fb, const char* elf, const char* title,
+/* 用已由 sys_load 加载好的 pid 完成窗口建立 (映射共享页 / 涂装饰 / 启动 /
+   握手)。拆出来给异步预加载路径复用 (见 wm_client.cpp 的 WmSpawnLoaderThread):
+   sys_load 在 TCG 下单次可达 1~2.4s 且会卡住调用线程所在 CPU 的定时器 tick,
+   必须放在独立线程/CPU 上跑, 主循环只做剩下的毫秒级工作。 */
+uint64_t SpawnWindowedAppFromPid(FrameBuffer *Fb, const char* elf, const char* title,
                           uint32_t bodyW, uint32_t bodyH,
-                          SkyWinPlacement *place, uint32_t paperRGB) {
+                          SkyWinPlacement *place, uint32_t paperRGB, uint64_t pid) {
     if (!Fb || !Fb->BaseAddress) return 0;
-
-    uint64_t pid = sys_load((uint64_t)elf, 0, 0);
     if ((int64_t)pid < 0) {
         spawn_diag("[wm] spawn: sys_load(%s) rc=%lld\n",
                    elf, (long long)(int64_t)pid);
@@ -592,8 +594,15 @@ uint64_t SpawnWindowedApp(FrameBuffer *Fb, const char* elf, const char* title,
         uint64_t last_seq = 0;
         uint32_t quiet = 0, hold = 0;
         bool mounted = false;
-        for (uint32_t i = 0; i < SKYWIN_STARTUP_WAIT_MAX; i++) {
-            if ((i & 63u) == 63u && (int64_t)sys_kill(pid, 0) < 0) {
+        bool died = false;
+        /* P4 非阻塞优先: 客户端启动 (ELF/.so/TTF 在 TCG 下常以秒计) 期间,
+           旧实现最多做 2000 次 yield 等 CLIENT_READY, 整个桌面主循环停摆,
+           同核的光标线程也被一起拖死 (实测光标迟滞峰值 3.19s = 一次 spawn)。
+           现在最多等 96 次让出 (不足 1ms): 还没就绪也先把已预涂装饰的窗口
+           挂上, 客户端就绪后的输出由主循环 OUT_SEQ 轮询异步上屏。 */
+        for (uint32_t i = 0; i < 96u; i++) {
+            if ((i & 7u) == 7u && (int64_t)sys_kill(pid, 0) < 0) {
+                died = true;
                 spawn_diag("[wm] spawn: %s exited before CLIENT_READY (pid=%llu)\n",
                            elf, (unsigned long long)pid);
                 break;
@@ -617,9 +626,10 @@ uint64_t SpawnWindowedApp(FrameBuffer *Fb, const char* elf, const char* title,
             }
             sys_yield();
         }
-        if (!mounted)
-            spawn_diag("[wm] spawn: %s did not signal CLIENT_READY, mounting anyway\n",
-                       elf);
+        if (!mounted && died)
+            spawn_diag("[wm] spawn: %s not mounted (exited during startup)\n", elf);
+        (void)SKYWIN_STARTUP_WAIT_MAX; (void)SKYWIN_STARTUP_QUIET;
+        (void)SKYWIN_READY_SETTLE;
     }
 
     if (place) {
@@ -632,6 +642,15 @@ uint64_t SpawnWindowedApp(FrameBuffer *Fb, const char* elf, const char* title,
         place->proto = proto;   /* WM 据此监视 OUT_SEQ 标记窗口 dirty */
     }
     return desk_whole;
+}
+
+/* 同步入口: 先 sys_load 再走 FromPid (启动期窗口仍用这条; 运行期改为异步预加载) */
+uint64_t SpawnWindowedApp(FrameBuffer *Fb, const char* elf, const char* title,
+                          uint32_t bodyW, uint32_t bodyH,
+                          SkyWinPlacement *place, uint32_t paperRGB) {
+    if (!Fb || !Fb->BaseAddress) return 0;
+    uint64_t pid = sys_load((uint64_t)elf, 0, 0);
+    return SpawnWindowedAppFromPid(Fb, elf, title, bodyW, bodyH, place, paperRGB, pid);
 }
 
 uint64_t TLoad(FrameBuffer *Fb, SkyWinPlacement *place) {

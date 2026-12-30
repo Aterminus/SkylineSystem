@@ -84,6 +84,9 @@ public:
     /* 只重绘 [y0,y1) 行带 (损伤区域合成)。窗口内容变化普遍只涉及
        几百行, 整屏 1280x800 全量重绘要 10~19ms, 局部带只要 1~6ms。 */
     void ComposeRows(int32_t y0, int32_t y1);
+    /* 只重绘矩形 [x0,x1) x [y0,y1) (拖动/对话框 hover 的局部损伤)。
+       光标矩形若与行带相交会被自动并入 x 范围, 避免半截字形。 */
+    void ComposeRect(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
     void Shutdown();
 
     /* ---- layer/window registry ---- */
@@ -134,7 +137,7 @@ private:
        光标行带必须传 false: 光标擦除时 cur_visible_ 已置 0, 一旦被当成
        "静态背景行"跳过, 旧箭头就留在屏上了。 */
     void ComposeRangeToBack(uint32_t ry0, uint32_t ry1, uint32_t* stage,
-                            bool allow_skip);
+                            bool allow_skip, int32_t cx0 = -1, int32_t cx1 = -1);
     /* 当前所有可见窗口覆盖的屏幕行带 (无窗口时 y0>=y1) */
     void ComputeCoverSpan(uint32_t* y0, uint32_t* y1) const;
     /* 只重组覆盖光标的那几行 (光标是图层, 移动 = 局部重绘) */

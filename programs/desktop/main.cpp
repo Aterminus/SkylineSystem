@@ -1363,9 +1363,10 @@ extern "C" void CursorThreadEntry() {
                    卡死"的成因。lx/ly 只在真正画成后推进, 丢采样不会丢位置。 */
                 if (comp.CursorMoveToTry(x, y)) {
                     lx = x; ly = y; miss_run = 0;
-                } else if (++miss_run >= 4u) {
-                    /* 连续 4 次 (≈8ms) 都没抢到 —— 主线程正在长合成。
-                       退化为阻塞版, 保证这一次移动被真正画出来。 */
+                } else if (++miss_run >= 16u) {
+                    /* 连续 16 次 (~32ms) 都没抢到才退化阻塞版。阈值从 4 提到
+                       16: 合成器提速后单帧持锁远短于 32ms, 不再每次拖动都
+                       掉进阻塞路径, 光标线程也不会和主线程抢 CPU 自旋。 */
                     comp.CursorMoveTo(x, y);
                     lx = x; ly = y; miss_run = 0;
                 }
@@ -3218,7 +3219,12 @@ int main(){
          * DOOM 满载下 cursor 平均 2.2ms / 最大 140ms，比固定 CPU0 的
          * 1.2ms / 150ms 更差，所以保留固定放置。尾延迟的根因在定时器
          * 唤醒被长内核段/关中断段拖住，不是选核。 */
-        const long cursor_rc = (long)sys_thread_launch((uint64_t)CursorThreadEntry, 0);
+        /* P5: 第三个参数 = 调度优先级 3 (weight 4194, 约为主线程 4.8x)。
+           光标线程只在有位移时短暂持锁贴图, 高权重保证唤醒后先于同核
+           主循环/客户端被调度。 */
+        const long cursor_rc = (long)syscall(SYSCALL_THREAD_LAUNCH,
+                                             (uint64_t)CursorThreadEntry, 0, 3,
+                                             0, 0, 0);
         char cm[96];
         const int cn = snprintf(cm, sizeof(cm),
                                 "[desktop] cursor thread launch rc=%ld\n", cursor_rc);
@@ -3248,6 +3254,11 @@ int main(){
                     0, 0, 0, 0);
     }
     wm_refocus();
+
+    /* 稳态主循环开始: 运行期拉起应用的 sys_load 改为后台线程异步预加载
+       (见 wm_client.cpp / loader.cpp), 主循环不再被 1~2.4s 的同步加载卡住。
+       启动期的 Notepad/Settings 仍走同步路径 (在循环之前已建好)。 */
+    wm_client_enable_async_spawn();
 
     for(;;){
         /* take the newest available mouse snapshot (seqlock retry) */
@@ -3598,6 +3609,22 @@ int main(){
         /* 2Hz 时钟重绘只改外壳条带（损伤行带），不算结构性变化；否则每
            500ms 就会把 dirty_pre_polls 置真，强制一次整屏 Compose()。 */
         bool clockDirty = false;
+        /* 软损伤 (B4): 只有某个窗口局部表面重绘 (对话框 hover / 开始菜单
+           hover) 时, 记录它的屏幕矩形, 用 ComposeRect 只重画那块, 不再
+           ForceFullCompose() 触发整屏合成。 */
+        bool softDirty = false;
+        int32_t softX0 = 0x7FFFFFFF, softY0 = 0x7FFFFFFF;
+        int32_t softX1 = -1, softY1 = -1;
+        auto markSoftRect = [&](const Window& w) {
+            const int32_t ax0 = (int32_t)w.PosX;
+            const int32_t ay0 = (int32_t)w.PosY;
+            const int32_t ax1 = ax0 + (int32_t)w.SizeX;
+            const int32_t ay1 = ay0 + (int32_t)w.SizeY;
+            if (ax0 < softX0) softX0 = ax0;
+            if (ay0 < softY0) softY0 = ay0;
+            if (ax1 > softX1) softX1 = ax1;
+            if (ay1 > softY1) softY1 = ay1;
+        };
 
 
         /* ------------------------------------------------------------------
@@ -3694,7 +3721,8 @@ int main(){
             if (hover >= 0 && hover != g_startSel) {
                 g_startSel = hover;
                 start_menu_repaint();
-                wmShortcutDirty = true;
+                softDirty = true;
+                markSoftRect(g_startWin);
             }
         }
         /* 对话框列表/按钮 hover 与右上角关闭按钮 hover：只改视觉态，
@@ -3706,8 +3734,8 @@ int main(){
                 g_dlg.hover_item = hover;
                 g_dlg.hover_close = closeH;
                 dlg_paint();
-                comp.ForceFullCompose();
-                wmShortcutDirty = true;
+                softDirty = true;
+                markSoftRect(g_dlg.win);
             }
             /* 任务视图卡片 hover 高亮（只改视觉态，与选中/点击分离）。 */
             if (g_tvOpen && ml == 0)
@@ -4034,8 +4062,14 @@ int main(){
                     shell_serial("[shell] drag begin\n");
                     g_shellDragBeginLogged = true;
                 }
-                comp.ForceFullCompose();
-                wmDirty = true;
+                /* 底栏拖拽指示只是外壳条带变化: 只重画条带, 不再整屏合成 */
+                {
+                    const int32_t ty0 = SkyPolicyClockBarTop((int32_t)scrH);
+                    const int32_t ty1 = ty0 + SkyPolicyClockBarH();
+                    if (ty0 < dmg_y0) dmg_y0 = ty0;
+                    if (ty1 > dmg_y1) dmg_y1 = ty1;
+                }
+                clockDirty = true;
             } else {
                 g_shellDragActive = false;
             }
@@ -4076,7 +4110,8 @@ int main(){
             bool dirty = false;
             wm_client_resize_drag(rzClient, mx, my, fb_width, fb_height,
                                   (int32_t)barH, &dirty);
-            if (dirty) { comp.Compose(); last_scene = now; }
+            /* 画面合成交给循环末尾的拖动矩形节流 (ComposeRect) */
+            (void)dirty;
         }
 
         if (leftDown && resizing && wmMode == WM_NORMAL) {      /* edge resize */
@@ -4107,8 +4142,7 @@ int main(){
                 wm_apply_normal(&consoleWin, &place, normX, normY, normW, normH,
                                 rzSurf, rzPitch);
                 last_chrome = now;
-                comp.Compose();
-                last_scene = now;
+                /* 画面合成交给循环末尾的拖动矩形节流 (ComposeRect) */
             }
         }
 
@@ -4632,12 +4666,17 @@ int main(){
         /* 客户端输出立即标记 dirty —— 监视协议页 OUT_SEQ,
            任何新字符触发重合成 (不再依赖 2Hz 时钟, 迟到输出秒上屏);
            任务栏时钟的 2Hz 重合成仍作为空闲兜底 */
+        /* 异步 spawn 完成检查: 后台线程 sys_load 完的请求在此挂窗, 挂上即
+           结构性变化 -> 本轮整屏合成 (dirty_pre_polls 变真)。 */
+        wm_client_poll_spawns(comp, &fb, &wmDirty);
+
         /* 轮询之前 wmDirty 是否已经为真: 为真说明本轮有**结构性**变化
            (点击/窗口增删移动缩放/模式切换), 必须整屏合成; 否则才可以只重绘
            轮询给出的损伤行带。 */
         const bool dirty_pre_polls = wmDirty;
-        /* 时钟条带变化在快照之后再并入 wmDirty：允许走局部行带合成。 */
+        /* 时钟条带 / hover 软损伤在快照之后再并入 wmDirty：允许走局部合成。 */
         if (clockDirty) wmDirty = true;
+        if (softDirty)  wmDirty = true;
 
         if (place.proto) {
             uint64_t seq = *(volatile uint64_t *)(place.proto +
@@ -4808,49 +4847,101 @@ int main(){
            dirty_pre_polls 为真 = 交互段里发生过结构性变化 (拖动/缩放/菜单/
            增删窗口), 必须整屏; 只有"纯客户端内容更新"才允许走行带。 */
         wmForceFullCompose = false;
-        if (wmDirty) {
-            const int32_t bandH = dmg_y1 - dmg_y0;
-            const bool local = (!dirty_pre_polls && bandH > 0 &&
-                                bandH <= (int32_t)fb_height / 2);
-            /* 合成耗时打点: 每 256 次汇总一行到串口。
-               local=1 是"只重画损伤行带", local=0 是整屏 Compose。
-               这两列直接回答"局部合成到底省了多少" —— 不用猜。 */
+        /* 合成耗时打点: 每 256 次汇总一行到串口。
+           local=1 只重画损伤行带, rect=1 只重画矩形 (B1/B4), 否则整屏 Compose。
+           这三列直接回答"局部合成到底省了多少" —— 不用猜。 */
+        {
+            static uint64_t cAcc = 0, cN = 0, cLocalN = 0, cRectN = 0;
             const uint64_t tc0 = rdtsc64();
-            if (local) comp.ComposeRows(dmg_y0, dmg_y1);
-            else       comp.Compose();
-            static uint64_t cAcc = 0, cN = 0, cLocalN = 0;
-            cAcc += rdtsc64() - tc0;
-            cN++;
-            if (local) cLocalN++;
-            if (cN >= 256) {
-                char cl[128];
-                const int cn = snprintf(
-                    cl, sizeof(cl),
-                    "[desktop] compose n=%llu local=%llu avg=%llums rows=%d\n",
-                    (unsigned long long)cN, (unsigned long long)cLocalN,
-                    (unsigned long long)(cAcc / cN / tsc_per_ms),
-                    (int)(local ? bandH : 0));
-                if (cn > 0)
-                    syscall(SYS_DBGSOUT, (uint64_t)cl, (uint64_t)cn, 0, 0, 0, 0);
-                cAcc = 0; cN = 0; cLocalN = 0;
+            const int32_t bandH = dmg_y1 - dmg_y0;
+            bool didCompose = false;
+            bool didRect = false, didLocal = false;
+            const bool softRectOK = softDirty && !dirty_pre_polls &&
+                                    softX1 > softX0 && softY1 > softY0;
+            if (softRectOK) {
+                /* B4: hover 只改了某个窗口的表面 -> 只重画它的屏幕矩形 */
+                comp.ComposeRect(softX0, softY0, softX1, softY1);
+                didCompose = true; didRect = true;
+                /* 同一轮若还有行带损伤 (时钟/客户端输出), 一并补画 */
+                if (bandH > 0 && bandH <= (int32_t)fb_height / 2)
+                    comp.ComposeRows(dmg_y0, dmg_y1);
+            } else if (wmDirty) {
+                const bool local = (!dirty_pre_polls && !softDirty && bandH > 0 &&
+                                    bandH <= (int32_t)fb_height / 2);
+                if (local) comp.ComposeRows(dmg_y0, dmg_y1);
+                else       comp.Compose();
+                didCompose = true; didLocal = local;
             }
-            last_scene = rdtsc64();
+            if (didCompose) {
+                cAcc += rdtsc64() - tc0;
+                cN++;
+                if (didLocal) cLocalN++;
+                if (didRect)  cRectN++;
+                if (cN >= 256) {
+                    char cl[160];
+                    const int cn = snprintf(
+                        cl, sizeof(cl),
+                        "[desktop] compose n=%llu local=%llu rect=%llu avg=%llums rows=%d\n",
+                        (unsigned long long)cN, (unsigned long long)cLocalN,
+                        (unsigned long long)cRectN,
+                        (unsigned long long)(cAcc / cN / tsc_per_ms),
+                        (int)(didLocal ? bandH : 0));
+                    if (cn > 0)
+                        syscall(SYS_DBGSOUT, (uint64_t)cl, (uint64_t)cn, 0, 0, 0, 0);
+                    cAcc = 0; cN = 0; cLocalN = 0; cRectN = 0;
+                }
+                last_scene = rdtsc64();
+            }
         }
 
         if (moved) {
             prev_x = mx;
             prev_y = my;
-            /* 只有**几何变化** (拖动/缩放) 才需要重合成 (光标已在上方贴好)。
-               节流到 ~80Hz：原实现鼠标每次 moved 都整屏 Compose()（QEMU 下单次
-               数十毫秒），拖动时光标采样被拖慢，手感卡顿。12ms 冷却 + 松手补帧
-               既保证跟手又避免连续整屏合成把主循环占死。 */
-            if (dragging || resizing || g_dlg.dragging || wm_client_any_drag()) {
-                if (now - last_scene >= 12u * (uint64_t)tsc_per_ms) {
-                    comp.Compose();
+        }
+        /* B1: 拖动/缩放只重画"上次已合成位置 ∪ 当前位置"的矩形, 并按 ~80Hz
+           节流。原实现每个 moved 事件都整屏 Compose() (QEMU 下 30~150ms),
+           把主循环和光标线程一起拖死。 */
+        {
+            static uint64_t last_drag_scene = 0;
+            static bool dprevValid = false;
+            static int32_t dpx0 = 0, dpy0 = 0, dpx1 = 0, dpy1 = 0;
+            const Window* dw = nullptr;
+            if (dragging && wmMode == WM_NORMAL) dw = &consoleWin;
+            else if (g_dlg.open && g_dlg.dragging) dw = &g_dlg.win;
+            else if (resizing && wmMode == WM_NORMAL) dw = &consoleWin;
+            else if (clientResizing && rzClient) dw = &rzClient->win;
+            else if (!g_dlg.open) {
+                WmClient* dc = wm_client_dragging();
+                if (dc) dw = &dc->win;
+            }
+            if (dw && moved) {
+                const int32_t rx0 = (int32_t)dw->PosX;
+                const int32_t ry0 = (int32_t)dw->PosY;
+                const int32_t rx1 = rx0 + (int32_t)dw->SizeX;
+                const int32_t ry1 = ry0 + (int32_t)dw->SizeY;
+                if (last_drag_scene == 0 ||
+                    now - last_drag_scene >= 12u * (uint64_t)tsc_per_ms) {
+                    int32_t ux0 = rx0, uy0 = ry0, ux1 = rx1, uy1 = ry1;
+                    if (dprevValid) {
+                        if (dpx0 < ux0) ux0 = dpx0;
+                        if (dpy0 < uy0) uy0 = dpy0;
+                        if (dpx1 > ux1) ux1 = dpx1;
+                        if (dpy1 > uy1) uy1 = dpy1;
+                    }
+                    comp.ComposeRect(ux0, uy0, ux1, uy1);
+                    dpx0 = rx0; dpy0 = ry0; dpx1 = rx1; dpy1 = ry1;
+                    dprevValid = true;
+                    last_drag_scene = now;
                     last_scene = now;
                 }
+            } else if (!dw && dprevValid) {
+                /* 拖动/缩放结束: 用最后位置补一帧, 清掉旧位置残影 */
+                comp.ComposeRect(dpx0, dpy0, dpx1, dpy1);
+                dprevValid = false;
+                last_scene = rdtsc64();
             }
-        } else {
+        }
+        if (!moved) {
             /* 指针静止: 不重绘 (场景变化有 wmDirty 路径), 让出 CPU。
                同上一处: 不可用 SYSCALL_SLEEP_MS (会睡死且不触发 STALL)。 */
             sys_yield();

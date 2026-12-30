@@ -137,7 +137,9 @@ uint64_t sys_thread_launch(uint64_t entry, uint64_t hint, GENERATE_IGN4()){
     t->cpu_num = cpu->id;
     t->parent = me;
     t->pagemap = me->pagemap;                /* 共享地址空间 = 线程的本质 */
-    t->priority = curr->priority;
+    /* 第三个参数可选指定调度优先级 0..15 (0 最高); >=16 继承父线程。
+       桌面光标线程用它取高权重档, 缩短同核排队延迟 (P5)。 */
+    t->priority = (ign_0 < 16u) ? (uint8_t)ign_0 : curr->priority;
     t->weight = sched_prio_to_weight[t->priority];
     uint64_t base_vruntime = cpu->avg_vruntime;
     uint64_t half_slice = cpu->base_quantum / 2;
