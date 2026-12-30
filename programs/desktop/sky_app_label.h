@@ -32,6 +32,17 @@ namespace skyapplabel {
 void first_word(const char* title, char* out, size_t outsz,
                 const char* fallback = "?");
 
+/* 紧凑缩写标签：在 first_word 基础上进一步压缩，供任务栏药丸等窄位徽标使用。
+ *
+ * 规则：
+ *  1. 先取 first_word(title, ..., fallback) 得到首词；首词即 fallback（无效 /
+ *     非 ASCII）时原样输出 fallback。
+ *  2. 首词长度 ≤3 时原样返回；否则取首词前 3 个 ASCII 字母数字字符（保留原
+ *     大小写）作为缩写，不补省略号。
+ * 结果始终 NUL 终止、不越界；outsz 很小时也安全（仅保证 NUL 终止）。 */
+void short_label(const char* title, char* out, size_t outsz,
+                 const char* fallback = "?");
+
 /* 首字母大写：第一个 ASCII 字母转大写，其余字符原样保留（缩写词不被压扁）。 */
 void capitalize(const char* in, char* out, size_t outsz);
 

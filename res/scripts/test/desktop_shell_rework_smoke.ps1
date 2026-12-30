@@ -8,7 +8,10 @@
 #   feature work):
 #
 #     A) Icon labels for unregistered programs: on the taskbar / Dock pill
-#        slot the program name's first word is shown (truncated reasonably).
+#        slot short_label(title) is shown: first the existing first_word rules
+#        (whole-title alias, path strip, separator + camelCase split, brand
+#        prefix strip), then the first word's first 3 ASCII alphanumeric chars
+#        (case preserved); <=3 chars verbatim; non-ASCII/invalid fallback "?".
 #        Coverage matrix: Notepad / Settings / Explorer / Console / X11 /
 #        Wayland.
 #     B) Taskbar / bottom-bar pills: mouse drag reorder, bar moved top/bottom,
@@ -17,6 +20,13 @@
 #        thumbnails with titles / close buttons / focus interaction, Esc or
 #        button click closes, window add/remove refreshes the grid.
 #
+# LOGIN GATE
+#   The desktop boots straight into the default account: there is no login
+#   card and no password submit. After the desktop-ready marker the script
+#   waits for `[desktop] autologin user=<name> uid=<uid>`, asserts the legacy
+#   `[desktop] login ok` submit path never printed, and takes the first
+#   post-autologin desktop frame as 01_desktop.ppm.
+#
 # FLOW
 #   1) resolve QEMU / ISO / disk / output dir; locate an existing disk.img
 #      (this script never runs mkfs.ext4 and never writes the original disk);
@@ -24,7 +34,8 @@
 #      output work dir and attaches the copy; -ReadOnlyDisk attaches the
 #      original read-only instead;
 #   3) boot QEMU headless (serial file + HMP telnet monitor + screendump),
-#      wait for the desktop-ready serial marker; grab the initial frame;
+#      wait for the desktop-ready serial marker, then the autologin marker;
+#      grab the initial frame;
 #   4) drive the session through HMP: sendkey spawn shortcuts, mouse_move /
 #      mouse_button for clicks and drags, screendump after every step;
 #   5) assert the agreed serial markers (regex overridable via -MarkerOverrides);
@@ -32,6 +43,7 @@
 #
 # SERIAL MARKERS (defaults; override whole regex per name through
 # -MarkerOverrides @{ '<name>' = '<regex>' }):
+#   autologin          [desktop] autologin user=<name> uid=<uid>
 #   appicon            [appicon] label title=<title> word=<word>
 #   drag_begin         [shell] drag begin
 #   reorder            [shell] reorder id=<n> from=<a> to=<b>
@@ -127,6 +139,7 @@ $serialPath = Join-Path $outDir "serial.log"
 # Marker table (default regexes; -MarkerOverrides replaces the whole pattern)
 # ----------------------------------------------------------------------------
 $script:Markers = [ordered]@{
+    'autologin'          = '\[desktop\]\s+autologin\s+user=(?<user>\S+)\s+uid=(?<uid>\d+)'
     'appicon'            = '\[appicon\]\s+label\s+title=(?<title>.+?)\s+word=(?<word>\S+)'
     'drag_begin'         = '\[shell\]\s+drag\s+begin'
     'reorder'            = '\[shell\]\s+reorder\s+id=(?<id>\d+)\s+from=(?<from>\d+)\s+to=(?<to>\d+)'
@@ -165,22 +178,68 @@ $script:AppSpawn = [ordered]@{
 function Write-Step { param([string]$Text) Write-Host ("STEP: " + $Text) }
 function Info { param([string]$Text) Write-Host ("      " + $Text) }
 
-# Mirrors programs/desktop/sky_app_label.cpp first_word(): whole-title alias,
-# whitespace/punctuation tokenisation, ASCII-only tokens, brand-prefix strip.
+# Mirrors programs/desktop/sky_app_label.cpp short_label(): first the
+# first_word rules (whole-title alias, path strip, separator + camelCase
+# split, ASCII-only tokens, brand-prefix strip), then keep the first 3 ASCII
+# alphanumeric chars of that word (case preserved); <=3 chars verbatim;
+# non-ASCII / invalid fallback "?".
 function Get-AppIconExpectedWord {
     param([string]$Title)
-    if (-not $Title) { return "" }
+    if (-not $Title) { return '?' }
+
+    # 1) explicit alias: case-insensitive whole-string match. The alias word
+    #    still goes through the same <=3-char / first-3-alnum short_label step.
+    $aliasMap = @{ 'skyline console' = 'Console' }
     $low = $Title.Trim().ToLowerInvariant()
-    if ($low -eq 'skyline console') { return 'Console' }
-    $tokens = @($Title.Trim() -split '[\s\-_\./\\:]+' | Where-Object { $_ -ne '' })
-    $ascii = @($tokens | Where-Object { $_ -cmatch '^[\x00-\x7F]+$' })
-    if ($ascii.Count -eq 0) { return '?' }
-    $first = $ascii[0]
-    $brands = @('skyline', 'sky', 'system', 'os', 'app', 'application')
-    if ($ascii.Count -gt 1 -and ($brands -contains $first.ToLowerInvariant())) {
-        return $ascii[1]
+    if ($aliasMap.ContainsKey($low)) {
+        $first = $aliasMap[$low]
+    } else {
+        # 2) path strip: keep the last segment after '/' or '\'.
+        $base = $Title
+        $lastSlash = [Math]::Max($base.LastIndexOf('/'), $base.LastIndexOf('\'))
+        if ($lastSlash -ge 0) { $base = $base.Substring($lastSlash + 1) }
+
+        # 3) separator split; track ASCII per token.
+        $words = New-Object System.Collections.ArrayList
+        $tokens = @($base -split '[\s\-_\./\\:]+' | Where-Object { $_ -ne '' })
+        foreach ($tok in $tokens) {
+            $isAscii = ($tok -cmatch '^[\x00-\x7F]+$')
+            # 4) camelCase / PascalCase split inside the token: lower->upper, or
+            #    upper->lower after a run of uppercase (HTTPClient -> HTTP | Client).
+            $camel = [regex]::Split($tok, '(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
+            foreach ($seg in $camel) {
+                if ($seg -ne '') { [void]$words.Add([pscustomobject]@{ Text = $seg; Ascii = $isAscii }) }
+            }
+        }
+
+        # 5) brand-prefix strip: multi-word and first ASCII word is a brand ->
+        #    skip to the second word; non-ASCII words are skipped entirely.
+        $brands = @('skyline', 'sky', 'system', 'os', 'app', 'application')
+        $pick = -1
+        for ($i = 0; $i -lt $words.Count; $i++) {
+            if (-not $words[$i].Ascii) { continue }
+            if ($i -eq 0) { $pick = $i; continue }
+            if ($i -eq 1 -and $words[0].Ascii) {
+                $firstLow = $words[0].Text.ToLowerInvariant()
+                if ($brands -contains $firstLow) { $pick = $i } else { $pick = 0 }
+                break
+            }
+            $pick = $i
+            break
+        }
+        if ($pick -lt 0) { return '?' }
+        $first = $words[$pick].Text
     }
-    return $first
+
+    # 6) short_label: <=3 chars verbatim; else first 3 ASCII alphanumeric chars
+    #    (case preserved), no ellipsis; no alnum at all -> fallback "?".
+    if ($first.Length -le 3) { return $first }
+    $alnum = [regex]::Matches($first, '[A-Za-z0-9]')
+    if ($alnum.Count -eq 0) { return '?' }
+    $keep = [Math]::Min(3, $alnum.Count)
+    $sb = ""
+    for ($i = 0; $i -lt $keep; $i++) { $sb += $alnum[$i].Value }
+    return $sb
 }
 
 function Report {
@@ -764,25 +823,19 @@ try {
     }
 
     # ========================================================================
-    # Login gate: the first-boot overlay is modal. Select root (default), Tab
-    # to the password field, type "root" and submit before any shortcut tests.
+    # Login gate: the desktop boots straight into the default account — no
+    # login card, no password submit. Wait for the autologin marker, and assert
+    # the legacy login-submit path (`[desktop] login ok`) never printed.
     # ========================================================================
-    Write-Step "login: unlock default root session"
-    [void](Send-MonitorKey -Session $monitor -Keys 'tab')
-    Start-Sleep -Milliseconds 150
-    foreach ($ch in @('r', 'o', 'o', 't')) {
-        $kr = Send-MonitorKey -Session $monitor -Keys $ch
-        if (-not $kr.Ok) { Info ("login sendkey {0} -> {1}" -f $ch, $kr.Error) }
-        Start-Sleep -Milliseconds 120
-    }
-    $kr = Send-MonitorKey -Session $monitor -Keys 'ret'
-    if (-not $kr.Ok) { Info ("login sendkey ret -> {0}" -f $kr.Error) }
-    $loginOk = Wait-SerialMarker -Path $serialPath -Pattern '\[desktop\] login ok user=root uid=0' -TimeoutSeconds $ActionWaitSeconds -Label 'login_ok'
-    Report "login: root session unlocked" $loginOk
-    if ($loginOk) {
+    Write-Step "login gate: autologin into default account"
+    $autoOk = Wait-SerialMarker -Path $serialPath -Pattern $script:Markers['autologin'] -TimeoutSeconds $ActionWaitSeconds -Label 'autologin'
+    $gateSnap = Get-SerialSnapshot -Path $serialPath -Attempts 3
+    $legacyLoginCount = Get-PatternCount -Text $gateSnap -Pattern '\[desktop\]\s+login ok'
+    Report "login gate: no login screen (autologin)" ($autoOk -and $legacyLoginCount -eq 0) ("autologin marker present={0}; legacy 'login ok' count={1}" -f $autoOk, $legacyLoginCount)
+    if ($autoOk) {
         Start-Sleep -Milliseconds 800
-        $loginShot = Join-Path $shotDir "01_loggedin.ppm"
-        [void](Save-Screenshot -Session $monitor -Path $loginShot)
+        $desktopShot = Join-Path $shotDir "01_desktop.ppm"
+        [void](Save-Screenshot -Session $monitor -Path $desktopShot)
     }
 
     # ========================================================================
@@ -802,22 +855,22 @@ try {
     $iconMatches = @(Get-MarkerMatches -Text $snapA -Pattern $script:Markers['appicon'])
     Report "A) [appicon] markers emitted" ($iconMatches.Count -ge 1) ("{0} match(es)" -f $iconMatches.Count)
 
-    # per-app title/word cross-check: word must equal sky_app_label::first_word(title)
+    # per-app title/word cross-check: word must equal sky_app_label::short_label(title)
     $checked = 0
     $badWord = 0
     foreach ($m in $iconMatches) {
         $title = $m.Groups['title']
         $word = $m.Groups['word']
         if ($title -and $word) {
-            $first = Get-AppIconExpectedWord $title
+            $expect = Get-AppIconExpectedWord $title
             $checked++
-            if ($word -ne $first) { $badWord++ }
+            if ($word -ne $expect) { $badWord++ }
         }
     }
     if ($checked -gt 0) {
-        Report "A) appicon word == sky_app_label first word" ($badWord -eq 0) ("checked={0} mismatch={1}" -f $checked, $badWord)
+        Report "A) appicon word == sky_app_label short label" ($badWord -eq 0) ("checked={0} mismatch={1}" -f $checked, $badWord)
     } else {
-        Report "A) appicon word == sky_app_label first word" $false "no title/word groups captured"
+        Report "A) appicon word == sky_app_label short label" $false "no title/word groups captured"
     }
     $shotA = Join-Path $shotDir "10_appicons.ppm"
     [void](Save-Screenshot -Session $monitor -Path $shotA)
@@ -825,9 +878,9 @@ try {
     # X11 / Wayland protocol stacks open their own skygui windows at boot;
     # assert both labels reached the taskbar/appicon marker stream.
     $x11Match = @(Get-MarkerMatches -Text $snapA -Pattern '\[appicon\]\s+label\s+title=X11 client\s+word=X11\b')
-    $wlMatch = @(Get-MarkerMatches -Text $snapA -Pattern '\[appicon\]\s+label\s+title=Wayland - wayland_demo\s+word=Wayland\b')
+    $wlMatch = @(Get-MarkerMatches -Text $snapA -Pattern '\[appicon\]\s+label\s+title=Wayland - wayland_demo\s+word=Way\b')
     Report "A) X11 icon label coverage" ($x11Match.Count -ge 1) ("title=X11 client -> X11; matches={0}" -f $x11Match.Count)
-    Report "A) Wayland icon label coverage" ($wlMatch.Count -ge 1) ("title=Wayland - wayland_demo -> Wayland; matches={0}" -f $wlMatch.Count)
+    Report "A) Wayland icon label coverage" ($wlMatch.Count -ge 1) ("title=Wayland - wayland_demo -> Way; matches={0}" -f $wlMatch.Count)
 
     # ========================================================================
     # B) Drag reorder + bar position + persistence

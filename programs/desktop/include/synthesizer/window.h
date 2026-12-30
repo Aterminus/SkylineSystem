@@ -27,6 +27,9 @@ struct Window {
 /* One horizontal band of the screen, rendered by one worker. */
 struct Strip { uint32_t y0, y1; };
 
+/* Pointer square edge (pixels) on each side. */
+#define COMP_CURSOR_SIZE 16u
+
 /* Pointer shapes (see Compositor::SetCursorShape). */
 #define SKY_CURSOR_ARROW     0u   /* default arrow                          */
 #define SKY_CURSOR_SIZE_DIAG 1u   /* corner resize: diagonal double-arrow    */
@@ -138,6 +141,23 @@ private:
     void ComposeCursorBand(int32_t y0, int32_t y1);
     void ComposeSingleThreaded();
 
+    /* ---- 16x16 背景快照 (快速光标路径) ----
+       快照保存光标矩形下方、不含字形的场景像素。光标线程在 scan 锁内读写;
+       worker 只在主线程持锁合成期间写各自行槽, 行有效位用原子位掩码,
+       两个并行 worker 写不同行互不竞争。 */
+    void     InvalidateSnapshot();
+    bool     SnapshotValid(int32_t x, int32_t y) const;
+    /* 帧/行带合成开始: 以当前光标位置为快照目标, 清空逐行有效位 */
+    void     BeginSnapshotCapture();
+    /* 合成行内、画字形之前: 把本行场景像素记入快照对应行 */
+    void     RecordSnapshotRow(uint32_t y, const uint32_t* row);
+    /* 从扫描出缓冲读新位置 16x16 场景像素作为新快照 */
+    void     CaptureSnapshot(int32_t x, int32_t y);
+    /* 把快照还原到扫描出缓冲 (擦掉旧字形) */
+    void     RestoreSnapshot(int32_t x, int32_t y);
+    /* 把当前字形画到扫描出缓冲 (边界逐像素裁剪) */
+    void     PaintCursorGlyph(int32_t x, int32_t y, uint32_t shape);
+
     FrameBuffer      screen_;
     const uint32_t*  background_;
     uint32_t         bg_pitch_;       /* 背景缓冲每行像素数 (壁纸是紧凑排布) */
@@ -162,6 +182,10 @@ private:
     uint8_t          cur_visible_;
     uint32_t         cur_shape_;      /* SKY_CURSOR_*                       */
     int32_t          committed_x_, committed_y_;
+    /* 光标下方 16x16 场景像素快照 (不含字形); snap_rows_ 位 i = 行 i 已捕获 */
+    uint32_t         snap_pix_[COMP_CURSOR_SIZE][COMP_CURSOR_SIZE];
+    volatile int32_t snap_x_, snap_y_;
+    volatile uint32_t snap_rows_;
     int32_t          dx0_, dy0_, dx1_, dy1_;
     uint8_t          dirty_;
     uint32_t         back_bytes_;

@@ -300,6 +300,10 @@ bool Compositor::Init(FrameBuffer* screen) {
     cur_visible_ = 0;
     cur_shape_ = SKY_CURSOR_ARROW;
     committed_x_ = committed_y_ = -1;
+    snap_x_ = -1;
+    snap_y_ = -1;
+    snap_rows_ = 0;
+    memset(snap_pix_, 0, sizeof(snap_pix_));
     dx0_ = dy0_ = dx1_ = dy1_ = 0;
     dirty_ = 0;
     cov_y0_ = cov_y1_ = 0;
@@ -740,6 +744,9 @@ void Compositor::ComposeRangeToBack(uint32_t ry0, uint32_t ry1, uint32_t* stage,
         if (cur_visible_) {
             const int32_t cy0 = cur_y_, cx0 = cur_x_;
             if ((int32_t)y >= cy0 && (int32_t)y < cy0 + SKY_CURS) {
+                /* 画字形之前: 把本行场景像素 (不含光标) 记入快照对应行,
+                   供快速移动路径还原旧矩形。 */
+                RecordSnapshotRow(y, row);
                 const int32_t gy = (int32_t)y - cy0;
                 const char* const* gl = cursor_glyph(cur_shape_);
                 if (gl && gy >= 0 && gy < SKY_CURS) {
@@ -795,6 +802,7 @@ void Compositor::ComposeSingleThreaded() {
        it rendered nothing at all (or faulted). */
     uint32_t ny0 = 0, ny1 = 0;
     ComputeCoverSpan(&ny0, &ny1);          /* 本帧的窗口覆盖行带 */
+    if (cur_visible_) BeginSnapshotCapture();
     if (strips_ && ncpus_ > 1) {
         for (uint32_t i = 0; i < ncpus_; i++)
             ComposeRangeToBack(strips_[i].y0, strips_[i].y1, stage_[0], true);
@@ -836,7 +844,13 @@ void Compositor::ComposeRows(int32_t y0, int32_t y1) {
     if (y0 < 0) y0 = 0;
     if (y1 > H) y1 = H;
     if (y0 >= y1) return;
-    ComposeRangeToBack((uint32_t)y0, (uint32_t)y1, stage_[0], false);
+    /* 只有本损伤带真的包含光标行时才重建快照目标；否则局部合成本不属于
+       光标区域，快照仍然有效，不能白白作废（否则打字等局部刷新会让光标
+       退回整行重合成的慢路径）。 */
+    const bool touchesCursor = cur_visible_ &&
+        (y1 > cur_y_) && (y0 < cur_y_ + (int32_t)SKY_CURS);
+    if (touchesCursor) BeginSnapshotCapture();
+    ComposeRangeToBack((uint32_t)y0, (uint32_t)y1, stage_[0], true);
     if (cur_visible_) { committed_x_ = cur_x_; committed_y_ = cur_y_; }
 }
 
@@ -849,8 +863,110 @@ void Compositor::ComposeCursorBand(int32_t y0, int32_t y1) {
     int32_t y0c = y0 < 0 ? 0 : y0;
     int32_t y1c = y1 > H ? H : y1;
     if (y0c >= y1c) return;
+    if (cur_visible_) BeginSnapshotCapture();
     ComposeRangeToBack((uint32_t)y0c, (uint32_t)y1c, stage_[0], false);
     if (cur_visible_) { committed_x_ = cur_x_; committed_y_ = cur_y_; }
+}
+
+/* ========================================================================== */
+/*  16x16 背景快照: 捕获 / 还原 / 快路径辅助                                   */
+/*  快照保存光标矩形下方、不含字形的场景像素。worker 只在主线程持锁合成期间
+ *  写各自行槽, 行有效位用原子位掩码, 两个并行 worker 写不同行互不竞争。 */
+/* ========================================================================== */
+void Compositor::InvalidateSnapshot() {
+    snap_rows_ = 0;
+    snap_x_ = -1;
+    snap_y_ = -1;
+}
+
+bool Compositor::SnapshotValid(int32_t x, int32_t y) const {
+    if (!cur_visible_) return false;
+    if (x < 0 || y < 0) return false;
+    if (snap_x_ != x || snap_y_ != y) return false;
+    const int32_t H = (int32_t)screen_.Height;
+    int32_t ry0 = y < 0 ? 0 : y;
+    int32_t ry1 = y + SKY_CURS;
+    if (ry1 > H) ry1 = H;
+    if (ry0 >= ry1) return false;
+    uint32_t need = 0;
+    for (int32_t r = ry0; r < ry1; ++r)
+        need |= 1u << (r - y);
+    return (snap_rows_ & need) == need;
+}
+
+void Compositor::BeginSnapshotCapture() {
+    snap_x_ = cur_x_;
+    snap_y_ = cur_y_;
+    snap_rows_ = 0;
+}
+
+void Compositor::RecordSnapshotRow(uint32_t y, const uint32_t* row) {
+    const int32_t gy = (int32_t)y - cur_y_;
+    if (gy < 0 || gy >= SKY_CURS) return;
+    const uint32_t sw = (uint32_t)screen_.Width;
+    for (int32_t gx = 0; gx < SKY_CURS; ++gx) {
+        const int32_t px = cur_x_ + gx;
+        if (px < 0 || px >= (int32_t)sw) continue;
+        snap_pix_[gy][gx] = row[px];
+    }
+    __atomic_or_fetch((uint32_t*)&snap_rows_, 1u << gy, __ATOMIC_RELEASE);
+}
+
+void Compositor::CaptureSnapshot(int32_t x, int32_t y) {
+    const uint32_t pitch = (uint32_t)screen_.PixelsPerScanLine;
+    const uint32_t sw = (uint32_t)screen_.Width;
+    const int32_t  H  = (int32_t)screen_.Height;
+    snap_x_ = x;
+    snap_y_ = y;
+    uint32_t rows = 0;
+    for (int32_t gy = 0; gy < SKY_CURS; ++gy) {
+        const int32_t py = y + gy;
+        if (py < 0 || py >= H) continue;
+        const uint32_t* src = back_ + (uint64_t)py * pitch;
+        for (int32_t gx = 0; gx < SKY_CURS; ++gx) {
+            const int32_t px = x + gx;
+            if (px < 0 || px >= (int32_t)sw) continue;
+            snap_pix_[gy][gx] = src[px];
+        }
+        rows |= 1u << gy;
+    }
+    snap_rows_ = rows;
+}
+
+void Compositor::RestoreSnapshot(int32_t x, int32_t y) {
+    const uint32_t pitch = (uint32_t)screen_.PixelsPerScanLine;
+    const uint32_t sw = (uint32_t)screen_.Width;
+    const int32_t  H  = (int32_t)screen_.Height;
+    for (int32_t gy = 0; gy < SKY_CURS; ++gy) {
+        const int32_t py = y + gy;
+        if (py < 0 || py >= H) continue;
+        uint32_t* dst = back_ + (uint64_t)py * pitch;
+        for (int32_t gx = 0; gx < SKY_CURS; ++gx) {
+            const int32_t px = x + gx;
+            if (px < 0 || px >= (int32_t)sw) continue;
+            dst[px] = snap_pix_[gy][gx];
+        }
+    }
+}
+
+void Compositor::PaintCursorGlyph(int32_t x, int32_t y, uint32_t shape) {
+    const char* const* gl = cursor_glyph(shape);
+    if (!gl) return;
+    const uint32_t pitch = (uint32_t)screen_.PixelsPerScanLine;
+    const uint32_t sw = (uint32_t)screen_.Width;
+    const int32_t  H  = (int32_t)screen_.Height;
+    for (int32_t gy = 0; gy < SKY_CURS; ++gy) {
+        const int32_t py = y + gy;
+        if (py < 0 || py >= H) continue;
+        const char* g = gl[gy];
+        uint32_t* dst = back_ + (uint64_t)py * pitch;
+        for (int32_t gx = 0; gx < SKY_CURS; ++gx) {
+            const int32_t px = x + gx;
+            if (px < 0 || px >= (int32_t)sw) continue;
+            if (g[gx] == '*')      dst[px] = 0xFF000000u;
+            else if (g[gx] == 'O') dst[px] = 0xFFFFFFFFu;
+        }
+    }
 }
 
 void Compositor::SetCursor(int32_t x, int32_t y, bool visible) {
@@ -858,7 +974,11 @@ void Compositor::SetCursor(int32_t x, int32_t y, bool visible) {
     const uint8_t v = visible ? 1u : 0u;
     /* 只改状态。调用点在初始化阶段 (场景还没铺开), 真正的绘制交给下一次
        Compose / CursorMoveTo。 */
-    if (v != cur_visible_) { committed_x_ = committed_y_ = -1; dirty_ = 1; }
+    if (v != cur_visible_) {
+        committed_x_ = committed_y_ = -1;
+        dirty_ = 1;
+        InvalidateSnapshot();
+    }
     cur_x_ = x; cur_y_ = y; cur_visible_ = v;
 }
 
@@ -869,8 +989,32 @@ void Compositor::CursorMoveLocked(int32_t x, int32_t y) {
     const int32_t ox = committed_x_, oy = committed_y_;
     const uint8_t vis = cur_visible_;
 
-    /* 1) 旧位置: 临时藏起光标, 重绘那几行 -> 旧箭头被场景覆盖 (= 擦除) */
-    if (vis && ox >= 0 && oy >= 0) {
+    if (!vis) {
+        /* 光标不可见: 只更新记账, 快照作废; 真正绘制交给下一帧合成 */
+        InvalidateSnapshot();
+        cur_x_ = x; cur_y_ = y;
+        committed_x_ = committed_y_ = -1;
+        g_pf_band_cyc += comp_rdtsc() - _t0; g_pf_band_cnt++;
+        return;
+    }
+
+    /* 快速路径: 旧位置快照完整有效 -> 全程只碰两块 16x16, 不做整行重合成 */
+    if (SnapshotValid(ox, oy)) {
+        /* 1) 还原旧矩形: 把旧箭头从扫描出缓冲擦掉 */
+        RestoreSnapshot(ox, oy);
+        /* 2) 更新位置, 从帧缓冲读新位置场景像素作新快照
+              (旧位置已先还原, 新旧矩形重叠区域读到的是场景) */
+        cur_x_ = x; cur_y_ = y;
+        CaptureSnapshot(x, y);
+        /* 3) 画当前字形到新位置 */
+        PaintCursorGlyph(x, y, cur_shape_);
+        committed_x_ = x; committed_y_ = y;
+        g_pf_band_cyc += comp_rdtsc() - _t0; g_pf_band_cnt++;
+        return;
+    }
+
+    /* 回退路径: 整行带重合成 (旧逻辑); ComposeCursorBand 会刷新快照 */
+    if (ox >= 0 && oy >= 0) {
         cur_visible_ = 0;
         ComposeCursorBand(oy, oy + SKY_CURS);
         cur_visible_ = vis;
@@ -900,12 +1044,18 @@ bool Compositor::CursorMoveToTry(int32_t x, int32_t y) {
     return true;
 }
 
-/* 形状切换: 同位置先按"无光标"重绘一次擦掉旧字形, 再按新形状画一次。 */
+/* 形状切换: 快照有效时直接"还原旧字形 + 画新字形"(场景未变, 快照仍有效);
+   快照无效时回退到两次整行带重绘。 */
 void Compositor::SetCursorShape(uint32_t shape) {
     CompScanGuard _sg(this);
     if (shape == cur_shape_) return;
     cur_shape_ = shape;
     if (!cur_visible_ || committed_y_ < 0) return;
+    if (SnapshotValid(committed_x_, committed_y_)) {
+        RestoreSnapshot(committed_x_, committed_y_);
+        PaintCursorGlyph(committed_x_, committed_y_, cur_shape_);
+        return;
+    }
     const uint8_t vis = cur_visible_;
     cur_visible_ = 0;
     ComposeCursorBand(cur_y_, cur_y_ + SKY_CURS);
@@ -1150,6 +1300,7 @@ void Compositor::Compose() {
     const uint32_t peers = ncpus_ - 1;
     uint32_t ny0 = 0, ny1 = 0;
     ComputeCoverSpan(&ny0, &ny1);
+    if (cur_visible_) BeginSnapshotCapture();
 
     /* phase 1 (off-screen): peers render strips 1..N-1 to back_, main strip 0.
        Bump the frame sequence, then wait for every strip to publish `seq`.

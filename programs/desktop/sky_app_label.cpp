@@ -190,6 +190,42 @@ void first_word(const char* title, char* out, size_t outsz,
     copy_safe(out, outsz, words[pick].text, strlen(words[pick].text));
 }
 
+void short_label(const char* title, char* out, size_t outsz,
+                 const char* fallback) {
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    if (!fallback) fallback = "?";
+
+    char word[kMaxWordLen];
+    first_word(title, word, sizeof(word), fallback);
+
+    /* 无效 / 非 ASCII：首词即 fallback，原样输出 fallback。 */
+    if (strcmp(word, fallback) == 0) {
+        copy_safe(out, outsz, fallback, strlen(fallback));
+        return;
+    }
+
+    size_t wlen = strlen(word);
+    /* 首词本身 ≤3 字符：原样返回，不截断。 */
+    if (wlen <= 3) {
+        copy_safe(out, outsz, word, wlen);
+        return;
+    }
+
+    /* 取前 3 个 ASCII 字母数字字符（保留原大小写），不补省略号。 */
+    char abbr[4];
+    size_t j = 0;
+    for (const char* q = word; *q && j < 3; ++q) {
+        unsigned char c = static_cast<unsigned char>(*q);
+        if (isalnum(c)) abbr[j++] = static_cast<char>(c);
+    }
+    if (j == 0) {
+        copy_safe(out, outsz, fallback, strlen(fallback));
+        return;
+    }
+    copy_safe(out, outsz, abbr, j);
+}
+
 void capitalize(const char* in, char* out, size_t outsz) {
     if (!out || outsz == 0) return;
     out[0] = '\0';

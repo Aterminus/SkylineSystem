@@ -6,9 +6,15 @@
 Headless PowerShell + QEMU HMP gate for the desktop shell rework stream.
 Pure PowerShell; no Python. Covers three parallel feature workstreams:
 
-- **A** — Icon labels: unregistered programs show the first word of their name
-  on the taskbar / Dock pill slot (reasonable truncation). Coverage: Notepad,
-  Settings, Explorer, Console, X11, Wayland.
+- **A** — Icon labels: unregistered programs show `short_label(title)` on the
+  taskbar / Dock pill slot: first the existing `first_word` rules (whole-title
+  alias, path strip, separator + camelCase split, brand-prefix strip), then the
+  first word's first 3 ASCII alphanumeric chars (case preserved); ≤3 chars
+  verbatim; non-ASCII / invalid fallback `?`. Coverage: Notepad, Settings,
+  Explorer, Console, X11, Wayland. Examples: Notepad→Not, Settings→Set,
+  Explorer→Exp, Installer→Ins, `Installer / Setup`→Set, DOS→DOS,
+  GCC Toolchain→GCC, X11 client→X11, Wayland - wayland_demo→Way,
+  Linux GUI Demo→Lin, Skyline Console→Con.
 - **B** — Taskbar / bottom-bar pills: mouse drag reorder, bar top/bottom move,
   no mis-tap on plain click, drag order persisted, theme compatibility.
 - **C** — Win11-style Task View: taskbar button + shortcut open, thumbnail
@@ -27,6 +33,21 @@ Dry-run (resolve paths, print planned QEMU args + marker regexes, do not boot):
 ```powershell
 powershell -File res/scripts/test/desktop_shell_rework_smoke.ps1 -DryRun
 ```
+
+## Login gate (autologin)
+
+The desktop boots straight into the default account: there is no login card and
+no password submit. After the `desktop ready` serial marker the script:
+
+- waits for `[desktop] autologin user=<name> uid=<uid>` and reports
+  `login gate: no login screen (autologin)` PASS/FAIL;
+- asserts the legacy login-submit path never printed: the serial log must not
+  contain `[desktop] login ok`;
+- takes the first post-autologin desktop frame as `shots/01_desktop.ppm`.
+
+The old script steps (Tab to the password field, type `root`, submit, wait for
+`[desktop] login ok user=root uid=0`) are removed; no login key sequence is
+sent.
 
 ## Parameters
 
@@ -66,6 +87,7 @@ copy when present. A missing disk exits **3 (SKIP)** with an explicit message.
 
 | Name | Default regex |
 |---|---|
+| `autologin` | `\[desktop\]\s+autologin\s+user=(?<user>\S+)\s+uid=(?<uid>\d+)` |
 | `appicon` | `\[appicon\]\s+label\s+title=(?<title>.+?)\s+word=(?<word>\S+)` |
 | `drag_begin` | `\[shell\]\s+drag\s+begin` |
 | `reorder` | `\[shell\]\s+reorder\s+id=(?<id>\d+)\s+from=(?<from>\d+)\s+to=(?<to>\d+)` |
@@ -77,7 +99,8 @@ copy when present. A missing disk exits **3 (SKIP)** with an explicit message.
 
 If the implementing agent lands slightly different payloads, override the whole
 regex per name through `-MarkerOverrides`; the script also cross-checks that
-`word` equals the first whitespace-delimited token of `title`.
+`word` equals `sky_app_label::short_label(title)` (first word truncated to its
+first 3 ASCII alphanumeric chars, case preserved).
 
 The `[taskview]` payloads (`open n=`, `focus title=`, `close_window title=`,
 `close reason=`) match the current desktop build. The `[appicon]` and

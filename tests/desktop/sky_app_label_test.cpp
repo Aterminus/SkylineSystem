@@ -21,6 +21,16 @@ static void check_label(const char* what, const char* in, const char* expect) {
     if (!ok) ++g_fail;
 }
 
+static void check_short_label(const char* what, const char* in,
+                              const char* expect) {
+    char out[64];
+    skyapplabel::short_label(in, out, sizeof(out));
+    bool ok = std::strcmp(out, expect) == 0;
+    std::printf("  [%s] short_label(%s) = \"%s\", expect \"%s\" — %s\n",
+                ok ? "PASS" : "FAIL", in ? in : "(null)", out, expect, what);
+    if (!ok) ++g_fail;
+}
+
 static void check_str(const char* what, const char* actual, const char* expect) {
     bool ok = std::strcmp(actual, expect) == 0;
     std::printf("  [%s] %s = \"%s\", expect \"%s\"\n",
@@ -68,6 +78,70 @@ int main() {
         std::printf("  [%s] first_word(non-ascii) = \"%s\", expected \"?\"\n",
                     ok ? "PASS" : "FAIL", out);
         if (!ok) ++g_fail;
+    }
+
+    /* --- short_label 紧凑缩写 --- */
+    check_short_label("控制台别名",   "Skyline Console",     "Con");
+    check_short_label("记事本",       "Notepad",            "Not");
+    check_short_label("设置",         "Settings",           "Set");
+    check_short_label("文件管理器",   "Explorer",           "Exp");
+    check_short_label("斜杠被路径剥离取末段", "Installer / Setup", "Set");
+    check_short_label("破折号首词",   "Installer - Setup",   "Ins");
+    check_short_label("短词原样",     "DOS",                "DOS");
+    check_short_label("三字母缩写",   "GCC Toolchain",      "GCC");
+    check_short_label("X11 缩写词",   "X11 client",          "X11");
+    check_short_label("破折号分隔",   "Wayland - wayland_demo", "Way");
+    check_short_label("多词首词",     "Linux GUI Demo",      "Lin");
+    check_short_label("空串回退",     "",                   "?");
+    check_short_label("null 指针",    nullptr,              "?");
+
+    /* 非 ASCII（UTF-8 多字节，与上面 first_word 用例同字节序列）。 */
+    {
+        char nb[7];
+        nb[0] = (char)0xE4; nb[1] = (char)0xB8; nb[2] = (char)0xAD;
+        nb[3] = (char)0xE5; nb[4] = (char)0xAD; nb[5] = (char)0x97;
+        nb[6] = '\0';
+        char out[64];
+        skyapplabel::short_label(nb, out, sizeof(out));
+        bool ok = std::strcmp(out, "?") == 0;
+        std::printf("  [%s] short_label(non-ascii) = \"%s\", expected \"?\"\n",
+                    ok ? "PASS" : "FAIL", out);
+        if (!ok) ++g_fail;
+    }
+
+    /* --- short_label 极小缓冲区：outsz=1,2,3,4 不得崩溃、NUL 终止、不越界 --- */
+    {
+        const char* titles[] = { "Notepad", "" };
+        for (size_t t = 0; t < sizeof(titles) / sizeof(titles[0]); ++t) {
+            for (size_t cap = 1; cap <= 4; ++cap) {
+                char tiny[4];
+                for (size_t i = 0; i < sizeof(tiny); ++i) tiny[i] = 'X';
+                skyapplabel::short_label(titles[t], tiny, cap);
+                size_t tlen = std::strlen(tiny);
+                bool ok = tiny[tlen] == '\0' && tlen <= cap - 1;
+                std::printf("  [%s] short_label(%s, outsz=%zu) = \"%s\", "
+                            "NUL 终止且不越界, len=%zu\n",
+                            ok ? "PASS" : "FAIL",
+                            titles[t] ? titles[t] : "(null)", cap, tiny,
+                            tlen);
+                if (!ok) ++g_fail;
+            }
+        }
+        /* 固定容量下的前缀结果：1→NUL，2→N，3→No，4→Not。 */
+        {
+            char t1[1]; t1[0] = 'X';
+            skyapplabel::short_label("Notepad", t1, sizeof(t1));
+            check_str("short_label outsz=1", t1, "");
+            char t2[2]; t2[0] = t2[1] = 'X';
+            skyapplabel::short_label("Notepad", t2, sizeof(t2));
+            check_str("short_label outsz=2", t2, "N");
+            char t3[3]; t3[0] = t3[1] = t3[2] = 'X';
+            skyapplabel::short_label("Notepad", t3, sizeof(t3));
+            check_str("short_label outsz=3", t3, "No");
+            char t4[4]; t4[0] = t4[1] = t4[2] = t4[3] = 'X';
+            skyapplabel::short_label("Notepad", t4, sizeof(t4));
+            check_str("short_label outsz=4", t4, "Not");
+        }
     }
 
     /* --- 大小写规范化 --- */
