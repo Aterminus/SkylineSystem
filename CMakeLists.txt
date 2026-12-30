@@ -52,6 +52,7 @@ if(SKY_ARCH_CONFIG STREQUAL "x86_64" AND SKY_HAVE_SSFL)
   add_custom_target(ssfl
     COMMAND make -C "${SKY_SSFL_DIR}"
     WORKING_DIRECTORY "${SKY_ROOT_DIR}"
+    BYPRODUCTS "${SKY_KERNEL_BIN}/modules/ssfl_linux.ko"
     COMMENT "External build: SSFL/Makefile"
     VERBATIM)
 endif()
