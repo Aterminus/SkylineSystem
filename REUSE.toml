@@ -84,7 +84,6 @@ path = [
     "res/skyboot.cfg",
     "res/scripts/test/golden.txt",
     "lib/include/stdcpp/README",
-    "_qemu_desktop.png",
     "tests/pmu/qemu-8.2.2-tcg-pmu.patch",
 ]
 SPDX-FileCopyrightText = "2026 Yo-yo-ooo"

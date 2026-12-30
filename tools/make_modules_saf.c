@@ -9,7 +9,7 @@
  * 其子节点全是文件节点。内核解析器（kernel/src/arch/x86_64/kmod/saf.cpp）
  * 只认根 + 文件节点。
  *
- * SAF 布局（res/saf/SPECS.md）：
+ * SAF 布局（https://aterminus.github.io/docs/skylinesystem/saf-format ）：
  *   header = <QQ256sQ>  (magic, len, name, flags)
  *   folder = header + Q num_children + Q children[]
  *   file   = header + Q size + Q addr

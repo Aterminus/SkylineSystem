@@ -12,7 +12,7 @@
  *   - vendor.* 演示模块仍走 STRICT 能力策略；
  *   - 之后 KmodBootLoad() 按 KMOD_MF_BOOT 加载，依赖由 governance 拓扑拉起。
  *
- * SAF 布局见 res/saf/SPECS.md：
+ * SAF 布局见 https://aterminus.github.io/docs/skylinesystem/saf-format ：
  *   folder: { hdr, num_children, u64 children[] }
  *   file  : { hdr, size, u64 addr }
  * 所有 offset/addr 都是相对 archive 起点的字节偏移。

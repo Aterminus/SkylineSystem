@@ -18,6 +18,7 @@ client
 *.iso
 *.hdd
 .vscode/
+test-results/
 SSFL/
 *.ppm
 *.img
@@ -27,7 +28,6 @@ a.si4project/
 *.zip
 *.log
 *.png
-!_qemu_desktop.png
 # CMake build directories (configure + intermediate objects)
 /build/
 /build-agent1/
@@ -57,6 +57,5 @@ a.si4project/
 /*.json
 /*.txt
 !/CMakeLists.txt
-rreadme.md
 /ovmf-vars.fd
 

@@ -95,7 +95,7 @@ struct KRng {
     uint64_t next_u64() { return next(); }
 };
 
-// 测试随机种子（与 tests/README.md 口径一致：硬编码、可重放）
+// 测试随机种子（与 https://aterminus.github.io/docs/skylinesystem/tests 口径一致：硬编码、可重放）
 #define KMOD_SEED_TOPO 0x6b6d6f64ull // "kmod"
 #define KMOD_SEED_FUZZ 0xdeadc0deull
 
