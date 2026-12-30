@@ -40,6 +40,7 @@ KCOMPONENT_DEPENDS(syscall_file, "kernel.sched.core", sched)
 KCOMPONENT_DEPENDS(syscall_file, "kernel.fs.vfs", vfs)
 /* fops.cpp 的 readdir/mkdir 直接调用 lwext4 目录 API；ext4 实现已是 .ko。 */
 KCOMPONENT_DEPENDS(syscall_file, "kernel.fs.ext4", ext4)
+KCOMPONENT_DEPENDS(syscall_file, "kernel.fs.fatfs", fatfs)
 
 KCOMPONENT_EXPORT_SYSCALL_LOCAL(syscall_file, 0u, sys_fopen)
 KCOMPONENT_EXPORT_SYSCALL_LOCAL(syscall_file, 1u, sys_fwrite)

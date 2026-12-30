@@ -165,6 +165,12 @@ namespace Schedule {
         cpu_t *cpu = this_cpu();
         if (!cpu) return;
         if (__atomic_load_n(&need_resched_flags[cpu->id], __ATOMIC_ACQUIRE)) {
+            /* 持自旋锁期间不可抢占：PIT IRQ 可能落在开中断的裸
+               spinlock_lock 临界区内（如 AHCI 端口 I/O 等待）。此时
+               让出会把锁留在被挂起线程的栈上；保留 need_resched，
+               等临界区结束后的下一个 tick 再抢占。 */
+            if (cpu->held_lock_depth != 0)
+                return;
             __atomic_store_n(&need_resched_flags[cpu->id], false, __ATOMIC_RELEASE);
             __atomic_add_fetch(&g_sched_preempt_tick, 1u, __ATOMIC_RELAXED);
             SchedAccountPreemptLatency(cpu->id);

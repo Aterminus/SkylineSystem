@@ -807,6 +807,8 @@ static int lua_run_config(const char *path, bool allow_fallback)
     const char *source = "file";
     int status = luaL_loadfile(g_L, use_path);
     if (status != LUA_OK) {
+        const char *load_msg = lua_tostring(g_L, -1);
+        LuaLogError("load: ", load_msg ? load_msg : "(unknown)");
         lua_pop(g_L, 1);
         if (allow_fallback) {
             source = "embedded";

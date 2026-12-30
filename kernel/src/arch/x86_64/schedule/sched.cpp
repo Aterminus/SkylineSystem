@@ -419,6 +419,9 @@ void sched_idle() {
         Schedule::DrainProcZombieList(cpu);
 
         file_cache_idle_handler_hook(cpu->file_cache);
+        /* 空闲线程在 IF=0 下调用文件缓存空闲回调；该回调的锁在返回前已释放，
+           但逐核诊断计数不能把空闲回调的锁深度遗留给随后恢复的普通线程。 */
+        cpu->held_lock_depth = 0;
         sys_sysinfo_idle_refresh();
         /* Self-remedy: never rely solely on a remote wakeup IPI, which can be
            missed while a CPU halts with interrupts briefly closed or before its

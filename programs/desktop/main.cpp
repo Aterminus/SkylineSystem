@@ -510,7 +510,10 @@ static void appicon_log(const char* title, const char* word) {
 
 static void shell_serial(const char* msg) {
     if (!msg || !msg[0]) return;
-    syscall(SYS_DBGSOUT, (uint64_t)msg, (uint64_t)strlen(msg), 0, 0, 0, 0);
+    size_t n = 0;
+    while (msg[n]) n++;
+    if (n == 0) return;
+    syscall(SYS_DBGSOUT, (uint64_t)msg, (uint64_t)n, 0, 0, 0, 0);
 }
 
 /* 布局药丸：从左到右，控制台在最前（未关闭时），然后按 spawn 顺序的客户端。
@@ -2640,7 +2643,7 @@ int main(){
            （含 console）都收不到键，菜单独占 Up/Down/Enter/Esc，按 Esc 不会
            把当前应用关掉、Enter 不会误触发设置项。关闭菜单后 wm_refocus()
            自动回到"显式焦点 -> 最高可见窗口"的正常路径。 */
-        if (g_startOpen || g_dlg.open || g_tvOpen) {
+        if (g_loginOpen || g_startOpen || g_dlg.open || g_tvOpen) {
             if (wmKbdSlot >= 0) kbd_focus_set_slot(wmKbd, wmKbdSlot);
             return;
         }
@@ -3535,6 +3538,10 @@ int main(){
             wmKbdCursor = kbd_reader_resync(wmKbd, wmKbdCursor);
             while (wmKbdCursor < kh) {
                 KbdEvent ke = wmKbd->ring[wmKbdCursor & (KBD_RING_CAP - 1u)];
+                /* 任务视图在本次按键开始时是否处于打开态：Esc 关闭后
+                   g_tvOpen 已变 false，但这次按键仍属于模态消费，不能
+                   透传给底层 Linux 窗口（否则会误关 Linux 应用）。 */
+                const bool tvWasOpen = g_tvOpen;
                 if (ke.action == KBD_ACTION_DOWN) {
                     /* 登录门禁模态独占键盘：任何键先交给门禁，不落到
                        对话框/开始菜单/全局快捷键/客户端。 */
@@ -3596,19 +3603,21 @@ int main(){
                     }
 
                     /* 任务视图独占键盘：wm_refocus 已把焦点钉在 WM slot；
-                       Esc 关闭，Ctrl+Alt+Tab 切换，其它键吞掉不透传底层窗口。 */
+                       Esc 关闭，其它键吞掉不透传底层窗口。Ctrl+Alt+Tab 的打开/
+                       关闭切换由下面的全局 ctrl+alt 分支统一处理。 */
                     if (g_tvOpen) {
-                        if (ctrl && alt && ke.key == TV_TOGGLE_KEY) {
-                            tv_toggle();
-                            shortcutDirty = true;
-                        } else if (tv_key(ke.key)) {
+                        if (tv_key(ke.key)) {
                             shortcutDirty = true;
                         }
                     }
 
                     if (ctrl && alt) {
                         const char k = (char)ke.key;
-                        if (k == 'g' || k == 'G') {
+                        if (ke.key == TV_TOGGLE_KEY) {
+                            tv_toggle();
+                            shortcutDirty = true;
+                        }
+                        else if (k == 'g' || k == 'G') {
                             /* Linux GUI 演示：先确保进程已启动，再把已挂载的
                              * Linux 窗口置顶 / 聚焦；窗口本体由 ENUM 挂载。 */
                             linuxgui_start_demo();
@@ -3719,7 +3728,7 @@ int main(){
                 }
                 /* Linux 窗口键盘转发：焦点在 Linux 窗口时经 403 INPUT 投递；
                  * 对话框 / 开始菜单 / 任务视图 / 门禁独占期间不转发，避免泄漏。 */
-                if (!g_dlg.open && !g_startOpen && !g_loginOpen && !g_tvOpen)
+                if (!g_dlg.open && !g_startOpen && !g_loginOpen && !g_tvOpen && !tvWasOpen)
                     linuxgui_keyboard(&ke);
                 wmKbdCursor++;
             }
@@ -4436,6 +4445,10 @@ int main(){
                         comp.ForceFullCompose();
                         wmDirty = true;
                     } else if (dr.active) {
+                        if (!g_shellDragBeginLogged) {
+                            shell_serial("[shell] drag begin\n");
+                            g_shellDragBeginLogged = true;
+                        }
                         dragHandled = true;
                         bool orderChanged = false;
                         if (dr.from_slot >= 0 && dr.to_slot >= 0 &&
@@ -5029,6 +5042,10 @@ int main(){
             }
         }
 
+        /* 登录门禁是全屏模态层：Linux GUI 等客户端每帧可能 RaiseWindow 把
+           自己抬到登录卡片之上，这里在合成前把门禁重新抬到最高层，保证
+           卡片可见且鼠标/键盘不会穿透到下层窗口。 */
+        if (g_loginOpen && g_loginLayer) comp.RaiseWindow(&g_loginWin);
         wm_refocus();   /* keyboard focus tracks the topmost visible window */
         /* Linux 窗口焦点变迁：向离开/进入的对端投递 FOCUS_OUT/IN。 */
         linuxgui_focus_poll(wm_client_find_pid(press_focus_pid));

@@ -1,4 +1,4 @@
-﻿# SPDX-FileCopyrightText: 2026 Yo-yo-ooo
+# SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 # SPDX-License-Identifier: MIT
 
 #Requires -Version 5.1
@@ -164,6 +164,24 @@ $script:AppSpawn = [ordered]@{
 # ============================================================================
 function Write-Step { param([string]$Text) Write-Host ("STEP: " + $Text) }
 function Info { param([string]$Text) Write-Host ("      " + $Text) }
+
+# Mirrors programs/desktop/sky_app_label.cpp first_word(): whole-title alias,
+# whitespace/punctuation tokenisation, ASCII-only tokens, brand-prefix strip.
+function Get-AppIconExpectedWord {
+    param([string]$Title)
+    if (-not $Title) { return "" }
+    $low = $Title.Trim().ToLowerInvariant()
+    if ($low -eq 'skyline console') { return 'Console' }
+    $tokens = @($Title.Trim() -split '[\s\-_\./\\:]+' | Where-Object { $_ -ne '' })
+    $ascii = @($tokens | Where-Object { $_ -cmatch '^[\x00-\x7F]+$' })
+    if ($ascii.Count -eq 0) { return '?' }
+    $first = $ascii[0]
+    $brands = @('skyline', 'sky', 'system', 'os', 'app', 'application')
+    if ($ascii.Count -gt 1 -and ($brands -contains $first.ToLowerInvariant())) {
+        return $ascii[1]
+    }
+    return $first
+}
 
 function Report {
     param([string]$Name, [bool]$Ok, [string]$Detail = "")
@@ -342,6 +360,61 @@ function Wait-SerialMarker {
         Start-Sleep -Milliseconds 400
     }
     return $false
+}
+
+function Wait-MarkerCount {
+    param([string]$Path, [string]$Pattern, [int]$MinCount, [int]$TimeoutSeconds, [string]$Label)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $snap = Get-SerialSnapshot -Path $Path -Attempts 1
+        if ($null -ne $snap -and (Get-PatternCount -Text $snap -Pattern $Pattern) -ge $MinCount) { return $true }
+        Start-Sleep -Milliseconds 400
+    }
+    return $false
+}
+
+# Mirrors programs/desktop/sky_taskview.cpp tv_layout_cards(); returns the first
+# card's full-card center and top-right close button center.
+function Get-TvFirstCard {
+    param([int]$N, [int]$W, [int]$H, [int]$Index = 0)
+    if ($N -lt 1 -or $W -le 48 -or $H -le 96 -or $Index -lt 0 -or $Index -ge $N) { return $null }
+    $TV_TITLE_H = 26; $TV_PAD = 8; $TV_GAP = 16; $TV_MARGIN = 24
+    $TV_TOP = 72; $TV_BOTTOM = 24; $TV_MIN_W = 120; $TV_MAX_COLS = 6
+    $availW = $W - 2 * $TV_MARGIN; $availH = $H - $TV_TOP - $TV_BOTTOM
+    $cols = [int](($availW + $TV_GAP) / ($TV_MIN_W + $TV_GAP))
+    if ($cols -lt 1) { $cols = 1 }; if ($cols -gt $TV_MAX_COLS) { $cols = $TV_MAX_COLS }
+    if ($cols -gt $N) { $cols = $N }
+    $rows = [int](($N + $cols - 1) / $cols)
+    $cardW = [int](($availW - $TV_GAP * ($cols - 1)) / $cols)
+    $thumbH = [int]($cardW * 10 / 16)
+    $cardH = $thumbH + $TV_TITLE_H
+    $gridH = $rows * $cardH + $TV_GAP * ($rows - 1)
+    if ($gridH -gt $availH) {
+        $wantH = $rows * $thumbH + $TV_GAP * ($rows - 1)
+        if ($wantH -gt 0) {
+            $scaled = $availH - $rows * $TV_TITLE_H
+            if ($scaled -gt 0) {
+                $thumbH = [int]([int64]$thumbH * $scaled / $wantH)
+                if ($thumbH -lt 40) { $thumbH = 40 }
+                $cardW = [int]($thumbH * 16 / 10); $cardH = $thumbH + $TV_TITLE_H
+            }
+        }
+    }
+    $gridW = $cols * $cardW + $TV_GAP * ($cols - 1)
+    $gridH2 = $rows * $cardH + $TV_GAP * ($rows - 1)
+    $gridX = $TV_MARGIN + [int](($availW - $gridW) / 2)
+    $gridY = $TV_TOP + [int](($availH - $gridH2) / 2)
+    if ($gridX -lt $TV_MARGIN) { $gridX = $TV_MARGIN }
+    if ($gridY -lt $TV_TOP) { $gridY = $TV_TOP }
+    $col = $Index % $cols; $row = [int][Math]::Floor($Index / $cols)
+    $cx0 = $gridX + $col * ($cardW + $TV_GAP)
+    $cy0 = $gridY + $row * ($cardH + $TV_GAP)
+    return [pscustomobject]@{
+        X = $cx0; Y = $cy0; W = $cardW; H = $cardH
+        CX = $cx0 + [int]($cardW / 2); CY = $cy0 + [int]($cardH / 2)
+        CloseX = $cx0 + $cardW - $TV_PAD - 22 + 11
+        CloseY = $cy0 + $TV_PAD + 12
+    }
 }
 
 function Get-MarkerMatches {
@@ -640,44 +713,76 @@ try {
         $geometry = [pscustomobject]@{ W = 1280; H = 800 }
     }
     $W = $geometry.W; $H = $geometry.H
-    $barH = 36
+    $barH = 44
     $barY = $H - [int]($barH / 2)
 
-    # ---- mouse helpers (PS2 relative; staged moves) -------------------------
-    function Move-MouseRelative {
-        param([int]$Dx, [int]$Dy, [int]$StepMs = 60)
-        $out = Send-MonitorText -Session $monitor -Command ("mouse_move {0} {1}" -f $Dx, $Dy) -TimeoutMs 6000
-        Start-Sleep -Milliseconds $StepMs
-        return $out
+    # ---- mouse helpers (PS2 relative; tracked, chunked absolute moves) -------
+    # HMP mouse_move feeds the PS/2 relative queue. Huge single deltas (e.g.
+    # -32767) leave a long negative backlog that takes hundreds of ms to drain,
+    # so the cursor appears stuck at (0,0). Keep a script-side pointer tracker
+    # and move in <=100px chunks; the guest starts at (0,0) before any move.
+    $script:MouseX = 0
+    $script:MouseY = 0
+    function Move-MouseTo {
+        param([int]$X, [int]$Y)
+        if ($X -lt 0) { $X = 0 }; if ($X -gt ($W - 1)) { $X = $W - 1 }
+        if ($Y -lt 0) { $Y = 0 }; if ($Y -gt ($H - 1)) { $Y = $H - 1 }
+        $guard = 0
+        while (($script:MouseX -ne $X -or $script:MouseY -ne $Y) -and $guard -lt 80) {
+            $dx = $X - $script:MouseX; $dy = $Y - $script:MouseY
+            $sx = [Math]::Max(-100, [Math]::Min(100, $dx))
+            $sy = [Math]::Max(-100, [Math]::Min(100, $dy))
+            [void](Send-MonitorText -Session $monitor -Command ("mouse_move {0} {1}" -f $sx, $sy) -TimeoutMs 6000)
+            $script:MouseX += $sx; $script:MouseY += $sy
+            $guard++
+            Start-Sleep -Milliseconds 30
+        }
+        Start-Sleep -Milliseconds 80
     }
     function Click-Left {
         param([int]$TargetX, [int]$TargetY)
-        # recenter flush, then staged relative drift toward the estimated target
-        Move-MouseRelative -Dx -32767 -Dy -32767 -StepMs 40
-        Move-MouseRelative -Dx ([int]($TargetX / 4)) -Dy ([int]($TargetY / 4)) -StepMs 40
-        Move-MouseRelative -Dx ([int]($TargetX / 4)) -Dy ([int]($TargetY / 4)) -StepMs 40
-        Move-MouseRelative -Dx ([int]($TargetX / 4)) -Dy ([int]($TargetY / 4)) -StepMs 40
-        [void](Send-MonitorText -Session $monitor -Command 'mouse_button 1 1' -TimeoutMs 6000)
-        Start-Sleep -Milliseconds 120
-        [void](Send-MonitorText -Session $monitor -Command 'mouse_button 0 1' -TimeoutMs 6000)
-        Start-Sleep -Milliseconds 200
+        Move-MouseTo -X $TargetX -Y $TargetY
+        [void](Send-MonitorText -Session $monitor -Command 'mouse_button 1' -TimeoutMs 6000)
+        Start-Sleep -Milliseconds 450
+        [void](Send-MonitorText -Session $monitor -Command 'mouse_button 0' -TimeoutMs 6000)
+        Start-Sleep -Milliseconds 350
     }
     function Drag-Pill {
-        param([int]$FromX, [int]$FromY, [int]$ToX, [int]$ToY)
-        Move-MouseRelative -Dx -32767 -Dy -32767 -StepMs 40
-        Move-MouseRelative -Dx ([int]($FromX / 4)) -Dy ([int]($FromY / 4)) -StepMs 40
-        Move-MouseRelative -Dx ([int]($FromX / 4)) -Dy ([int]($FromY / 4)) -StepMs 40
-        [void](Send-MonitorText -Session $monitor -Command 'mouse_button 1 1' -TimeoutMs 6000)
-        Start-Sleep -Milliseconds 150
-        $steps = 6
-        for ($i = 1; $i -le $steps; $i++) {
-            $mx = [int](($ToX - $FromX) / $steps)
-            $my = [int](($ToY - $FromY) / $steps)
-            Move-MouseRelative -Dx $mx -Dy $my -StepMs 50
+        param([int]$FromX, [int]$FromY, [int]$ToX, [int]$ToY, [int]$Steps = 8)
+        Move-MouseTo -X $FromX -Y $FromY
+        [void](Send-MonitorText -Session $monitor -Command 'mouse_button 1' -TimeoutMs 6000)
+        Start-Sleep -Milliseconds 500
+        for ($i = 1; $i -le $Steps; $i++) {
+            $tx = [int]($FromX + ($ToX - $FromX) * $i / $Steps)
+            $ty = [int]($FromY + ($ToY - $FromY) * $i / $Steps)
+            Move-MouseTo -X $tx -Y $ty
+            Start-Sleep -Milliseconds 100
         }
-        Start-Sleep -Milliseconds 150
-        [void](Send-MonitorText -Session $monitor -Command 'mouse_button 0 1' -TimeoutMs 6000)
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 120
+        [void](Send-MonitorText -Session $monitor -Command 'mouse_button 0' -TimeoutMs 6000)
+        Start-Sleep -Milliseconds 350
+    }
+
+    # ========================================================================
+    # Login gate: the first-boot overlay is modal. Select root (default), Tab
+    # to the password field, type "root" and submit before any shortcut tests.
+    # ========================================================================
+    Write-Step "login: unlock default root session"
+    [void](Send-MonitorKey -Session $monitor -Keys 'tab')
+    Start-Sleep -Milliseconds 150
+    foreach ($ch in @('r', 'o', 'o', 't')) {
+        $kr = Send-MonitorKey -Session $monitor -Keys $ch
+        if (-not $kr.Ok) { Info ("login sendkey {0} -> {1}" -f $ch, $kr.Error) }
+        Start-Sleep -Milliseconds 120
+    }
+    $kr = Send-MonitorKey -Session $monitor -Keys 'ret'
+    if (-not $kr.Ok) { Info ("login sendkey ret -> {0}" -f $kr.Error) }
+    $loginOk = Wait-SerialMarker -Path $serialPath -Pattern '\[desktop\] login ok user=root uid=0' -TimeoutSeconds $ActionWaitSeconds -Label 'login_ok'
+    Report "login: root session unlocked" $loginOk
+    if ($loginOk) {
+        Start-Sleep -Milliseconds 800
+        $loginShot = Join-Path $shotDir "01_loggedin.ppm"
+        [void](Save-Screenshot -Session $monitor -Path $loginShot)
     }
 
     # ========================================================================
@@ -691,44 +796,49 @@ try {
         Start-Sleep -Milliseconds 700
     }
     Start-Sleep -Seconds $ActionWaitSeconds
+    [void](Wait-SerialMarker -Path $serialPath -Pattern '\[appicon\]\s+label\s+title=X11 client\s+word=' -TimeoutSeconds 6 -Label 'appicon_x11')
+    [void](Wait-SerialMarker -Path $serialPath -Pattern '\[appicon\]\s+label\s+title=Wayland - wayland_demo\s+word=' -TimeoutSeconds 6 -Label 'appicon_wayland')
     $snapA = Get-SerialSnapshot -Path $serialPath -Attempts 3
-    $iconMatches = Get-MarkerMatches -Text $snapA -Pattern $script:Markers['appicon']
+    $iconMatches = @(Get-MarkerMatches -Text $snapA -Pattern $script:Markers['appicon'])
     Report "A) [appicon] markers emitted" ($iconMatches.Count -ge 1) ("{0} match(es)" -f $iconMatches.Count)
 
-    # per-app title/word cross-check: word must be the first whitespace token of title
+    # per-app title/word cross-check: word must equal sky_app_label::first_word(title)
     $checked = 0
     $badWord = 0
     foreach ($m in $iconMatches) {
         $title = $m.Groups['title']
         $word = $m.Groups['word']
         if ($title -and $word) {
-            $first = ($title -split '\s+')[0]
+            $first = Get-AppIconExpectedWord $title
             $checked++
             if ($word -ne $first) { $badWord++ }
         }
     }
     if ($checked -gt 0) {
-        Report "A) appicon word == first word of title" ($badWord -eq 0) ("checked={0} mismatch={1}" -f $checked, $badWord)
+        Report "A) appicon word == sky_app_label first word" ($badWord -eq 0) ("checked={0} mismatch={1}" -f $checked, $badWord)
     } else {
-        Report "A) appicon word == first word of title" $false "no title/word groups captured"
+        Report "A) appicon word == sky_app_label first word" $false "no title/word groups captured"
     }
     $shotA = Join-Path $shotDir "10_appicons.ppm"
     [void](Save-Screenshot -Session $monitor -Path $shotA)
 
-    # Wayland has no global spawn key in the current build; pending until the
-    # implementing agent lands its marker / shortcut.
-    Report "A) Wayland icon label coverage" $false "no Wayland shortcut in this build; marker pending"
+    # X11 / Wayland protocol stacks open their own skygui windows at boot;
+    # assert both labels reached the taskbar/appicon marker stream.
+    $x11Match = @(Get-MarkerMatches -Text $snapA -Pattern '\[appicon\]\s+label\s+title=X11 client\s+word=X11\b')
+    $wlMatch = @(Get-MarkerMatches -Text $snapA -Pattern '\[appicon\]\s+label\s+title=Wayland - wayland_demo\s+word=Wayland\b')
+    Report "A) X11 icon label coverage" ($x11Match.Count -ge 1) ("title=X11 client -> X11; matches={0}" -f $x11Match.Count)
+    Report "A) Wayland icon label coverage" ($wlMatch.Count -ge 1) ("title=Wayland - wayland_demo -> Wayland; matches={0}" -f $wlMatch.Count)
 
     # ========================================================================
     # B) Drag reorder + bar position + persistence
     # ========================================================================
     Write-Step "B) taskbar pill drag reorder"
-    $pill1X = [int]($W * 0.12); $pill2X = [int]($W * 0.24)
+    $pill1X = 140; $pill2X = 250
     Drag-Pill -FromX $pill1X -FromY $barY -ToX $pill2X -ToY $barY
     Start-Sleep -Seconds 2
     $snapB = Get-SerialSnapshot -Path $serialPath -Attempts 3
     Report "B) [shell] drag begin marker" (Get-PatternCount $snapB $script:Markers['drag_begin'] -ge 1)
-    $reorder = Get-MarkerMatches -Text $snapB -Pattern $script:Markers['reorder']
+    $reorder = @(Get-MarkerMatches -Text $snapB -Pattern $script:Markers['reorder'])
     Report "B) [shell] reorder id/from/to marker" ($reorder.Count -ge 1) ($reorder.Count.ToString() + " match(es)")
     $shotB1 = Join-Path $shotDir "20_reorder.ppm"
     [void](Save-Screenshot -Session $monitor -Path $shotB1)
@@ -739,8 +849,10 @@ try {
     } else {
         # no dedicated key in the current bindings: drag the bar grip from the
         # bottom band up into the top band (SnapAt host path), best-effort.
-        $gripX = [int]($W * 0.03)
-        Drag-Pill -FromX $gripX -FromY $barY -ToX $gripX -ToY ([int]($H * 0.10))
+        # Drag a real pill vertically into the top snap band; snap is part of the
+    # same shell-drag state machine (there is no separate bar grip hit box).
+    $topBarY = [int]($barH / 2)
+    Drag-Pill -FromX $pill1X -FromY $barY -ToX $pill1X -ToY ([int]($H * 0.10))
     }
     $barOk = Wait-SerialMarker -Path $serialPath -Pattern $script:Markers['bar_pos'] -TimeoutSeconds $ActionWaitSeconds -Label 'bar_pos'
     Report "B) [shell] bar_pos=<top|bottom> saved" $barOk
@@ -748,7 +860,7 @@ try {
     [void](Save-Screenshot -Session $monitor -Path $shotB2)
     # drag the bar back to the bottom band so the next phase starts on default
     if (-not $BarToggleKey) {
-        Drag-Pill -FromX $gripX -FromY ([int]($H * 0.10)) -ToX $gripX -ToY $barY
+        Drag-Pill -FromX $pill1X -FromY $topBarY -ToX $pill1X -ToY $barY
     } else {
         [void](Send-MonitorKey -Session $monitor -Keys $BarToggleKey)
     }
@@ -764,46 +876,79 @@ try {
     } else {
         Click-Left -TargetX $tvBtnX -TargetY $tvBtnY
     }
-    $openOk = Wait-SerialMarker -Path $serialPath -Pattern $script:Markers['taskview_open'] -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_open'
+    $openOk = Wait-MarkerCount -Path $serialPath -Pattern $script:Markers['taskview_open'] -MinCount 1 -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_open'
     Report "C) [taskview] open n=<n>" $openOk
+    Start-Sleep -Milliseconds 300
+    $snapC1 = Get-SerialSnapshot -Path $serialPath -Attempts 3
+    $open1 = @(Get-MarkerMatches -Text $snapC1 -Pattern $script:Markers['taskview_open'])
+    $n1 = if ($open1.Count -ge 1) { [int]$open1[-1].Groups['n'] } else { 0 }
+    $card1 = Get-TvFirstCard -N $n1 -W $W -H $H
     $shotC1 = Join-Path $shotDir "30_taskview_open.ppm"
     [void](Save-Screenshot -Session $monitor -Path $shotC1)
 
-    $cardW = [int]($W * 0.30); $cardH = [int]($H * 0.30)
-    $card1X = [int]($W * 0.22); $card1Y = [int]($H * 0.42)
-
     Write-Step "C) Task View: focus first card"
-    Click-Left -TargetX $card1X -TargetY $card1Y
+    if ($null -ne $card1) {
+        Click-Left -TargetX $card1.CX -TargetY $card1.CY
+    } else {
+        $card1 = [pscustomobject]@{ CX = 0; CY = 0; CloseX = 0; CloseY = 0 }
+    }
     $focusOk = Wait-SerialMarker -Path $serialPath -Pattern $script:Markers['taskview_focus'] -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_focus'
     Report "C) [taskview] focus title=<...>" $focusOk
+    $focusClosedOk = Wait-SerialMarker -Path $serialPath -Pattern '\[taskview\]\s+close\s+reason=focus' -TimeoutSeconds 2 -Label 'taskview_close_focus'
+    Report "C) [taskview] close reason=focus after card focus" $focusClosedOk
     $shotC2 = Join-Path $shotDir "31_focus.ppm"
     [void](Save-Screenshot -Session $monitor -Path $shotC2)
 
     Write-Step "C) Task View: close window from card"
-    $closeX = $card1X + [int]($cardW / 2) - 10
-    $closeY = $card1Y - [int]($cardH / 2) + 10
-    Click-Left -TargetX $closeX -TargetY $closeY
+    if ($TaskViewKey) { [void](Send-MonitorKey -Session $monitor -Keys $TaskViewKey) } else { Click-Left -TargetX $tvBtnX -TargetY $tvBtnY }
+    $reopen1Ok = Wait-MarkerCount -Path $serialPath -Pattern $script:Markers['taskview_open'] -MinCount 2 -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_open_again'
+    if ($reopen1Ok) { Start-Sleep -Milliseconds 300 }
+    $snapC2 = Get-SerialSnapshot -Path $serialPath -Attempts 3
+    $open2 = @(Get-MarkerMatches -Text $snapC2 -Pattern $script:Markers['taskview_open'])
+    $n2 = if ($open2.Count -ge 2) { [int]$open2[-1].Groups['n'] } else { 0 }
+    # Card order: index 0 = Console, index 1 = Notepad.  Close Notepad
+    # (respawnable via Ctrl+Alt+N), so we can later spawn Installer (+1) and
+    # a fresh Notepad (+1): net = (n-1)+2 = n+1 > n.
+    $card2 = Get-TvFirstCard -N $n2 -W $W -H $H -Index 1
+    if ($null -ne $card2) {
+        Click-Left -TargetX $card2.CloseX -TargetY $card2.CloseY
+    }
     $closeWinOk = Wait-SerialMarker -Path $serialPath -Pattern $script:Markers['taskview_close_win'] -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_close_win'
     Report "C) [taskview] close_window title=<...>" $closeWinOk
+    $layoutOk = $false
+    if ($reopen1Ok -and $n2 -ge 2) {
+        $layoutOk = Wait-SerialMarker -Path $serialPath -Pattern ("\[taskview\]\s+layout\s+n=" + ($n2 - 1) + "\b") -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_layout_shrink'
+    }
+    Report "C) grid count refreshed after close_window" $layoutOk ("n {0}->{1}" -f $n2, ($n2 - 1))
     $shotC3 = Join-Path $shotDir "32_close.ppm"
     [void](Save-Screenshot -Session $monitor -Path $shotC3)
 
     Write-Step "C) Task View: close via Esc"
     [void](Send-MonitorKey -Session $monitor -Keys 'esc')
-    $closeOk = Wait-SerialMarker -Path $serialPath -Pattern $script:Markers['taskview_close'] -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_close'
-    Report "C) [taskview] close reason=<...>" $closeOk
+    $closeOk = Wait-SerialMarker -Path $serialPath -Pattern '\[taskview\]\s+close\s+reason=esc' -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_close_esc'
+    Report "C) [taskview] close reason=esc" $closeOk
     $shotC4 = Join-Path $shotDir "33_closed.ppm"
     [void](Save-Screenshot -Session $monitor -Path $shotC4)
 
     Write-Step "C) Task View: dynamic add/remove refresh"
+    # The card close removed Notepad (n-1). Ctrl+Alt+I spawns Installer
+    # (+1, previously not open); wait for its slow first-boot spawn to finish
+    # before sending Ctrl+Alt+N to respawn Notepad (+1), so the grid should
+    # grow to (n-1)+2 = n+1 > n.
+    [void](Send-MonitorKey -Session $monitor -Keys 'ctrl-alt-i')
+    [void](Wait-SerialMarker -Path $serialPath -Pattern '\[wm\]\s+spawn\s+Installer' -TimeoutSeconds $ActionWaitSeconds -Label 'installer_spawn_dynamic')
+    # Installer's first-boot Lua theme reload keeps the desktop busy briefly;
+    # wait until it has settled before sending the next global shortcut.
+    Start-Sleep -Seconds 5
     [void](Send-MonitorKey -Session $monitor -Keys 'ctrl-alt-n')
-    Start-Sleep -Seconds 2
+    Start-Sleep -Seconds 3
     if ($TaskViewKey) { [void](Send-MonitorKey -Session $monitor -Keys $TaskViewKey) } else { Click-Left -TargetX $tvBtnX -TargetY $tvBtnY }
-    $dynOk = Wait-SerialMarker -Path $serialPath -Pattern $script:Markers['taskview_open'] -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_open_dynamic'
-    Report "C) [taskview] re-open reflects added window" $dynOk
+    $dynOk = Wait-MarkerCount -Path $serialPath -Pattern $script:Markers['taskview_open'] -MinCount 3 -TimeoutSeconds $ActionWaitSeconds -Label 'taskview_open_dynamic'
+    Report "C) [taskview] re-open reflects added windows" $dynOk
+    if ($dynOk) { Start-Sleep -Milliseconds 300 }
     $snapC = Get-SerialSnapshot -Path $serialPath -Attempts 3
     $openCounts = @(Get-MarkerMatches -Text $snapC -Pattern $script:Markers['taskview_open'] | ForEach-Object { [int]$_.Groups['n'] })
-    if ($openCounts.Count -ge 2) {
+    if ($openCounts.Count -ge 3) {
         Report "C) grid count updated after add" ($openCounts[-1] -gt $openCounts[0]) ("open n: " + ($openCounts -join ', '))
     }
     $shotC5 = Join-Path $shotDir "34_dynamic.ppm"

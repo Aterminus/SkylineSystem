@@ -161,7 +161,7 @@ static void rz_apply(WmClient* c, int32_t nx, int32_t ny, int32_t nw, int32_t nh
 /* Slot table: Window / SkyWinPlacement addresses must stay stable once the
    compositor references them, so the registry is static storage (no realloc,
    no move). WM_MAX_CLIENTS bounds it; raise it to run more apps at once. */
-#define WM_MAX_CLIENTS 8
+#define WM_MAX_CLIENTS 16
 static WmClient g_clients[WM_MAX_CLIENTS];
 
 /* The client that owns the current mouse press (nullptr = none). */

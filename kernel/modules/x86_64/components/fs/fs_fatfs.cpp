@@ -109,6 +109,8 @@ KCOMPONENT_EXPORT_RAW(fs_fatfs, dir_close, "_Z15fatfs_dir_closeP9SkyFatDir",
     &fatfs_dir_close, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
 KCOMPONENT_EXPORT_RAW(fs_fatfs, stat_path, "_Z10fatfs_statPKcP10SkyFatStat",
     &fatfs_stat, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
+KCOMPONENT_EXPORT_RAW(fs_fatfs, statfs_path, "_Z12fatfs_statfsPKcP11SkyFatStats",
+    &fatfs_statfs, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
 KCOMPONENT_EXPORT_RAW(fs_fatfs, truncate_path, "_Z14fatfs_truncatePKcj",
     &fatfs_truncate, 0u, 1u, KMOD_SYM_FUNC, 0u, 0u);
 KCOMPONENT_EXPORT_RAW(fs_fatfs, unlink_path, "_Z12fatfs_unlinkPKc",

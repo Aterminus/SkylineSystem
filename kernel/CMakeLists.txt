@@ -444,6 +444,12 @@ add_dependencies(kernel_image x86mem-static)
 # modules.saf: pack all component + loadable .ko into one archive.
 set(MODULES_SAF "${SKY_KERNEL_BIN}/modules.saf")
 set(MAKE_SAF "${SKY_ROOT_DIR}/tools/bin/make_modules_saf")
+# SSFL 独立仓由外部 Makefile 增量产出；把它列入文件级 DEPENDS，否则仅
+# ssfl_linux.ko 更新时 Ninja 认为 modules.saf 仍是最新，ISO 里会带旧模块。
+set(_MODULES_SAF_EXTRA_DEPS "")
+if(SKY_HAVE_SSFL)
+  list(APPEND _MODULES_SAF_EXTRA_DEPS "${SKY_KERNEL_BIN}/modules/ssfl_linux.ko")
+endif()
 add_custom_command(
   OUTPUT "${MODULES_SAF}"
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "${CMAKE_BINARY_DIR}/kernel/saf-stage"
@@ -453,7 +459,7 @@ add_custom_command(
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${SKY_KERNEL_BIN}/components"
           "${CMAKE_BINARY_DIR}/kernel/saf-stage/components"
   COMMAND "${MAKE_SAF}" "${CMAKE_BINARY_DIR}/kernel/saf-stage" "${MODULES_SAF}"
-  DEPENDS make_modules_saf ${COMP_KOS} ${LOADABLE_KOS}
+  DEPENDS make_modules_saf ${COMP_KOS} ${LOADABLE_KOS} ${_MODULES_SAF_EXTRA_DEPS}
   COMMENT "Packing modules.saf"
   VERBATIM)
 
