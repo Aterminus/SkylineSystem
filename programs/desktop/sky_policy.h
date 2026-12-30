@@ -13,6 +13,7 @@
 #ifndef DESKTOP_SKY_POLICY_H
 #define DESKTOP_SKY_POLICY_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <graphic/winstyle.h>
 
@@ -46,12 +47,68 @@ struct SkyShellPolicy {
 
 extern SkyShellPolicy g_sky_policy;
 
+/* ---- 用户拖拽结果的持久化覆盖层 -----------------------------------------
+ * 与「预设 / 主题脚本」分层：预设 Reset/ApplyPreset 只写 g_sky_policy；
+ * 本覆盖层保存用户手动拖拽得到的 bar_pos 与条目顺序，主题脚本跑完后由
+ * SkyPolicyApplyPersistOverrides() 回写到 g_sky_policy，保证换主题不丢
+ * 用户的手动布局。cfg 缺失/损坏时本层为空，安全回退预设默认值。 */
+#define SKY_POLICY_KEY_MAX 48
+#define SKY_POLICY_ENT_MAX 24
+
+struct SkyShellPersist {
+    int      has_bar_pos;                 /* 1 = 保存过 bar_pos，需回写     */
+    int32_t  bar_pos;
+    int      order_count;
+    char     order[SKY_POLICY_ENT_MAX][SKY_POLICY_KEY_MAX];
+};
+
+extern SkyShellPersist g_sky_persist;
+
 void        SkyPolicyReset(void);
 void        SkyPolicyApplyPreset(int32_t shell);
 const char* SkyPolicyShellName(void);
 const char* SkyPolicyBarPosName(void);
 const char* SkyPolicyControlSideName(void);
 const char* SkyPolicyControlStyleName(void);
+
+/* ---- 持久化覆盖层（底栏位置 + 条目顺序） -------------------------------- */
+
+/* 顺序键：控制台固定为 "console"；客户端取标题（拷贝到 out，截断保护）。 */
+const char* SkyPolicyConsoleKey(void);
+void        SkyPolicyOrderKey(const char* title, char* out, size_t outsz);
+
+/* cfg 文件位置：主路径 /mp/desktop_shell.cfg；不可写时兜底 /tmp/。 */
+const char* SkyPolicyCfgPrimary(void);
+const char* SkyPolicyCfgFallback(void);
+
+/* 读取持久化 cfg。path 为 NULL 时依次尝试主路径/兜底路径；文件缺失或损坏
+ * 时清空覆盖层并回退预设默认值，不报错。返回 0 读到有效配置，<0 无文件。 */
+int         SkyPolicyLoadShellCfg(const char* path);
+
+/* 把当前覆盖层（bar_pos + 顺序）写回 cfg。path 为 NULL 时先写主路径，
+ * 失败再写兜底路径。返回 0 成功，<0 两处都失败。 */
+int         SkyPolicySaveShellCfg(const char* path);
+
+/* 主题脚本跑完后调用：把保存的 bar_pos 覆盖回 g_sky_policy。顺序覆盖不影响
+ * 外壳几何，只在条目收集时由 SkyPolicyOrderMap 应用。 */
+void        SkyPolicyApplyPersistOverrides(void);
+
+/* 顺序映射：keys/n 为当前仍存在条目按 spawn 顺序的键；out_idx 返回重排后的
+ * keys 下标（长度 n）。保存顺序里仍存在的条目优先按保存顺序排列，新条目追加
+ * 末尾，悬空键丢弃。返回重排条目数。 */
+int         SkyPolicyOrderMap(const char* const* keys, int n, int* out_idx);
+
+/* 提交一次拖拽重排：visible/n 为拖拽前可见顺序的键，pressed 为被拖条目键，
+ * to_slot 为状态机给出的目标槽位。保存顺序更新为可见顺序中把 pressed 移到
+ * to_slot 的结果（槽位越界自动收敛）。 */
+void        SkyPolicyOrderCommitDrag(const char* const* visible, int n,
+                                     const char* pressed, int to_slot);
+
+/* 直接覆盖保存顺序（Lua sky.set_desktop_policy{entry_order=...} 用）。 */
+void        SkyPolicyOrderSet(const char* const* keys, int n);
+
+/* 读取当前保存顺序（供 Lua get / 调试）。返回顺序条目数。 */
+int         SkyPolicyOrderSnapshot(char out[][SKY_POLICY_KEY_MAX], int cap);
 
 /* ---- 机制层使用的工作区几何 ------------------------------------------ */
 int32_t SkyPolicyWorkTop(void);              /* 顶部内缩（macOS 顶栏）  */

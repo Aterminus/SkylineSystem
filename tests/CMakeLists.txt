@@ -128,6 +128,18 @@ sky_test_executable(skygui_abi_check
   SOURCES "${SKY_ROOT_DIR}/tests/skygui/abi_check.c"
   INCLUDES "${SKY_LIB_INC}")
 
+# Desktop app-label host suite (pure string helpers, no kernel shim).
+sky_test_executable(sky_app_label_test
+  SOURCES "${SKY_ROOT_DIR}/tests/desktop/sky_app_label_test.cpp"
+          "${SKY_ROOT_DIR}/programs/desktop/sky_app_label.cpp"
+  INCLUDES "${SKY_ROOT_DIR}/programs/desktop")
+# Desktop shell drag + persistence host suite (pure state machine + cfg layer).
+sky_test_executable(test_shell_drag
+  SOURCES "${SKY_ROOT_DIR}/tests/desktop/test_shell_drag.cpp"
+          "${SKY_ROOT_DIR}/programs/desktop/sky_shell_drag.cpp"
+          "${SKY_ROOT_DIR}/programs/desktop/sky_policy.cpp"
+  INCLUDES "${SKY_ROOT_DIR}/programs/desktop" "${SKY_ROOT_DIR}/lib/include")
+
 # X11 / Wayland wire byte-level golden test (pure C, host libc + sockets).
 sky_test_executable(proto_golden
   SOURCES "${SKY_ROOT_DIR}/tests/x11_wayland/proto_golden_main.c"
@@ -173,6 +185,8 @@ add_test(NAME pmu_test         COMMAND pmu_test)
 add_test(NAME skyext4_test     COMMAND skyext4_test)
 add_test(NAME skyfat_test      COMMAND skyfat_test)
 add_test(NAME skygui_abi_check COMMAND skygui_abi_check)
+add_test(NAME sky_app_label_test COMMAND sky_app_label_test)
+add_test(NAME test_shell_drag    COMMAND test_shell_drag)
 add_test(NAME proto_golden      COMMAND proto_golden)
 add_test(NAME kprintf_fuzz    COMMAND kprintf_fuzz)
 add_test(NAME alloc_test      COMMAND alloc_test)
@@ -181,7 +195,7 @@ add_test(NAME art_mini        COMMAND art_mini)
 # art_replay 是需要显式 ops 文件参数的重放工具，不注册为无参 CTest。
 set(_sky_all_tests slub_test slub_poison fc_test fc_reg sched_test slub_mt fc_mt
     pmu_test skyext4_test skyfat_test skygui_abi_check proto_golden kprintf_fuzz alloc_test
-    meme_test art_mini)
+    meme_test art_mini sky_app_label_test test_shell_drag)
 set_tests_properties(${_sky_all_tests} PROPERTIES
   WORKING_DIRECTORY "${SKY_ROOT_DIR}/tests" TIMEOUT 180)
 
@@ -189,7 +203,8 @@ set_tests_properties(${_sky_all_tests} PROPERTIES
 set(_sky_test_targets
   slub_test slub_poison slub_mt fc_test fc_reg fc_mt sched_test pmu_test
   kprintf_fuzz alloc_test skyext4_test skyfat_test skygui_abi_check proto_golden
-  meme_test art_mini art_replay kmod_test kmod_test_asan stdc_test)
+  meme_test art_mini art_replay kmod_test kmod_test_asan stdc_test sky_app_label_test
+    test_shell_drag)
 if(TARGET uidgid_cred_test)
   list(APPEND _sky_test_targets uidgid_cred_test)
 endif()

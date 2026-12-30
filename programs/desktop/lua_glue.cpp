@@ -442,7 +442,10 @@ static int sky_get_dialog_style(lua_State *L)
  * 强调色。窗口合成、z 序、输入路由等机制代码完全不感知脚本存在。
  * 可选项：bar_height (20..64)、accent_color (0xRRGGBB)、
  *         control_side = "left"|"right"、control_style = "glyphs"|"traffic_lights"、
- *         bar_position = "top"|"bottom"、dock_height (0..160)。 */
+ *         bar_position = "top"|"bottom"、dock_height (0..160)、
+ *         entry_order = { "console", "Notepad", ... }（只读快照见 get）。
+ * 用户手动拖拽得到的 bar_pos/顺序由 sky_policy 持久化层保存，主题脚本跑完后
+ * SkyPolicyApplyPersistOverrides() 回写，换主题不丢手动布局。 */
 static const char *policy_opt_string(lua_State *L, int idx, const char *key)
 {
     lua_getfield(L, idx, key);
@@ -519,6 +522,30 @@ static int sky_set_desktop_policy(lua_State *L)
             0u, 160u);
         g_sky_policy.accent_rgb =
             color_field(L, 1, "accent_color", g_sky_policy.accent_rgb);
+
+        /* entry_order = { key, ... }：直接覆盖保存的条目顺序（纯策略数据，
+           不动窗口机制；未知/空键由策略层忽略）。 */
+        lua_getfield(L, 1, "entry_order");
+        if (lua_istable(L, -1)) {
+            char keys[SKY_POLICY_ENT_MAX][SKY_POLICY_KEY_MAX];
+            const char *ptrs[SKY_POLICY_ENT_MAX];
+            int n = 0;
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0) {
+                const char *s = lua_tostring(L, -1);
+                if (s && n < SKY_POLICY_ENT_MAX) {
+                    strncpy(keys[n], s, SKY_POLICY_KEY_MAX - 1);
+                    keys[n][SKY_POLICY_KEY_MAX - 1] = '\0';
+                    ptrs[n] = keys[n];
+                    n++;
+                }
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
+            SkyPolicyOrderSet(ptrs, n);
+        } else {
+            lua_pop(L, 1);
+        }
         return 0;
     }
     if (!lua_isnoneornil(L, 1))
@@ -543,6 +570,15 @@ static int sky_get_desktop_policy(lua_State *L)
     lua_setfield(L, -2, "control_style");
     lua_pushinteger(L, (lua_Integer)g_sky_policy.accent_rgb);
     lua_setfield(L, -2, "accent_color");
+    /* 当前保存的条目顺序快照（空表 = 未做过手动排序）。 */
+    char order[SKY_POLICY_ENT_MAX][SKY_POLICY_KEY_MAX];
+    int on = SkyPolicyOrderSnapshot(order, SKY_POLICY_ENT_MAX);
+    lua_newtable(L);
+    for (int i = 0; i < on; i++) {
+        lua_pushstring(L, order[i]);
+        lua_rawseti(L, -2, i + 1);
+    }
+    lua_setfield(L, -2, "entry_order");
     return 1;
 }
 
@@ -797,6 +833,10 @@ static int lua_run_config(const char *path, bool allow_fallback)
     LuaLog("[desktop] lua: script ran %llu TSC ticks (wallpaper + style)\n",
            (unsigned long long)(t_script1 - t_script0));
 
+    /* 脚本预设跑完后，回写用户拖拽保存的 bar_pos 覆盖（顺序覆盖只在条目收集
+       时由 SkyPolicyOrderMap 应用，不影响外壳几何）。 */
+    SkyPolicyApplyPersistOverrides();
+
     LuaLog("[desktop] lua: source=%s\n", source);
     if (path && path[0])
         LuaLog("[desktop] lua: reload file=%s source=%s\n", use_path, source);
@@ -814,6 +854,10 @@ extern "C" void SkyLuaInit(uint32_t *wallpaper_fb, uint32_t width,
     g_wp = wallpaper_fb;
     g_wp_w = width;
     g_wp_h = height;
+
+    /* 先读取用户拖拽保存的外壳覆盖层（bar_pos + 顺序）；缺失/损坏时策略层
+       自动回退预设默认，不阻断桌面启动。 */
+    SkyPolicyLoadShellCfg(NULL);
 
     LuaLog("[desktop] lua: init (%s) wallpaper_fb=%p %ux%u\n",
            LUAJIT_VERSION, (void *)g_wp,
