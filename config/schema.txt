@@ -23,7 +23,7 @@ ITEM | CONFIG_ARCH_LOONGARCH64 | bool | n | LoongArch 64  | 龙芯 64 位；占�
 MUTEX | arch | CONFIG_ARCH_X86_64,CONFIG_ARCH_AARCH64,CONFIG_ARCH_RISCV64,CONFIG_ARCH_LOONGARCH64
 
 GROUP | 内核 (Kernel)
-ITEM | CONFIG_BUILD_DEBUG       | bool | n  | 调试构建         | 打开调试符号与断言，关闭部分优化；发布构建保持 n。
+ITEM | CONFIG_BUILD_DEBUG       | bool | n  | 调试构建         | 编入引导期自检（SLUB/VMM/kmod）与 demo/注入/回归模块，保留完整 DWARF 调试符号；发布构建保持 n。
 ITEM | CONFIG_KASLR             | bool | y  | 内核地址空间随机化 | 加载时对内核映像/符号进行基址随机化，缓解固定地址利用。
 ITEM | CONFIG_HOST_CPU_EXTENSIONS | bool | y | 宿主 CPU 指令集扩展 | 允许使用构建宿主支持的 SIMD/现代指令扩展；移植到旧 CPU 时关闭。
 ITEM | CONFIG_KERNEL_X86MEM      | bool | n  | x86 紧凑内存模型 | 使用 x86 实/保护内存直拷路径；关闭时走通用 memcpy/memset。

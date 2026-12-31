@@ -160,6 +160,12 @@ sky_test_executable(art_replay
   SOURCES "${SKY_ROOT_DIR}/tests/art_replay.cpp"
           "${SKY_ROOT_DIR}/tests/common/kernel_shim.cpp" ${HEAP_SRC} ${ART_SRC})
 
+# SAF flat archive host suite (round-trip, corruption rejection, hash lookup).
+sky_test_executable(saf_test
+  SOURCES "${SKY_ROOT_DIR}/tests/saf/saf_test.c"
+          "${SKY_ROOT_DIR}/res/saf/saf2_core.c"
+  INCLUDES "${SKY_ROOT_DIR}/res/saf")
+
 # ---------------------------------------------------------------------------
 # Sub-suite CMake files (kmod host gate, userspace libc suite).
 # ---------------------------------------------------------------------------
@@ -192,10 +198,11 @@ add_test(NAME kprintf_fuzz    COMMAND kprintf_fuzz)
 add_test(NAME alloc_test      COMMAND alloc_test)
 add_test(NAME meme_test       COMMAND meme_test)
 add_test(NAME art_mini        COMMAND art_mini)
+add_test(NAME saf_test        COMMAND saf_test)
 # art_replay 是需要显式 ops 文件参数的重放工具，不注册为无参 CTest。
 set(_sky_all_tests slub_test slub_poison fc_test fc_reg sched_test slub_mt fc_mt
     pmu_test skyext4_test skyfat_test skygui_abi_check proto_golden kprintf_fuzz alloc_test
-    meme_test art_mini sky_app_label_test test_shell_drag)
+    meme_test art_mini sky_app_label_test test_shell_drag saf_test)
 set_tests_properties(${_sky_all_tests} PROPERTIES
   WORKING_DIRECTORY "${SKY_ROOT_DIR}/tests" TIMEOUT 180)
 
@@ -204,7 +211,7 @@ set(_sky_test_targets
   slub_test slub_poison slub_mt fc_test fc_reg fc_mt sched_test pmu_test
   kprintf_fuzz alloc_test skyext4_test skyfat_test skygui_abi_check proto_golden
   meme_test art_mini art_replay kmod_test kmod_test_asan stdc_test sky_app_label_test
-    test_shell_drag)
+    test_shell_drag saf_test)
 if(TARGET uidgid_cred_test)
   list(APPEND _sky_test_targets uidgid_cred_test)
 endif()

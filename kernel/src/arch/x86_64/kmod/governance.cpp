@@ -1025,8 +1025,9 @@ int32_t KmodModuleAllocFromImage(int32_t pool_index, uint32_t flags,
     m->gen_exports_hash = KmodExportsHash(m->exports, m->n_exports);
     uint64_t seq = m->load_seq;
     reg_unlock(lf);
+    (void)seq;
 
-    kmod_log("[kmod] alloc %s@%s -> slot #%d (seq=%llu tier=%u caps=0x%llx/0x%llx)\n",
+    KMOD_DLOG("[kmod] alloc %s@%s -> slot #%d (seq=%llu tier=%u caps=0x%llx/0x%llx)\n",
              man->name, man->version, (int)idx, (unsigned long long)seq,
              (unsigned)man->tier, (unsigned long long)granted,
              (unsigned long long)denied);
@@ -1096,8 +1097,9 @@ int32_t KmodModuleAllocResident(const kmod_manifest_t *man,
     uint64_t seq = m->load_seq;
     state_set(m, KMOD_STATE_READY);
     reg_unlock(lf);
+    (void)seq;
 
-    kmod_log("[kdll] resident module %s@%s -> slot #%d (seq=%llu caps=0x%llx)\n",
+    KMOD_DLOG("[kdll] resident module %s@%s -> slot #%d (seq=%llu caps=0x%llx)\n",
              m->name, m->version, (int)idx, (unsigned long long)seq,
              (unsigned long long)m->caps_granted);
     *index_out = idx;
@@ -1585,7 +1587,7 @@ int32_t KmodGovLoad(const char *name, const char *version, uint32_t flags)
         reg_unlock(lf);
         if (already) {
             g_kmod_stats.loads_fail++;
-            kmod_log("[kmod] load %s: already loaded\n", name);
+            KMOD_DLOG("[kmod] load %s: already loaded\n", name);
             return KMOD_ERR_EXISTS;
         }
     }
@@ -1791,7 +1793,8 @@ int32_t KmodGovLoad(const char *name, const char *version, uint32_t flags)
                     g_kmod_stats.loads_ok += (uint64_t)n_committed;
                     for (uint32_t k = 0; k < n_committed; k++) {
                         kmod_module_t *m = &g_kmod_modules[committed[k]];
-                        kmod_log("[kmod] loaded %s@%s slot#%d gen=%u "
+                        (void)m;
+                        KMOD_DLOG("[kmod] loaded %s@%s slot#%d gen=%u "
                                  "imports=%u exports=%u img=%p+%lluB (tx=%u/%u)\n",
                                  m->name, m->version, (int)committed[k],
                                  (unsigned)m->generation, (unsigned)m->n_imports,

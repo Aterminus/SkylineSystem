@@ -27,6 +27,21 @@
 #include <kmod/kmod_component.h>
 #include <kmod/kdll.h>
 
+/* CONFIG_BUILD_DEBUG 由 generated/skylin_config.h 强制注入；宿主测试不包含
+ * config 头，兜底为 0（Release 口径：逐模块冗长诊断默认关闭）。 */
+#ifndef CONFIG_BUILD_DEBUG
+#define CONFIG_BUILD_DEBUG 0
+#endif
+
+/* 逐模块冗长诊断日志（pool +/alloc slot/loaded slot/inject via/resident/
+ * commit init ok 等）：仅 DEBUG 构建下输出；错误/拒绝/回滚/超时与各阶段
+ * 汇总计数行不走本宏，Release 下保留。 */
+#if CONFIG_BUILD_DEBUG
+#define KMOD_DLOG(...) kmod_log(__VA_ARGS__)
+#else
+#define KMOD_DLOG(...) do { } while (0)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -395,6 +410,11 @@ int32_t KmodPoolAdd(const uint8_t *data, uint64_t size, bool owned); /* 返回�
  * 能力按清单直接授予，并允许固定 syscall 槽（见 governance/syscall_registry）。 */
 int32_t KmodPoolAddEx(const uint8_t *data, uint64_t size, bool owned,
                       bool trusted);
+/* 与 KmodPoolAddEx 等价，但复用调用方已经 inspect 过的 manifest（避免对同一
+ * blob 做第二次 ELF 解析）。man 仍按 trusted 口径重新做清单机械校验；
+ * 重复名检测、错误日志、容量/填表语义与 KmodPoolAddEx 完全一致。 */
+int32_t KmodPoolAddPreinspected(const uint8_t *data, uint64_t size, bool owned,
+                                bool trusted, const kmod_manifest_t *man);
 /* 放弃一个池条目（运行期注入失败时回滚）：释放 owned blob 并标记为无效，
  * 不压缩数组，避免其它持有下标的调用方看到漂移。 */
 void KmodPoolRelease(int32_t index);

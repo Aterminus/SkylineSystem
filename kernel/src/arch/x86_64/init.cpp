@@ -79,7 +79,8 @@
  * 任何组件失败 -> 整张 boot 图回滚（本函数打印现场并停机，便于门禁定位）。
  * ==========================================================================*/
 
-/* 引导期自检已在 sti 之前由 x86_64_init 同步调用（见下方 KmodSelfTest）。 */
+/* 引导期自检（SLUB/kmod）仅在 CONFIG_BUILD_DEBUG 下于 sti 之前由 x86_64_init
+   同步调用；Release 跳过整段自检（见下方 #if CONFIG_BUILD_DEBUG 区块）。 */
 
 uint32_t PrintFSERIAL = 0;
 
@@ -92,6 +93,12 @@ extern "C" int32_t file_cache_writeback_callback(
 extern void sys_sysinfo_init(void);
 
 extern void enable_smep_smap();
+
+/* CONFIG_BUILD_DEBUG 由 generated/skylin_config.h 强制注入；兜底为 0（Release）。
+   引导期纯诊断自检（SLUB/kmod 自检）只在 Debug 构建编入；Release 不执行。 */
+#ifndef CONFIG_BUILD_DEBUG
+#define CONFIG_BUILD_DEBUG 0
+#endif
 
 void __init x86_64_init(void){
     /* Tier0 引导期强制关中断：组件图初始化期间任何 IRQ（尤其 PIT IRQ0 在
@@ -132,10 +139,14 @@ void __init x86_64_init(void){
 #ifdef __x86_64__
     // SLUB fuses into kmalloc only once SLAB itself is live: SLUB::Create borrows
     // SLAB for its cache descriptors, and the self-test mixes both allocators.
+    // InitKmalloc 是运行时必要机制（kmalloc 族依赖），Release/Debug 都保留；
+    // SelfTest 是纯诊断自检，仅 Debug 运行。
     if (SLUB::InitKmalloc()) { kpokln("SLUB: kmalloc caches online (16..1024 B)"); }
     else                     { kpokln("SLUB: kmalloc caches unavailable, using SLAB"); }
+#if CONFIG_BUILD_DEBUG
     if (SLUB::SelfTest()) { kpokln("SLUB: self-test OK (named cache + kmalloc fusion)"); }
     else                  { kpokln("SLUB: self-test FAILED stage=%u", SLUB::LastFailStage()); }
+#endif
 #endif
     InitFunc("SIMD Core 0",simd_cpu_init(this_cpu()));
     InitFunc("Intel SMEP & SMAP",enable_smep_smap());
@@ -161,13 +172,20 @@ void __init x86_64_init(void){
     InitFunc("Kmod ingest",KmodBootIngest());
     InitFunc("Kmod boot",KmodBootLoad());
 
-    /* kmod 引导期自检：**在 sti 之前单线程执行**。
+    /* 引导后半段（自检/用户态桌面）日志只走串口，不再重复写 flanterm
+     * 帧缓冲：避免启动日志与桌面合成争用显示缓冲拖慢桌面就绪，同时让
+     * Release（无自检）与 Debug 保持同一显示/日志口径。 */
+    atomic_store_4(&PrintFSERIAL,1,0);
+
+#if CONFIG_BUILD_DEBUG
+    /* kmod 引导期自检：**在 sti 之前单线程执行**（仅 Debug 构建编入）。
        原因：自检要反复加载/热替换/卸载模块（堆+VMM+座位+syscall 治理），
        与桌面/文件缓存/定时器抢占并发交织会放大既有 fs-cache/VMM 锁序问题
        （实测概率性 STALL WATCHDOG）。引导期单线程执行后，桌面线程才在
        下面的 sti+IPI 之后开始运行，模块治理链路的错误可确定性暴露。
-       PrintFSERIAL=1：自检日志只走串口，不再重复写 flanterm 帧缓冲。 */
-    atomic_store_4(&PrintFSERIAL,1,0);
+       PrintFSERIAL=1 已在上方设置；Release（CONFIG_BUILD_DEBUG=n）跳过
+       自检：不加载/卸载 demo 模块，也不产生自检日志；kmod 加载器/治理
+       机制本身在上方 KmodInit 中保留。 */
     {
         int32_t srt = KmodSelfTest();
         kinfoln("[kmod] boot selftest done rc=%d (%s)", (int)srt,
@@ -175,6 +193,7 @@ void __init x86_64_init(void){
         if (srt != KMOD_OK)
             KmodDump();
     }
+#endif
 
     sys_sysinfo_init();
 

@@ -32,6 +32,12 @@ extern char ld_boot_start[], ld_boot_end[], ld_text_start[], ld_text_end[];
 extern char ld_rodata_start[], ld_rodata_end[], ld_data_start[], ld_data_end[];
 extern bool smp_started;
 
+/* CONFIG_BUILD_DEBUG 由 generated/skylin_config.h 强制注入；兜底为 0（Release）。
+   大页/1GB 拆分自检是纯诊断，仅 Debug 构建执行。 */
+#ifndef CONFIG_BUILD_DEBUG
+#define CONFIG_BUILD_DEBUG 0
+#endif
+
 #ifndef MAX_CPU
 #define MAX_CPU 256
 #endif
@@ -813,9 +819,11 @@ namespace VMM {
                 (unsigned long)(hhdm_top >> 20), (unsigned long)(hhdm_top >> 30));
         VMM::SwitchPageMap(kernel_pagemap);
 
+#if CONFIG_BUILD_DEBUG
         /* 启动自检：HHDM 是 2MB 映射，对其中一个 4K 页调用 Map4K 必须把
            2MB 页拆成 4K 表（新映射仍指向同一物理页）；失败说明 Map4K 又
-           把大页物理页当页表写了，直接停机会比带病运行安全。 */
+           把大页物理页当页表写了，直接停机会比带病运行安全。
+           纯诊断自检，Release 跳过：Map4K/拆页机制本身不受影响。 */
         {
             const uint64_t probe_pa = 0x200000ULL + 0x1000ULL;
             const uint64_t probe_va = (uint64_t)HIGHER_HALF((void *)probe_pa);
@@ -831,7 +839,7 @@ namespace VMM {
 
         /* 启动自检：1GB 页也必须先拆成 2MB 再拆 4K。用临时 pagemap 把
            256 GiB 处的 1GB 虚拟区间映射到物理 0（合法 RAM），再对其中
-           两个 4K 页做 Map4K 并回读。 */
+           两个 4K 页做 Map4K 并回读。纯诊断，Release 跳过。 */
         {
             pagemap_t *pm = VMM::NewPM();
             const uint64_t test_va = 0x0000004000000000ULL; /* 256 GiB, 用户半区 */
@@ -851,6 +859,7 @@ namespace VMM {
                 hcf();
             /* 临时 pagemap 的页表约 4 页，重启前一直保留（一次性开销）。 */
         }
+#endif
 
         /*  引用计数红黑树: 仅跟踪共享页, 无预分配大数组 */
         RefcountTreeInit();

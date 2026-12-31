@@ -31,6 +31,7 @@ int32_t test_cap_run(void) __attribute__((weak));
 int32_t test_sec_audit_run(void) __attribute__((weak));
 int32_t test_component_run(void) __attribute__((weak));
 int32_t test_inject_run(void) __attribute__((weak));
+int32_t test_pool_preinspected_run(void) __attribute__((weak));
 }
 
 namespace {
@@ -52,6 +53,7 @@ const TestEntry kTests[] = {
     {"sec_audit", test_sec_audit_run, false},
     {"component", test_component_run, true},
     {"inject", test_inject_run, true},
+    {"pool_preinspected", test_pool_preinspected_run, false},
 };
 
 int run_all(int argc, char **argv)

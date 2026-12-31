@@ -156,7 +156,7 @@ int32_t commit_one(const RawView *view, int32_t *module_index_out)
         KmodModuleRelease(m);
         return rc;
     }
-    kmod_log("[kmod] commit %s: exports applied, calling init...\n", view->name);
+    KMOD_DLOG("[kmod] commit %s: exports applied, calling init...\n", view->name);
     rc = KmodCallInit(m);
     if (rc != KMOD_OK) {
         kmod_log("[kmod] builtin %s: init failed rc=%d (%s)\n", view->name,
@@ -166,12 +166,12 @@ int32_t commit_one(const RawView *view, int32_t *module_index_out)
         KmodModuleRelease(m);
         return rc;
     }
-    kmod_log("[kmod] commit %s: init ok\n", view->name);
+    KMOD_DLOG("[kmod] commit %s: init ok\n", view->name);
     m->state = KMOD_STATE_READY;
     g_kmod_stats.loads_ok++;
     if (module_index_out)
         *module_index_out = mi;
-    kmod_log("[kmod] builtin ready: %s@%s tier=%u caps=0x%llx "
+    KMOD_DLOG("[kmod] builtin ready: %s@%s tier=%u caps=0x%llx "
              "imports=%u exports=%u epoch=%u\n",
              m->name, m->version, (unsigned)m->tier,
              (unsigned long long)m->caps_granted, m->n_imports, m->n_exports,
@@ -302,7 +302,7 @@ extern "C" int32_t KmodModuleAllocBuiltin(const kmod_builtin_raw_t *raw,
         g_kmod_module_count = (uint32_t)(idx + 1);
     kmod_lock_release(&g_kmod_lock, lf);
 
-    kmod_log("[kmod] alloc builtin %s@%s -> slot #%d (seq=%llu tier=%u "
+    KMOD_DLOG("[kmod] alloc builtin %s@%s -> slot #%d (seq=%llu tier=%u "
              "caps=0x%llx imports=%u exports=%u)\n",
              m->name, m->version, (int)idx, (unsigned long long)m->load_seq,
              (unsigned)m->tier, (unsigned long long)m->caps_granted,

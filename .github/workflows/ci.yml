@@ -43,6 +43,8 @@ jobs:
         run: cmake --build build --target tests
 
       - name: Run host suites (CTest)
+        # 全部宿主套件由 CTest 统一注册；新增 SAF 归档套件 saf_test 等也在 tests/CMakeLists.txt
+        # 注册为 CTest 用例，随本步骤一起跑，不另挂手写脚本门禁。
         run: ctest --test-dir build --output-on-failure
 
       - name: "SkyExt4 real mkfs.ext4 metadata_csum interop"
@@ -115,8 +117,66 @@ jobs:
       - name: Module format / relocation gate
         run: cmake --build build --target modules-check
 
-      - name: QEMU boot smoke
+      - name: QEMU boot smoke (Release, no selftest required)
+        # Release 构建不传 --require-selftest：默认不要求 KMOD_SELFTEST / VMM 自检 PASS 行，
+        # 仅等待桌面就绪并拒绝 STALL WATCHDOG / PANIC / 未处理异常 / SYSTEM HALTED。
+        # 自检与 demo/扩展模块按 CONFIG_BUILD_DEBUG 门控在 Release 下不编入启动事务。
         run: sh res/scripts/test/qemu_smoke.sh --wait 420 --disk disk.img
 
       - name: QEMU SSFL syscall probe
         run: sh SSFL/tests/run_probe_qemu.sh --root . --disk disk.img --iso SkylineSystem-x86_64.iso --wait 300
+
+  kernel-build-debug:
+    # Debug 构建 + QEMU 自检门禁：独立 build-debug 目录、config/debug.config，
+    # qemu_smoke.sh --require-selftest 额外断言 KMOD_SELFTEST PASS。
+    # 与 Release kernel-build 并行，避免拖长主线 CI；步骤与 Release 对齐。
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout SSFL
+        uses: actions/checkout@v4
+        with:
+          repository: Aterminus/SSFL
+          ref: main
+          path: SSFL
+
+      - name: Install toolchain and image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc g++ binutils-mingw-w64-x86-64 nasm \
+            xorriso e2fsprogs e2tools mtools dos2unix curl wget unzip \
+            qemu-system-x86
+
+      - name: Configure (Debug, config/debug.config)
+        run: cmake -S . -B build-debug -G Ninja -DSKY_CONFIG_FILE="$PWD/config/debug.config"
+
+      - name: Build components, kernel, modules and modules.saf (Debug)
+        run: cmake --build build-debug --target kernel -j2
+
+      - name: Build userspace library (Debug)
+        run: cmake --build build-debug --target lib -j2
+
+      - name: Create program image
+        run: |
+          truncate -s 256M disk.img
+          mkfs.ext4 -q -F -O metadata_csum disk.img
+
+      - name: Build programs (Debug)
+        run: cmake --build build-debug --target programs -j2
+
+      - name: Build ISO (Debug)
+        run: cmake --build build-debug --target iso -j2
+
+      - name: Module format / relocation gate (Debug)
+        run: cmake --build build-debug --target modules-check
+
+      - name: QEMU boot smoke with self-test (Debug)
+        run: sh res/scripts/test/qemu_smoke.sh --require-selftest --wait 420 --disk disk.img
+
+      - name: Upload Debug CI logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-debug-logs
+          path: tests/ci_*.log

@@ -36,6 +36,56 @@ int32_t pool_find_exact(const char *name, const char *version)
     return KMOD_ERR_NOTFOUND;
 }
 
+/* 共享填表/去重 body：man 已经通过清单校验。重复名检测、日志与字段落位
+ * 对 Ex（inspect 后委托）和 Preinspected（复用调用方 manifest）两条路径一致。 */
+int32_t pool_register(const uint8_t *data, uint64_t size, bool owned,
+                      bool trusted, const kmod_manifest_t *man)
+{
+    if (g_kmod_image_count >= KMOD_MAX_IMAGES) {
+        kmod_log("[kmod] pool: full (%u entries)\n", g_kmod_image_count);
+        return KMOD_ERR_NOMEM;
+    }
+    /* 同 (name,version) 去重 */
+    int32_t dup = pool_find_exact(man->name, man->version);
+    if (dup >= 0) {
+        kmod_log("[kmod] pool: duplicate image %s@%s (ignored)\n",
+                 man->name, man->version);
+        return KMOD_ERR_EXISTS;
+    }
+    kmod_image_t *img = &g_kmod_images[g_kmod_image_count];
+    for (uint64_t i = 0; i < sizeof(*img); i++)
+        ((uint8_t *)img)[i] = 0;
+    /* 字段逐个拷（避免任何越界：inspect 已保证 NUL 在界内） */
+    {
+        uint32_t i = 0;
+        while (i + 1 < KMOD_NAME_MAX && man->name[i]) { img->name[i] = man->name[i]; i++; }
+        img->name[i] = '\0';
+        i = 0;
+        while (i + 1 < KMOD_VERSION_MAX && man->version[i]) { img->version[i] = man->version[i]; i++; }
+        img->version[i] = '\0';
+    }
+    img->data = data;
+    img->size = size;
+    img->tier = man->tier;
+    img->flags = man->flags;
+    img->caps_required = man->required_caps;
+    img->caps_optional = man->optional_caps;
+    img->init_budget_ms = man->init_budget_ms;
+    img->quiesce_budget_ms = man->quiesce_budget_ms;
+    img->parse_ret = KMOD_OK;
+    img->inspected = true;
+    img->owned = owned;
+    img->trusted = trusted;
+    g_kmod_image_count++;
+    KMOD_DLOG("[kmod] pool: + %s@%s (%llu bytes, tier=%u, flags=0x%x, "
+              "caps=0x%llx%s)\n",
+              img->name, img->version, (unsigned long long)size,
+              (unsigned)img->tier, (unsigned)img->flags,
+              (unsigned long long)img->caps_required,
+              trusted ? ", trusted" : "");
+    return (int32_t)(g_kmod_image_count - 1);
+}
+
 } /* namespace */
 
 extern "C" int32_t KmodPoolAdd(const uint8_t *data, uint64_t size, bool owned)
@@ -62,45 +112,33 @@ extern "C" int32_t KmodPoolAddEx(const uint8_t *data, uint64_t size, bool owned,
         kmod_log("[kmod] pool: inspect rejected image (%s)\n", err);
         return rc;
     }
-    /* 同 (name,version) 去重 */
-    int32_t dup = pool_find_exact(man.name, man.version);
-    if (dup >= 0) {
-        kmod_log("[kmod] pool: duplicate image %s@%s (ignored)\n",
-                 man.name, man.version);
-        return KMOD_ERR_EXISTS;
+    return pool_register(data, size, owned, trusted, &man);
+}
+
+extern "C" int32_t KmodPoolAddPreinspected(const uint8_t *data, uint64_t size,
+                                           bool owned, bool trusted,
+                                           const kmod_manifest_t *man)
+{
+    if (!data || size < sizeof(kmod_manifest_t)) {
+        kmod_log("[kmod] pool: image too small (%llu bytes)\n",
+                 (unsigned long long)size);
+        return KMOD_ERR_FORMAT;
     }
-    kmod_image_t *img = &g_kmod_images[g_kmod_image_count];
-    for (uint64_t i = 0; i < sizeof(*img); i++)
-        ((uint8_t *)img)[i] = 0;
-    /* 字段逐个拷（避免任何越界：inspect 已保证 NUL 在界内） */
-    {
-        uint32_t i = 0;
-        while (i + 1 < KMOD_NAME_MAX && man.name[i]) { img->name[i] = man.name[i]; i++; }
-        img->name[i] = '\0';
-        i = 0;
-        while (i + 1 < KMOD_VERSION_MAX && man.version[i]) { img->version[i] = man.version[i]; i++; }
-        img->version[i] = '\0';
+    if (!man) {
+        kmod_log("[kmod] pool: null preinspected manifest\n");
+        return KMOD_ERR_INVAL;
     }
-    img->data = data;
-    img->size = size;
-    img->tier = man.tier;
-    img->flags = man.flags;
-    img->caps_required = man.required_caps;
-    img->caps_optional = man.optional_caps;
-    img->init_budget_ms = man.init_budget_ms;
-    img->quiesce_budget_ms = man.quiesce_budget_ms;
-    img->parse_ret = KMOD_OK;
-    img->inspected = true;
-    img->owned = owned;
-    img->trusted = trusted;
-    g_kmod_image_count++;
-    kmod_log("[kmod] pool: + %s@%s (%llu bytes, tier=%u, flags=0x%x, "
-             "caps=0x%llx%s)\n",
-             img->name, img->version, (unsigned long long)size,
-             (unsigned)img->tier, (unsigned)img->flags,
-             (unsigned long long)img->caps_required,
-             trusted ? ", trusted" : "");
-    return (int32_t)(g_kmod_image_count - 1);
+    /* 复用调用方已 inspect 的 manifest：不再重解析 ELF，但仍按 trusted 口径
+     * 重做一遍清单机械校验（与 KmodPoolAddEx 内 inspect 的校验口径一致）。 */
+    char err[96];
+    err[0] = '\0';
+    int32_t rc = trusted ? KmodElfValidateBuiltinManifest(man, err, sizeof(err))
+                         : KmodElfValidateManifest(man, err, sizeof(err));
+    if (rc != KMOD_OK) {
+        kmod_log("[kmod] pool: inspect rejected image (%s)\n", err);
+        return rc;
+    }
+    return pool_register(data, size, owned, trusted, man);
 }
 
 extern "C" void KmodPoolRelease(int32_t index)

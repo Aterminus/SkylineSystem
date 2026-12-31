@@ -112,7 +112,7 @@ static const char* kBuiltinSchema =
     "ITEM | CONFIG_ARCH_LOONGARCH64 | bool | n | LoongArch 64 | 龙芯 64 位；占位，工具链尚在移植。 |\n"
     "MUTEX | arch | CONFIG_ARCH_X86_64,CONFIG_ARCH_AARCH64,CONFIG_ARCH_RISCV64,CONFIG_ARCH_LOONGARCH64\n"
     "GROUP | 内核 (Kernel)\n"
-    "ITEM | CONFIG_BUILD_DEBUG | bool | n | 调试构建 | 打开调试符号与断言。 |\n"
+    "ITEM | CONFIG_BUILD_DEBUG | bool | n | 调试构建 | 编入引导期自检与 demo/扩展模块，保留完整调试符号；发布保持 n。 |\n"
     "ITEM | CONFIG_KASLR | bool | y | 内核地址空间随机化 | 加载时基址随机化。 |\n"
     "ITEM | CONFIG_HOST_CPU_EXTENSIONS | bool | y | 宿主 CPU 指令集扩展 | 允许使用构建宿主支持的扩展。 |\n"
     "ITEM | CONFIG_KERNEL_X86MEM | bool | n | x86 紧凑内存模型 | x86 直拷路径。 |\n"

@@ -1,208 +1,50 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 // SPDX-License-Identifier: MIT
+/* ============================================================================
+ * res/saf/saf-make.c —— 把宿主目录普通文件打成扁平 SAF v2 归档
+ *
+ * 用法：saf-make <folder> <archive> [-q]
+ * 递归扫描子目录，文件名一律用 basename 展平；重名由核心在写入时按哈希 +
+ * 精确名称拒绝。布局契约见 res/saf/saf2.h。
+ * ==========================================================================*/
+#include "saf2.h"
 
-#include "saf.h"
-#include <dirent.h>
-#include <memory.h>
-#include <stdarg.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/stat.h>
+#include <string.h>
 
-#define INITIAL_ALLOC_SIZE (4ULL * 1024 * 1024 * 1024)
-#define MAX_PATH_SIZE 1024
-
-static bool is_quiet = false;
-
-typedef struct {
-    uint8_t* ptr;
-    uint64_t curr_offset;
-    uint64_t alloc_size;
-} arch_data_t;
-
-typedef struct {
-    uint64_t len;
-    saf_offset_t offsets[];
-} nodelist_t;
-
-static arch_data_t adata;
-
-static void panic(const char* msg, ...)
+int main(int argc, char **argv)
 {
-    fprintf(stderr, "\033[31merror: \033[0m");
-    va_list args;
-    va_start(args, msg);
-    vprintf(msg, args);
-    va_end(args);
-    exit(EXIT_FAILURE);
-}
+    const char *pos[2] = { NULL, "archive.saf" };
+    int quiet = 0, npos = 0;
 
-static void info(const char* msg, ...)
-{
-    if (is_quiet)
-        return;
-
-    printf("\033[32minfo: \033[0m");
-    va_list args;
-    va_start(args, msg);
-    vprintf(msg, args);
-    va_end(args);
-}
-
-static void inc_offset(uint64_t d)
-{
-    adata.curr_offset += d;
-    if (adata.curr_offset > adata.alloc_size)
-        panic("archive size exceeds 4 GB\n");
-}
-
-// count number of children of a directory
-static uint64_t childcnt(const char* fldr)
-{
-    DIR* dir = opendir(fldr);
-    if (!dir)
-        panic("could not open directory '%s'\n", fldr);
-
-    uint64_t cnt = 0;
-    struct dirent* ent;
-    while ((ent = readdir(dir))) {
-        if (!memcmp(ent->d_name, ".", 2) || !memcmp(ent->d_name, "..", 3))
-            continue;
-        cnt++;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-q")) { quiet = 1; }
+        else if (npos < 2) { pos[npos++] = argv[i]; }
     }
-    closedir(dir);
-    return cnt;
-}
+    const char *input = pos[0];
+    const char *output = pos[1];
 
-static nodelist_t* make_node(char* path)
-{
-    uint64_t nc = childcnt(path);
-    nodelist_t* ret = malloc(sizeof(nodelist_t) + (sizeof(saf_offset_t) * nc));
-    ret->len = 0;
-
-    DIR* dir = opendir(path);
-
-    if (!dir)
-        panic("could not open directory '%s'\n", path);
-
-    struct dirent* ent;
-    while ((ent = readdir(dir))) {
-        if (!memcmp(ent->d_name, ".", 2) || !memcmp(ent->d_name, "..", 3))
-            continue;
-
-        char* fullpath = (char*)malloc(MAX_PATH_SIZE);
-        sprintf(fullpath, "%s/%s", path, ent->d_name);
-        info("adding node %s\n", fullpath);
-
-#ifndef __MINGW64__
-        // ignore things that are not files or folders
-        if (ent->d_type != DT_DIR && ent->d_type != DT_REG) {
-            info("ignoring node %s with unknown type\n", fullpath);
-            continue;
-        }
-#else
-        struct stat st;
-        if (stat(fullpath, &st) == 0) {
-            // S_ISDIR 对应 DT_DIR, S_ISREG 对应 DT_REG
-            if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) {
-                info("ignoring node %s with unknown type\n", fullpath);
-                continue;
-            }
-        }
-#endif
-
-        ret->offsets[ret->len++] = adata.curr_offset;
-        saf_node_hdr_t* hdr = (saf_node_hdr_t*)(adata.ptr + adata.curr_offset);
-        hdr->magic = MAGIC_NUMBER;
-        memcpy(&(hdr->name), &(ent->d_name), sizeof(hdr->name));
-
-        // calculate size of node structure
-        size_t nodesize;
-#ifndef __MINGW64__
-        if (ent->d_type == DT_DIR)
-#else
-        if(S_ISDIR(st.st_mode))
-#endif
-            nodesize = sizeof(saf_node_folder_t) + (childcnt(fullpath) * sizeof(saf_offset_t));
-        else
-            nodesize = sizeof(saf_node_file_t);
-        inc_offset(nodesize);
-        hdr->len = nodesize;
-
-        // the node is a folder
-#ifndef __MINGW64__
-        if (ent->d_type == DT_DIR) {
-#else
-        if(S_ISDIR(st.st_mode)) {
-#endif
-            saf_node_folder_t* fldr = (saf_node_folder_t*)(hdr);
-            fldr->hdr.flags = FLAG_ISFOLDER;
-            nodelist_t* children = make_node(fullpath);
-            fldr->num_children = children->len;
-            for (size_t i = 0; i < children->len; i++)
-                fldr->children[i] = children->offsets[i];
-        }
-        // the node is a file
-#ifndef __MINGW64__
-        else if (ent->d_type == DT_REG) {
-#else
-        else if (S_ISREG(st.st_mode))   {
-#endif
-            saf_node_file_t* file = (saf_node_file_t*)(hdr);
-            file->hdr.flags = 0;
-            file->addr = adata.curr_offset;
-            FILE* f = fopen(fullpath, "rb");
-            if (!f)
-                panic("could not open file %s\n", fullpath);
-            fseek(f, 0, SEEK_END);
-            file->size = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            inc_offset(file->size);
-            fread((uint8_t*)file + sizeof(saf_node_file_t), 1, file->size, f);
-            fclose(f);
-        }
+    if (!input) {
+        fprintf(stderr, "Usage: saf-make <folder> <archive> [-q]\n");
+        return 2;
     }
-    closedir(dir);
-    return ret;
-}
 
-int main(int argc, char* argv[])
-{
-    if (argc < 2) {
-        printf("Usage: saf-make <folder-name> <archive-name> [-q]\n");
-        exit(EXIT_FAILURE);
+    s2_flat_file_t *files = NULL;
+    size_t n = 0;
+    int rc = s2_collect_dir(input, 1, &files, &n);
+    if (rc != S2_OK) {
+        fprintf(stderr, "saf-make: cannot scan '%s' (rc=%d)\n", input, rc);
+        return 1;
     }
-    is_quiet = (argc == 4);
 
-    char* input = argv[1];
-    char* output = "archive.saf";
-    if (argc == 2)
-        info("using default output filename '%s'\n", output);
-    else
-        output = argv[2];
+    rc = s2_write_flat_file(files, n, output);
+    s2_flat_free(files, n);
+    if (rc != S2_OK) {
+        fprintf(stderr, "saf-make: write rc=%d\n", rc);
+        return 1;
+    }
 
-    adata = (arch_data_t) {
-        .ptr = malloc(INITIAL_ALLOC_SIZE),
-        .curr_offset = 0,
-        .alloc_size = INITIAL_ALLOC_SIZE
-    };
-
-    // create the root node
-    saf_node_folder_t* root = (saf_node_folder_t*)(adata.ptr + adata.curr_offset);
-    size_t nodesize = sizeof(saf_node_folder_t) + (childcnt(input) * sizeof(saf_offset_t));
-    inc_offset(nodesize);
-    root->hdr.magic = MAGIC_NUMBER;
-    root->hdr.len = nodesize;
-    root->hdr.flags = FLAG_ISFOLDER;
-    nodelist_t* children = make_node(input);
-    root->num_children = children->len;
-    for (size_t i = 0; i < children->len; i++)
-        root->children[i] = children->offsets[i];
-
-    info("final archive size: %d bytes\n", adata.curr_offset);
-    FILE* of = fopen(output, "wb");
-    fwrite(adata.ptr, 1, adata.curr_offset, of);
-    fclose(of);
-    info("done\n");
+    if (!quiet) printf("saf-make: wrote %s (%zu files)\n", output, n);
+    return 0;
 }

@@ -1028,11 +1028,11 @@ extern "C" int32_t KmodSyscallRegisterModule(kmod_module_t *m)
     kmod_lock_release(&g_sc_lock, flags);
 
     if (n_ns) {
-        kmod_log("[kmod] syscall ns: %s declares %u namespace export(s)\n",
+        KMOD_DLOG("[kmod] syscall ns: %s declares %u namespace export(s)\n",
                  m->name, (unsigned)n_ns);
     }
     if (n_dyn || n_builtin_fixed || n_fixed_override) {
-        kmod_log("[kmod] syscall bind: %s%s -> %u dynamic, %u builtin fixed, "
+        KMOD_DLOG("[kmod] syscall bind: %s%s -> %u dynamic, %u builtin fixed, "
                  "%u fixed override\n",
                  m->name, builtin ? " (builtin)" : "", (unsigned)n_dyn,
                  (unsigned)n_builtin_fixed, (unsigned)n_fixed_override);
@@ -1288,7 +1288,7 @@ extern "C" int32_t KmodEcoRegisterTable(uint32_t eco, const char *module_name,
     __atomic_store_n(&g_eco_row_owner[eco], midx, __ATOMIC_RELEASE);
     kmod_lock_release(&g_sc_lock, flags);
 
-    kmod_log("[kmod] eco[%u] table <- %s (%u/%u)\n", (unsigned)eco,
+    KMOD_DLOG("[kmod] eco[%u] table <- %s (%u/%u)\n", (unsigned)eco,
              module_name, (unsigned)nonnull, (unsigned)count);
     return KMOD_OK;
 }

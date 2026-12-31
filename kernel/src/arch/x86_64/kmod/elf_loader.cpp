@@ -18,6 +18,18 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef __KERNEL_TEST_HOST__
+#include <cstring>
+#define loader_memcpy(d, s, n) std::memcpy((d), (s), (n))
+#define loader_memzero(p, n)   std::memset((p), 0, (n))
+#else
+#include <klib/klib.h>
+/* 引导期关中断且调度器/线程 fx_area 尚未上线，不能走 _memset/__memcpy 的
+ * SIMD/fxsave 快捷路径；直接调用它们的标量回退实现，避免早期 xsaveopt GP。 */
+#define loader_memcpy(d, s, n) memcpy_fscpuf((d), (s), (n))
+#define loader_memzero(p, n)   memset_fscpuf((p), 0, (n))
+#endif
+
 namespace {
 
 /* ---------------- ELF 常量（只保留本文件用到的??---------------- */
@@ -154,10 +166,7 @@ inline bool read_bytes(const uint8_t *src, uint64_t src_size, uint64_t off,
 {
     if (!range_ok(off, len, src_size))
         return false;
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = src + off;
-    for (uint64_t i = 0; i < len; i++)
-        d[i] = s[i];
+    loader_memcpy(dst, src + off, len);
     return true;
 }
 
@@ -235,31 +244,31 @@ struct ParseCtx {
     uint64_t fsize;
     Ehdr eh;
     uint32_t shnum;
+    Shdr     shdrs[KMOD_MAX_SECTIONS];        /* 段表一次性读入缓存，避免每次
+                                                 * 按索引重复逐字节解析 */
+    bool     shdrs_ready;
     uint32_t order[KMOD_MAX_SECTIONS];       /* SHF_ALLOC 段下标（文件顺序??*/
     uint32_t n_order;
     uint64_t sec_off[KMOD_MAX_SECTIONS];     /* 段在镜像内的偏移 */
     bool     sec_loaded[KMOD_MAX_SECTIONS];
+    bool     laid_out[KMOD_MAX_SECTIONS];    /* 布局位图：重定位目标/符号段
+                                                 * 判定 O(1)，替代每条 reloc
+                                                 * 对 order[] 的线性扫描 */
     const char *shstr;
     uint64_t shstr_size;
     uint64_t image_size;
     uint64_t max_align;
+    /* 契约段下标（parse_header 一遍扫出；-1 = 缺失），重复名在 sec_dup 标记。 */
+    int32_t  sec_manifest;
+    int32_t  sec_out;
+    int32_t  sec_in;
+    int32_t  sec_dep;
+    bool     sec_dup;
     const kmod_kernel_export_t *kexp;
     uint32_t nkexp;
     kmod_symbol_resolver_fn resolver;
     void *resolver_ctx;
 };
-
-Shdr shdr_at(const ParseCtx *c, uint32_t idx)
-{
-    Shdr s;
-    uint64_t off = c->eh.shoff + (uint64_t)idx * sizeof(Shdr);
-    Shdr zero;
-    for (uint64_t i = 0; i < sizeof(Shdr); i++)
-        ((uint8_t *)&zero)[i] = 0;
-    if (!read_bytes(c->file, c->fsize, off, &s, sizeof(s)))
-        return zero;
-    return s;
-}
 
 const char *sec_name(const ParseCtx *c, const Shdr &s)
 {
@@ -279,6 +288,17 @@ bool sec_is_alloc(const Shdr &s)
     return (s.flags & SHF_ALLOC) != 0;
 }
 
+bool sec_name_eq(const ParseCtx *c, uint32_t idx, const char *name)
+{
+    const char *n = sec_name(c, c->shdrs[idx]);
+    if (!n)
+        return false;
+    const char *a = n;
+    const char *b = name;
+    while (*a && *a == *b) { a++; b++; }
+    return *a == '\0' && *b == '\0';
+}
+
 /* 校验 file 范围内的 ELF ??+ 段表 + 段名字符串表。返??KMOD_OK / 负码 */
 int32_t parse_header(ParseCtx *c, const uint8_t *data, uint64_t size, Err *err)
 {
@@ -286,10 +306,13 @@ int32_t parse_header(ParseCtx *c, const uint8_t *data, uint64_t size, Err *err)
         err_set(err, "elf too small", size, true);
         return KMOD_ERR_FORMAT;
     }
-    for (uint64_t i = 0; i < sizeof(ParseCtx); i++)
-        ((uint8_t *)c)[i] = 0;
+    loader_memzero(c, sizeof(ParseCtx));
     c->file = data;
     c->fsize = size;
+    c->sec_manifest = -1;
+    c->sec_out = -1;
+    c->sec_in = -1;
+    c->sec_dep = -1;
 
     if (!read_bytes(data, size, 0, &c->eh, sizeof(c->eh))) {
         err_set(err, "elf header truncated", 0, false);
@@ -329,6 +352,13 @@ int32_t parse_header(ParseCtx *c, const uint8_t *data, uint64_t size, Err *err)
     }
     c->shnum = c->eh.shnum;
 
+    /* 段表一次性读入缓存：后续所有按索引取段头都走直读，不再逐字节解析。 */
+    if (!read_bytes(data, size, c->eh.shoff, c->shdrs, shbytes)) {
+        err_set(err, "section table read", c->eh.shoff, true);
+        return KMOD_ERR_FORMAT;
+    }
+    c->shdrs_ready = true;
+
     /* 段名字符串表 */
     if (c->eh.shstrndx == 0 || c->eh.shstrndx >= c->shnum) {
         err_set(err, "bad shstrndx", c->eh.shstrndx, true);
@@ -338,7 +368,7 @@ int32_t parse_header(ParseCtx *c, const uint8_t *data, uint64_t size, Err *err)
         err_set(err, "shstrndx too large", c->eh.shstrndx, true);
         return KMOD_ERR_FORMAT;
     }
-    Shdr strh = shdr_at(c, c->eh.shstrndx);
+    Shdr strh = c->shdrs[c->eh.shstrndx];
     if (strh.type != SHT_STRTAB || strh.size == 0 || strh.size > size ||
         !range_ok(strh.offset, strh.size, size)) {
         err_set(err, "bad shstrtab", strh.offset, true);
@@ -351,7 +381,17 @@ int32_t parse_header(ParseCtx *c, const uint8_t *data, uint64_t size, Err *err)
     c->max_align = 1;
     uint64_t cursor = 0;
     for (uint32_t i = 1; i < c->shnum; i++) {
-        Shdr s = shdr_at(c, i);
+        Shdr s = c->shdrs[i];
+        /* 记录契约段下标（一遍扫出，重复名在 sec_dup 标记） */
+        if (sec_name_eq(c, i, KMOD_SEC_MANIFEST)) {
+            if (c->sec_manifest >= 0) c->sec_dup = true; else c->sec_manifest = (int32_t)i;
+        } else if (sec_name_eq(c, i, KMOD_SEC_OUT)) {
+            if (c->sec_out >= 0) c->sec_dup = true; else c->sec_out = (int32_t)i;
+        } else if (sec_name_eq(c, i, KMOD_SEC_IN)) {
+            if (c->sec_in >= 0) c->sec_dup = true; else c->sec_in = (int32_t)i;
+        } else if (sec_name_eq(c, i, KMOD_SEC_DEP_NAMES)) {
+            if (c->sec_dep >= 0) c->sec_dup = true; else c->sec_dep = (int32_t)i;
+        }
         if (s.addralign > LOADER_MAX_ALIGN || (s.addralign != 0 && !is_pow2(s.addralign))) {
             err_set(err, "bad section align", s.addralign, true);
             return KMOD_ERR_FORMAT;
@@ -386,6 +426,7 @@ int32_t parse_header(ParseCtx *c, const uint8_t *data, uint64_t size, Err *err)
         }
         cursor = aligned;
         c->sec_off[i] = cursor;
+        c->laid_out[i] = true;
         c->order[c->n_order++] = i;
         if (!u64_add(cursor, s.size, &cursor)) {
             err_set(err, "image size overflow", 0, false);
@@ -402,30 +443,6 @@ int32_t parse_header(ParseCtx *c, const uint8_t *data, uint64_t size, Err *err)
     }
     c->image_size = cursor;
     return KMOD_OK;
-}
-
-/* 在已解析段表中按名找段；段名必须唯一命中。返回段下标??-1 */
-int32_t find_section(const ParseCtx *c, const char *name, uint32_t *out)
-{
-    int32_t found = -1;
-    for (uint32_t i = 1; i < c->shnum; i++) {
-        Shdr s = shdr_at(c, i);
-        const char *n = sec_name(c, s);
-        if (!n)
-            continue;
-        const char *a = n;
-        const char *b = name;
-        while (*a && *b && *a == *b) { a++; b++; }
-        if (*a == '\0' && *b == '\0') {
-            if (found >= 0)
-                return -2;  /* 重名??*/
-            found = (int32_t)i;
-        }
-    }
-    if (found < 0)
-        return -1;
-    *out = (uint32_t)found;
-    return 0;
 }
 
 /* 检查模块镜像内绝对指针 + NUL 结尾字符??*/
@@ -786,16 +803,11 @@ extern "C" int32_t KmodElfInspectEx(const uint8_t *data, uint64_t size,
     }
     int32_t rc = parse_header(ctx, data, size, &e);
     if (rc == KMOD_OK) {
-        uint32_t midx = 0;
-        int32_t f = find_section(ctx, KMOD_SEC_MANIFEST, &midx);
-        if (f == -2) {
-            err_set(&e, "inspect: duplicate manifest section", 0, false);
-            rc = KMOD_ERR_FORMAT;
-        } else if (f < 0) {
-            err_set(&e, "inspect: no manifest section", 0, false);
+        if (ctx->sec_dup || ctx->sec_manifest < 0) {
+            err_set(&e, "inspect: no/duplicate manifest section", 0, false);
             rc = KMOD_ERR_FORMAT;
         } else {
-            Shdr s = shdr_at(ctx, midx);
+            const Shdr &s = ctx->shdrs[ctx->sec_manifest];
             if (s.type != SHT_PROGBITS || !sec_is_alloc(s) ||
                 s.size != sizeof(kmod_manifest_t)) {
                 err_set(&e, "inspect: bad manifest section", s.size, true);
@@ -850,10 +862,7 @@ extern "C" void KmodElfFreeImage(kmod_elf_image_t *img)
  * 镜像基址 + r.offset，超出镜像即内核越界写。 */
 static bool section_laid_out(const ParseCtx *c, uint32_t idx)
 {
-    for (uint32_t i = 0; i < c->n_order; i++)
-        if (c->order[i] == idx)
-            return true;
-    return false;
+    return idx < KMOD_MAX_SECTIONS && c->laid_out[idx];
 }
 
 /* 应用一个重定位??*/
@@ -868,7 +877,7 @@ static int32_t apply_rela_section(const ParseCtx *ctx, uint8_t *mem,
         err_set(err, "reloc target index", rela_sh.info, true);
         return KMOD_ERR_RELOC;
     }
-    Shdr target = shdr_at(ctx, rela_sh.info);
+    const Shdr &target = ctx->shdrs[rela_sh.info];
     if (!sec_is_alloc(target)) {
         /* 调试/非分配段的重定位直接忽略（不进入镜像??*/
         return KMOD_OK;
@@ -886,13 +895,12 @@ static int32_t apply_rela_section(const ParseCtx *ctx, uint8_t *mem,
         err_set(err, "reloc symtab index", rela_sh.link, true);
         return KMOD_ERR_RELOC;
     }
-    Shdr symtab = shdr_at(ctx, rela_sh.link);
+    const Shdr &symtab = ctx->shdrs[rela_sh.link];
     if (symtab.type != SHT_SYMTAB || symtab.entsize != sizeof(Sym) ||
         symtab.size % sizeof(Sym) != 0) {
         err_set(err, "bad symtab", symtab.size, true);
         return KMOD_ERR_RELOC;
     }
-    (void)symtab;
     if (rela_sh.size % sizeof(Rela) != 0 || rela_sh.entsize != sizeof(Rela)) {
         err_set(err, "bad rela entsize", rela_sh.entsize, true);
         return KMOD_ERR_RELOC;
@@ -901,7 +909,7 @@ static int32_t apply_rela_section(const ParseCtx *ctx, uint8_t *mem,
         err_set(err, "bad symtab strtab link", 0, false);
         return KMOD_ERR_RELOC;
     }
-    Shdr strtab = shdr_at(ctx, symtab.link);
+    const Shdr &strtab = ctx->shdrs[symtab.link];
     if (strtab.type != SHT_STRTAB || !range_ok(strtab.offset, strtab.size, ctx->fsize)) {
         err_set(err, "bad symtab strtab", 0, false);
         return KMOD_ERR_RELOC;
@@ -1006,7 +1014,7 @@ static int32_t apply_rela_section(const ParseCtx *ctx, uint8_t *mem,
                 err_set(err, "symbol section index", sym.shndx, true);
                 return KMOD_ERR_RELOC;
             }
-            Shdr ss = shdr_at(ctx, sym.shndx);
+            const Shdr &ss = ctx->shdrs[sym.shndx];
             if (!sec_is_alloc(ss)) {
                 err_set(err, "symbol in non-alloc section", sym.shndx, true);
                 return KMOD_ERR_RELOC;
@@ -1088,18 +1096,15 @@ extern "C" int32_t KmodElfForEachDep(const uint8_t *data, uint64_t size,
     Err e{errbuf, errcap};
     err_clear(&e);
     ParseCtx c;
-    for (uint64_t i = 0; i < sizeof(c); i++)
-        ((uint8_t *)&c)[i] = 0;
+    loader_memzero(&c, sizeof(c));
     c.file = data;
     c.fsize = size;
     int32_t rc = parse_header(&c, data, size, &e);
     if (rc != KMOD_OK)
         return rc;
-    uint32_t idx = 0;
-    int32_t f = find_section(&c, KMOD_SEC_DEP_NAMES, &idx);
-    if (f < 0)
+    if (c.sec_dep < 0)
         return KMOD_OK;   /* 旧 .ko 没有依赖名段 */
-    Shdr s = shdr_at(&c, idx);
+    const Shdr &s = c.shdrs[c.sec_dep];
     if (s.type != SHT_PROGBITS || !range_ok(s.offset, s.size, size))
         return KMOD_ERR_FORMAT;
     const char *p = (const char *)(data + s.offset);
@@ -1132,8 +1137,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
     if (!out) {
         return KMOD_ERR_INVAL;
     }
-    for (uint64_t i = 0; i < sizeof(*out); i++)
-        ((uint8_t *)out)[i] = 0;
+    loader_memzero(out, sizeof(*out));
 
     ParseCtx *ctx = (ParseCtx *)kmod_alloc(sizeof(ParseCtx));
     if (!ctx) {
@@ -1150,11 +1154,10 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
     ctx->resolver = resolver;
     ctx->resolver_ctx = resolver_ctx;
 
-    uint32_t manifest_idx = 0, out_idx = 0, in_idx = 0;
-    int32_t f_man = find_section(ctx, KMOD_SEC_MANIFEST, &manifest_idx);
-    int32_t f_out = find_section(ctx, KMOD_SEC_OUT, &out_idx);
-    int32_t f_in = find_section(ctx, KMOD_SEC_IN, &in_idx);
-    if (f_man == -2 || f_out == -2 || f_in == -2) {
+    int32_t f_man = ctx->sec_manifest;
+    int32_t f_out = ctx->sec_out;
+    int32_t f_in = ctx->sec_in;
+    if (ctx->sec_dup) {
         err_set(&e, "duplicate contract section", 0, false);
         kmod_free(ctx, sizeof(ParseCtx));
         return KMOD_ERR_FORMAT;
@@ -1164,6 +1167,9 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
         kmod_free(ctx, sizeof(ParseCtx));
         return KMOD_ERR_FORMAT;
     }
+    uint32_t manifest_idx = (uint32_t)f_man;
+    uint32_t out_idx = (uint32_t)(f_out >= 0 ? f_out : 0);
+    uint32_t in_idx = (uint32_t)(f_in >= 0 ? f_in : 0);
 
     /* 分配并清零镜??*/
     /* 多分配 max_align，手动把镜像基址对齐到最严格的 sh_addralign；
@@ -1185,13 +1191,12 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
     uint8_t *mem = raw;
     if (ctx->max_align > 1)
         mem = (uint8_t *)align_up_u64((uint64_t)raw, ctx->max_align);
-    for (uint64_t i = 0; i < ctx->image_size; i++)
-        mem[i] = 0;
+    loader_memzero(mem, ctx->image_size);
 
     /* 拷贝 SHF_ALLOC 段数??*/
     for (uint32_t oi = 0; oi < ctx->n_order; oi++) {
         uint32_t si = ctx->order[oi];
-        Shdr s = shdr_at(ctx, si);
+        const Shdr &s = ctx->shdrs[si];
         if (s.type == SHT_NOBITS)
             continue;
         if (!read_bytes(ctx->file, ctx->fsize, s.offset, mem + ctx->sec_off[si], s.size)) {
@@ -1206,7 +1211,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
     {
         uint64_t reloc_count = 0;
         for (uint32_t i = 1; i < ctx->shnum; i++) {
-            Shdr s = shdr_at(ctx, i);
+            const Shdr &s = ctx->shdrs[i];
             if (s.type == SHT_RELA) {
                 rc = apply_rela_section(ctx, mem, s, &reloc_count, &e);
                 if (rc != KMOD_OK)
@@ -1214,7 +1219,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
             } else if (s.type == SHT_REL) {
                 /* x86_64 ABI 不应出现 SHT_REL；若目标??alloc 段则拒绝 */
                 if (s.info != 0 && s.info < ctx->shnum) {
-                    Shdr t = shdr_at(ctx, s.info);
+                    const Shdr &t = ctx->shdrs[s.info];
                     if (sec_is_alloc(t)) {
                         err_set(&e, "SHT_REL unsupported", i, true);
                         rc = KMOD_ERR_RELOC;
@@ -1228,7 +1233,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
 
     /* 契约段解??*/
     {
-        Shdr ms = shdr_at(ctx, manifest_idx);
+        const Shdr &ms = ctx->shdrs[manifest_idx];
         if (ms.type != SHT_PROGBITS || !sec_is_alloc(ms) ||
             ms.size != sizeof(kmod_manifest_t)) {
             err_set(&e, "bad manifest section", ms.size, true);
@@ -1241,7 +1246,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
             goto fail_image;
 
         if (f_out >= 0) {
-            Shdr os = shdr_at(ctx, out_idx);
+            const Shdr &os = ctx->shdrs[out_idx];
             if (os.type != SHT_PROGBITS || !sec_is_alloc(os) ||
                 os.size % sizeof(kmod_export_t) != 0 ||
                 os.size / sizeof(kmod_export_t) > KMOD_MAX_EXPORTS) {
@@ -1253,7 +1258,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
             out->n_exports = (uint32_t)(os.size / sizeof(kmod_export_t));
         }
         if (f_in >= 0) {
-            Shdr is = shdr_at(ctx, in_idx);
+            const Shdr &is = ctx->shdrs[in_idx];
             if (is.type != SHT_PROGBITS || !sec_is_alloc(is) ||
                 is.size % sizeof(kmod_import_t) != 0 ||
                 is.size / sizeof(kmod_import_t) > KMOD_MAX_IMPORTS) {
@@ -1269,8 +1274,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
     /* 镜像内字符串/结构语义校验 */
     {
         kmod_elf_image_t tmp;
-        for (uint64_t i = 0; i < sizeof(tmp); i++)
-            ((uint8_t *)&tmp)[i] = 0;
+        loader_memzero(&tmp, sizeof(tmp));
         tmp.mem = mem;
         tmp.size = ctx->image_size;
         tmp.exports = out->exports;
@@ -1288,7 +1292,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
     /* init/fini 数组（模块全局构??析构；加载器只收集，调用由事务层负责??*/
     {
         for (uint32_t i = 1; i < ctx->shnum; i++) {
-            Shdr s = shdr_at(ctx, i);
+            const Shdr &s = ctx->shdrs[i];
             if (!sec_is_alloc(s))
                 continue;
             if (s.type != SHT_INIT_ARRAY && s.type != SHT_FINI_ARRAY)
@@ -1332,8 +1336,7 @@ extern "C" int32_t KmodElfLoadImageEx2(const uint8_t *data, uint64_t size,
     return KMOD_OK;
 
 fail_image:
-    for (uint64_t i = 0; i < ctx->image_size; i++)
-        mem[i] = 0;
+    loader_memzero(mem, ctx->image_size);
     kmod_free(raw, alloc_size);
     kmod_free(ctx, sizeof(ParseCtx));
     return rc;

@@ -1,92 +1,60 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 // SPDX-License-Identifier: MIT
+/* ============================================================================
+ * res/saf/saf-extract.c —— 解包扁平 SAF v2 归档（平铺输出到目录）
+ *
+ * 用法：saf-extract <archive> [output-dir]
+ * 布局契约见 res/saf/saf2.h。
+ * ==========================================================================*/
+#include "saf2.h"
 
-#include "saf.h"
-#include <malloc.h>
-#include <stdarg.h>
-#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/stat.h>
 
-#define MAX_PATH_SIZE 1024
-
-static void panic(const char* msg, ...)
-{
-    fprintf(stderr, "\033[31merror: \033[0m");
-    va_list args;
-    va_start(args, msg);
-    vprintf(msg, args);
-    va_end(args);
-    exit(EXIT_FAILURE);
-}
-
-static void info(const char* msg, ...)
-{
-    printf("\033[32minfo: \033[0m");
-    va_list args;
-    va_start(args, msg);
-    vprintf(msg, args);
-    va_end(args);
-}
-
-static void parsenode(char* path, void* base, saf_node_hdr_t* node, int level)
-{
-    if (node->magic != MAGIC_NUMBER)
-        panic("archive is damaged or of invalid format\n");
-    info("processing node '%s'\n", node->name);
-
-    char* fullpath = malloc(MAX_PATH_SIZE);
-    sprintf(fullpath, "%s/%s", path, node->name);
-
-    struct stat st;
-    if (stat(fullpath, &st) != -1)
-        panic("node '%s' already exists\n", fullpath);
-
-    if (node->flags == FLAG_ISFOLDER) {
-        saf_node_folder_t* fldr = (saf_node_folder_t*)node;
-#ifdef __MINGW64__
-        mkdir(fullpath);
-#else
-        mkdir(fullpath, 0700);
-#endif
-        for (size_t i = 0; i < fldr->num_children; i++)
-            parsenode(fullpath, base, (saf_node_hdr_t*)((uint8_t*)base + fldr->children[i]), level + 1);
-    } else {
-        saf_node_file_t* file = (saf_node_file_t*)node;
-        FILE* f = fopen(fullpath, "wb");
-        fwrite((uint8_t*)base + file->addr, 1, file->size, f);
-        fclose(f);
-    }
-}
-
-int main(int argc, char* argv[])
+int main(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("Usage: saf-extract <archive-name> <output-dir>\n");
-        exit(EXIT_FAILURE);
+        printf("Usage: saf-extract <archive> [output-dir]\n");
+        return 2;
+    }
+    const char *input = argv[1];
+    const char *output = (argc >= 3) ? argv[2] : "extracted-files";
+
+    FILE *f = fopen(input, "rb");
+    if (!f) {
+        fprintf(stderr, "saf-extract: cannot open %s\n", input);
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len < 0) { fclose(f); return 1; }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)len ? (size_t)len : 1u);
+    if (!buf) { fclose(f); return 1; }
+    if (len && fread(buf, 1, (size_t)len, f) != (size_t)len) {
+        free(buf); fclose(f);
+        fprintf(stderr, "saf-extract: truncated read\n");
+        return 1;
+    }
+    fclose(f);
+
+    s2_arch_t *a = NULL;
+    int rc = s2_arch_open(buf, (size_t)len, &a);
+    if (rc != S2_OK) {
+        free(buf);
+        fprintf(stderr, "saf-extract: invalid archive rc=%d\n", rc);
+        return 1;
     }
 
-    char* input = argv[1];
-    char* output = "extracted-files";
-    if (argc == 2)
-        info("using output folder '%s'\n", output);
-    else
-        output = argv[2];
-
-    FILE* f = fopen(input, "rb");
-    if (!f)
-        panic("could not open file '%s'\n", input);
-
-    void* buff;
-    size_t bufflen;
-
-    fseek(f, 0, SEEK_END);
-    bufflen = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    buff = malloc(bufflen);
-    fread(buff, 1, bufflen, f);
-
-    parsenode(output, buff, (saf_node_hdr_t*)buff, 0);
+    rc = s2_arch_extract(a, output);
+    size_t count = s2_arch_count(a);
+    s2_arch_close(a);
+    free(buf);
+    if (rc != S2_OK) {
+        fprintf(stderr, "saf-extract: extract failed rc=%d\n", rc);
+        return 1;
+    }
+    printf("saf-extract: extracted %zu files to %s\n", count, output);
+    return 0;
 }

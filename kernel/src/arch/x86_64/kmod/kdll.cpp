@@ -135,8 +135,10 @@ int32_t inject_finish(kmod_module_t *m, uint32_t flags, const char *how)
         return rc;
     }
     g_kdll_stats.injects_ok++;
+    (void)pins;
+    (void)refs;
     if (!(flags & KMOD_INJ_SILENT)) {
-        kmod_log("[kdll] inject %s@%s via %s: READY pins=%u refs=%u\n",
+        KMOD_DLOG("[kdll] inject %s@%s via %s: READY pins=%u refs=%u\n",
                  m->name, m->version, how, (unsigned)pins, (unsigned)refs);
     }
     return KMOD_OK;
@@ -160,7 +162,7 @@ int32_t inject_blob(const uint8_t *data, uint64_t size, bool owned,
         return rc;
     }
 
-    int32_t pool = KmodPoolAdd(data, size, owned);
+    int32_t pool = KmodPoolAddPreinspected(data, size, owned, false, &man);
     if (pool < 0 && pool != KMOD_ERR_EXISTS) {
         if (owned)
             kmod_free((void *)data, size);
@@ -352,7 +354,7 @@ extern "C" int32_t KdllInjectFile(const char *path, uint32_t flags)
     }
     g_kdll_stats.files++;
     if (!(flags & KMOD_INJ_SILENT))
-        kmod_log("[kdll] inject file '%s': %llu bytes\n", path,
+        KMOD_DLOG("[kdll] inject file '%s': %llu bytes\n", path,
                  (unsigned long long)len);
     return inject_blob(buf, len, true, flags);
 #endif
@@ -405,7 +407,7 @@ extern "C" int32_t KdllEject(const char *name)
     }
     g_kdll_stats.ejects_ok++;
     if (pins == 0u) {
-        kmod_log("[kdll] eject %s: pin released%s\n", name,
+        KMOD_DLOG("[kdll] eject %s: pin released%s\n", name,
                  want_unload ? ", module unloaded" : "");
     }
     return KMOD_OK;

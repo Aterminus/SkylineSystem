@@ -253,10 +253,18 @@ int sky_mkdir_p(const char *path)
     for (char *p = tmp + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
+#ifdef _WIN32
+        if (mkdir(tmp) != 0 && errno != EEXIST) { free(tmp); return -1; }
+#else
         if (mkdir(tmp, 0777) != 0 && errno != EEXIST) { free(tmp); return -1; }
+#endif
         *p = '/';
     }
+#ifdef _WIN32
+    int rc = (mkdir(tmp) != 0 && errno != EEXIST) ? -1 : 0;
+#else
     int rc = (mkdir(tmp, 0777) != 0 && errno != EEXIST) ? -1 : 0;
+#endif
     free(tmp);
     return rc;
 }
@@ -504,7 +512,11 @@ void sky_timestamp(char *out, size_t n)
 {
     time_t t = time(NULL);
     struct tm tmv;
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
     localtime_r(&t, &tmv);
+#endif
     strftime(out, n, "%Y%m%d-%H%M%S", &tmv);
 }
 

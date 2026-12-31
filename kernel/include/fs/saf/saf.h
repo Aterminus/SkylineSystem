@@ -10,14 +10,14 @@ namespace SAF{
     struct file_t;
     struct dir_t;
 
-    enum file_open_mode_t 
+    enum file_open_mode_t
     {
         FILE_OPEN_MODE_READ,
         FILE_OPEN_MODE_WRITE,
         FILE_OPEN_MODE_READ_WRITE
     };
 
-    struct initrdMount 
+    struct initrdMount
     {
         file_t* (*open)(struct vfs_mount* mount, char* path, int flags);
         void (*close)(struct vfs_mount* mount, struct file* file);
@@ -35,10 +35,9 @@ namespace SAF{
         char* (*name)(struct vfs_mount* mount);
 
         void* driver_specific_data;
-
     };
 
-    struct file_t 
+    struct file_t
     {
         initrdMount* mount;
         int mode;
@@ -54,7 +53,7 @@ namespace SAF{
         ENTRY_DIR
     };
 
-    struct dir_t 
+    struct dir_t
     {
         char name[256];
         int idx;
@@ -63,40 +62,17 @@ namespace SAF{
     };
 
 
-
-    #define MAGIC_NUMBER 0x766863726c706d73
-    #define FLAG_ISFOLDER (1 << 0)
-
-    // used to store offsets from start of archive
-    typedef uint64_t saf_offset_t;
-
-    PACK(typedef struct _saf_node_hdr_t{
-        uint64_t magic; // must equal MAGIC_NUMBER
-        uint64_t len; // length of structure in bytes
-        char name[256]; // name of node
-        uint64_t flags;
-    })saf_node_hdr_t;
-
-    PACK(typedef struct _saf_node_file_t{
-        saf_node_hdr_t hdr;
-        uint64_t size; // size of file
-        saf_offset_t addr; // offset of file
-    })saf_node_file_t;
-
-    PACK(typedef struct _saf_node_folder_t{
-        saf_node_hdr_t hdr;
-        uint64_t num_children; // no of children
-        saf_offset_t children[]; // array containing offsets of children
-    })saf_node_folder_t;
+    /* ---- 扁平 v2 归档布局常量（与 res/saf/saf2.h 保持一致） --------------- */
+    #define S2_MAGIC_NUMBER 0x4843524132464153ull
+    #define S2_VERSION       2u
+    #define S2_HDR_SIZE     96u
+    #define S2_RECORD_SIZE  32u
+    #define S2_MAX_NAME      1023u
 
     initrdMount* initrd_mount(void* saf_image);
 
-    saf_node_hdr_t* initrd_find(const char* path, void* base, saf_node_hdr_t* current);
     file_t* initrd_open(initrdMount* mount, const char* path, int flags);
     void initrd_close(initrdMount* mount, file_t* f);
     void initrd_read(initrdMount* mount, file_t* f, void* buffer, size_t size, size_t offset);
     dir_t initrd_dir_at(initrdMount* mount, int idx, const char* path);
-    initrdMount* initrd_mount(void* saf_image);
-    file_t* LoadFileFromNode(initrdMount* mount, saf_node_file_t* file);
-    saf_node_hdr_t* GetFolderFromFileNode(initrdMount* mount, saf_node_file_t* file);
 }

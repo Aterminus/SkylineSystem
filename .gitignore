@@ -30,8 +30,10 @@ a.si4project/
 *.png
 # CMake build directories (configure + intermediate objects)
 /build/
+/build-debug/
 /build-agent1/
 /build-aarch64/
+/tests/saf_test_out/
 
 # Legacy in-tree build output dirs (kernel image / modules / programs / boot)
 /kernel/bin-x86_64/

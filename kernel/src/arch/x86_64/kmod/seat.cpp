@@ -403,7 +403,7 @@ extern "C" int32_t KmodSeatAttachModule(kmod_module_t *m)
                           __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_kmod_stats.seat_swaps, (uint64_t)n_installed,
                            __ATOMIC_RELAXED);
-        kmod_log("[kmod] seat attach: %s installed %u implementation(s)\n",
+        KMOD_DLOG("[kmod] seat attach: %s installed %u implementation(s)\n",
                  m->name, (unsigned)n_installed);
     }
     return KMOD_OK;
