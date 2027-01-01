@@ -70,6 +70,7 @@ int klog_quiet_active(void) {
 
 /* 门禁 / 错误 / 警告 / 致命: 安静期也必须原样出现在串口。 */
 static const char *const klog_keep_sub[] = {
+    "Welcome to the SkylineSystem",
     "boot load:",
     "boot layer ",
     "kernel exports:",
