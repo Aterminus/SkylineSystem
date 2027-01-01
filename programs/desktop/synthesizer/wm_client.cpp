@@ -366,14 +366,23 @@ struct PendingSpawn {
     volatile uint8_t  used;
     volatile uint8_t  state;    /* 1=请求 3=加载中 2=完成            */
     volatile uint64_t pid;
+    uint8_t  retries;           /* 已交还后台 worker 重加载的次数     */
     char     title[40];
     char     elf[64];
     uint32_t bodyW, bodyH, paperRGB, dx, dy;
 };
-#define WM_PENDING_MAX 4
+#define WM_PENDING_MAX 8
+/* 挂载失败 / pid 陈旧时交还后台 worker 重加载的次数上限; 超过后放弃该次启动。 */
+#define WM_PEND_MAX_RETRY 2
+/* 后台加载线程: 保持原设计的单 worker 串行加载 (sys_load 及其用户态胶水
+ * 链路的并发重入安全性未核实); 仅把启动期的非首屏应用排队到后台, 主线程不等。
+ * 槽位状态用原子 CAS 认领, 便于将来验证并发后直接放开 WM_SPAWN_POOL。 */
+#define WM_SPAWN_POOL 1
 static PendingSpawn g_pend[WM_PENDING_MAX];
 static bool g_async_spawn = false;
-static volatile uint32_t g_spawn_thread_started = 0;
+static volatile uint32_t g_workers_started = 0;
+/* worker 放置提示: 避开 CPU0 (桌面主线程/光标核)。 */
+static const uint32_t g_worker_hint[WM_SPAWN_POOL] = {3u};
 
 static void wm_async_log(const char* pre, const char* s) {
     char b[112];
@@ -382,18 +391,22 @@ static void wm_async_log(const char* pre, const char* s) {
 }
 
 static void WmSpawnLoaderThread() {
+    wm_async_log("worker up ", "pinned cpu=3 prio=15");
     for (;;) {
         int slot = -1;
         for (int i = 0; i < WM_PENDING_MAX; i++) {
-            if (g_pend[i].used &&
-                __atomic_load_n(&g_pend[i].state, __ATOMIC_ACQUIRE) == 1u) {
-                __atomic_store_n(&g_pend[i].state, 3u, __ATOMIC_RELEASE);
+            if (!g_pend[i].used) continue;
+            uint8_t st = __atomic_load_n(&g_pend[i].state, __ATOMIC_ACQUIRE);
+            if (st != 1u) continue;
+            /* CAS 1->3 认领: 只有一个 worker 能抢到该槽 */
+            if (__atomic_compare_exchange_n(&g_pend[i].state, &st, 3u, 1,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 slot = i;
                 break;
             }
         }
         if (slot < 0) {
-            /* 空闲 20ms 轮询; 本线程固定在 CPU3, 不占 CPU0 桌面/光标核 */
+            /* 空闲 20ms 轮询; 不占 CPU0 桌面/光标核 */
             syscall(SYSCALL_SLEEP_MS, 20, 0, 0, 0, 0, 0);
             continue;
         }
@@ -406,17 +419,31 @@ static void WmSpawnLoaderThread() {
 }
 
 void wm_client_enable_async_spawn(void) {
-    g_async_spawn = true;
-    if (__atomic_exchange_n(&g_spawn_thread_started, 1u, __ATOMIC_ACQ_REL) == 0) {
-        /* hint=3: 4 vCPU 机器上独占 CPU3; 核数不足时内核回退负载选核 */
+    if (g_async_spawn) return;
+    for (int t = 0; t < WM_SPAWN_POOL; t++) {
+        /* hint=worker 专属核 CPU3 (避开 CPU0 主线程/光标核); 优先级 15 = 最低权重,
+           后台加载线程不得抢占主线程。核数不足时内核回退负载选核。 */
         const long rc = (long)syscall(SYSCALL_THREAD_LAUNCH,
-                                      (uint64_t)WmSpawnLoaderThread, 3u, 3u,
-                                      0, 0, 0);
-        char m[64];
-        const int n = snprintf(m, sizeof(m),
-                               "[desktop] spawn loader thread rc=%ld\n", rc);
-        if (n > 0) syscall(SYS_DBGSOUT, (uint64_t)m, (uint64_t)n, 0, 0, 0, 0);
+                                      (uint64_t)WmSpawnLoaderThread,
+                                      g_worker_hint[t], 15u, 0, 0, 0);
+        if (rc < 0) {
+            char m[80];
+            const int n = snprintf(m, sizeof(m),
+                                   "[desktop] spawn loader thread %d rc=%ld\n",
+                                   t, rc);
+            if (n > 0) syscall(SYS_DBGSOUT, (uint64_t)m, (uint64_t)n, 0, 0, 0, 0);
+            break;
+        }
+        __atomic_add_fetch(&g_workers_started, 1u, __ATOMIC_ACQ_REL);
     }
+    /* 至少一个 worker 起来才走异步路径; 否则回退同步 spawn, 避免启动应用
+       永远挂在队列里无人加载。 */
+    g_async_spawn = (g_workers_started > 0);
+    char m[80];
+    const int n = snprintf(m, sizeof(m),
+                           "[desktop] async spawn workers=%u async=%d\n",
+                           (unsigned)g_workers_started, (int)g_async_spawn);
+    if (n > 0) syscall(SYS_DBGSOUT, (uint64_t)m, (uint64_t)n, 0, 0, 0, 0);
 }
 
 /* 成功挂窗后的公共收尾: 分配槽位 -> 建立共享页/涂装饰/启动握手 -> 注册层。
@@ -431,11 +458,30 @@ static WmClient* wm_client_spawn_finish(Compositor& comp, FrameBuffer* fb,
         if (!g_clients[i].used) { c = &g_clients[i]; break; }
     if (!c) return nullptr;
 
+    /* 自持 elf/title 拷贝: 调用方传入的指针可能来自待处理槽或事件临时缓冲,
+       长 mount (sys_load/握手) 期间其内存可能被后台线程或事件环覆写。
+       入口处固化到本函数栈上的固定缓冲, 后续挂载与标题拷贝一律用局部副本,
+       杜绝悬空/垃圾指针解引用 (历史 -22 段错误根因)。
+       合法性兜底: 用户态代码/堆 VAs 都在低半区 (<0x8000_0000_0000); 高半区
+       (如 0xFFFFFFEA) 是负 errno/被踩坏的垃圾值, 直接视为空, 不解引用。 */
+    auto valid_uptr = [](const void* p) -> bool {
+        return p != nullptr && (uintptr_t)p < 0x800000000000ULL;
+    };
+    char elfLoc[64]  = {0};
+    char titleLoc[40] = {0};
+    if (valid_uptr(elf))  { size_t n = 0; while (n + 1 < sizeof(elfLoc) && elf[n])  { elfLoc[n] = elf[n]; n++; }  elfLoc[n] = 0; }
+    if (valid_uptr(title)) { size_t n = 0; while (n + 1 < sizeof(titleLoc) && title[n]) { titleLoc[n] = title[n]; n++; } titleLoc[n] = 0; }
+    const char* elfUse   = elfLoc[0]  ? elfLoc  : "";
+    const char* titleUse = titleLoc[0] ? titleLoc : "";
+
     memset(c, 0, sizeof(*c));
-    bool ok = preloaded_pid
-        ? (SpawnWindowedAppFromPid(fb, elf, title, bodyW, bodyH, &c->place,
-                                   paperRGB, preloaded_pid) != 0)
-        : (SpawnWindowedApp(fb, elf, title, bodyW, bodyH, &c->place, paperRGB) != 0);
+    uint64_t spawnRc = preloaded_pid
+        ? SpawnWindowedAppFromPid(fb, elfUse, titleUse, bodyW, bodyH, &c->place,
+                                  paperRGB, preloaded_pid)
+        : SpawnWindowedApp(fb, elfUse, titleUse, bodyW, bodyH, &c->place, paperRGB);
+    /* 挂载成功返回桌面别名 (非零用户 VA); 失败返回 0。任何 <=0 都判失败,
+       避免把负 errno/小整数误当成成功地址。 */
+    bool ok = (int64_t)spawnRc > 0;
     if (!ok)
         return nullptr;
     if (!c->place.desk_surf) {
@@ -447,8 +493,8 @@ static WmClient* wm_client_spawn_finish(Compositor& comp, FrameBuffer* fb,
     /* 标题自有拷贝: 异步路径的标题来自待处理槽, 槽位会被回收 */
     {
         size_t n = 0;
-        if (title) while (n + 1 < sizeof(c->title_buf) && title[n]) {
-            c->title_buf[n] = title[n]; n++;
+        while (n + 1 < sizeof(c->title_buf) && titleUse[n]) {
+            c->title_buf[n] = titleUse[n]; n++;
         }
         c->title_buf[n] = 0;
     }
@@ -472,7 +518,7 @@ static WmClient* wm_client_spawn_finish(Compositor& comp, FrameBuffer* fb,
         c->used = false;
         return nullptr;
     }
-    wm_diag_str("spawn", title);
+    wm_diag_str("spawn", titleUse);
     return c;
 }
 
@@ -491,6 +537,7 @@ WmClient* wm_client_spawn(Compositor& comp, FrameBuffer* fb, const char* elf,
         PendingSpawn& p = g_pend[slot];
         p.pid = 0;
         p.state = 0;
+        p.retries = 0;
         {
             size_t n = 0;
             while (n + 1 < sizeof(p.title) && title[n]) { p.title[n] = title[n]; n++; }
@@ -515,17 +562,57 @@ void wm_client_poll_spawns(Compositor& comp, FrameBuffer* fb, bool* dirty) {
         PendingSpawn& p = g_pend[i];
         if (!p.used) continue;
         if (__atomic_load_n(&p.state, __ATOMIC_ACQUIRE) != 2u) continue;
+
+        /* 先把待处理槽的字段拷到主线程局部: 后续 mount 期间槽位可能被后台
+           worker 重新认领/覆写, 局部快照保证本次挂载看到的 elf/title/尺寸稳定。 */
         uint64_t pid = p.pid;
+        char elfLoc[64], titleLoc[40];
+        memcpy(elfLoc, p.elf, sizeof(elfLoc));
+        memcpy(titleLoc, p.title, sizeof(titleLoc));
+        const uint32_t bodyW = p.bodyW, bodyH = p.bodyH, paperRGB = p.paperRGB;
+        const uint32_t dx = p.dx, dy = p.dy;
+        const uint8_t retries = p.retries;
+
+        /* 交还后台 worker 重加载: 只重置槽位状态/ pid, 把 sys_load 完全留在
+           worker 线程; 主线程绝不做 fresh-load 同步重试 (避免在长 load 上阻塞,
+           也避免主线程持有可能被覆写的标题/槽位引用)。 */
+        auto requeue = [&](const char* why) {
+            if (retries < WM_PEND_MAX_RETRY) {
+                wm_async_log(why, titleLoc);
+                p.pid = 0;
+                p.retries = (uint8_t)(retries + 1);
+                __atomic_store_n(&p.state, 1u, __ATOMIC_RELEASE);
+            } else {
+                wm_async_log("give up after retries ", titleLoc);
+                p.used = 0; p.state = 0; p.pid = 0; p.retries = 0;
+            }
+        };
+
         WmClient* c = nullptr;
-        if ((int64_t)pid > 0) {
-            c = wm_client_spawn_finish(comp, fb, p.elf, p.title, p.bodyW, p.bodyH,
-                                       p.paperRGB, p.dx, p.dy, pid);
-        } else {
-            wm_async_log("load FAILED ", p.title);
+        if ((int64_t)pid <= 0) {
+            /* 后台 load 本身失败: 交还 worker 重加载。 */
+            requeue("load FAILED, requeue worker ");
+            continue;
+        }
+        /* 存活探针: sys_kill(pid,0) 返回负 (-ESRCH) 表示 pid 不在进程树 /
+           已 exiting。绝不能在这个死 pid 上 pmmapSHARE (否则内核返回
+           -ESRCH, 串口报 "surface share failed r1=-3")。 */
+        if ((int64_t)sys_kill(pid, 0) < 0) {
+            requeue("async pid stale, requeue worker ");
+            continue;
+        }
+        c = wm_client_spawn_finish(comp, fb, elfLoc, titleLoc, bodyW, bodyH,
+                                   paperRGB, dx, dy, pid);
+        if (!c) {
+            /* 复用 pid 挂窗失败 (共享页/握手未就绪): 交还 worker 重新加载,
+               不在主线程同步 fresh load。 */
+            requeue("mount failed, requeue worker ");
+            continue;
         }
         p.used = 0;
         p.state = 0;
         p.pid = 0;
+        p.retries = 0;
         if (c && dirty) *dirty = true;
     }
 }
@@ -545,7 +632,13 @@ WmClient* wm_client_spawn_external(Compositor& comp, FrameBuffer* fb,
         return nullptr;
     }
     c->used     = true;
-    c->title    = title;
+    /* 标题自有拷贝: 调用方传入的 title 可能来自菜单表/事件临时缓冲, 寿命不保证跨帧。 */
+    {
+        size_t n = 0;
+        while (n + 1 < sizeof(c->title_buf) && title && title[n]) { c->title_buf[n] = title[n]; n++; }
+        c->title_buf[n] = 0;
+    }
+    c->title    = c->title_buf;
     c->paperRGB = paperRGB;
     c->bodyW    = bodyW;
     c->bodyH    = bodyH;
@@ -559,7 +652,7 @@ WmClient* wm_client_spawn_external(Compositor& comp, FrameBuffer* fb,
         c->used = false;
         return nullptr;
     }
-    wm_diag_str("spawn-external", title);
+    wm_diag_str("spawn-external", c->title_buf);
     return c;
 }
 
@@ -588,9 +681,10 @@ WmClient* wm_client_attach_linux(Compositor& comp, FrameBuffer* fb,
     if (!surf) return nullptr;
     memset(surf, 0, (size_t)winBytes);
 
-    /* 标题自有拷贝（desc.title 寿命由 SSFL 持有，不保证跨帧稳定）。 */
+    /* 标题自有拷贝（desc.title 寿命由 SSFL 持有，不保证跨帧稳定）。
+       高半区垃圾指针 (如 0xFFFFFFEA) 视为空, 不解引用。 */
     c->linux_title[0] = '\0';
-    if (title) {
+    if (title != nullptr && (uintptr_t)title < 0x800000000000ULL) {
         uint32_t t = 0;
         for (; t < sizeof(c->linux_title) - 1u && title[t]; t++)
             c->linux_title[t] = title[t];

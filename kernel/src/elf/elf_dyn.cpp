@@ -161,27 +161,22 @@ static uint32_t dl_name_hash(const char *s) {
     return h;
 }
 
-/* 模块级共享状态 (文件作用域, elf_dyn_prepare 由 static 保护串行调用)。
-   各模块 TLS 在合并块里的起始偏移现在存在**每个对象自己的**
-   dl_obj::tls_base 里 (主程序恒为 0, .so 依次顺延) —— 多个 DT_NEEDED 之后
-   一个全局 so_base 不够用了。布局固定为 [ 主程序 TLS | so[1] | so[2] | ... ]:
-   - .so 用的是 initial-exec/GOTTPOFF, 它的 GOT 槽里放的是 TPOFF
-     (相对**线程指针**的偏移, Variant II 下为负), 加载器可以自由修正;
-   - **主程序**用的是 local-exec (编译器把偏移直接编进指令), 所以主程序的
-     TLS 必须落在偏移 0 —— 否则它的 `%fs:off` 会读到 .so 的数据。
-     实测: 桌面 (PIE, local-exec) 的 qsbr_slot 读到的是 .so 的 tls_data,
-     于是 malloc 走了错误支路并崩溃。 */
-
-/* g_tls_fs_off = 线程指针相对 tls_mem 的偏移, 即 ALIGN_UP(合并后总大小, align)。
- * TPOFF64 的正确算法是:
- *     TPOFF = (变量在块内的偏移) - (线程指针在块内的偏移)
- *           = (module_tls_base + addend) - g_tls_fs_off
- * 实测踩过的错误写法是 `addend - module_tls_base`: 它给出 -128, 而正确值是
- * -960 (module_base=128, 总大小=1088)。差 832 字节, 于是 `%fs + (-128)` 落进了
- * `tls_large_cache` 数组中间 —— 分配器的 `qsbr_slot` 与"某个缓存堆指针"共用
- * 同一块内存, 读出来的 slot 就是那个指针的低 32 位, malloc 于是走了错误支路
- * 并在 `lock xadd` 上崩。这个 bug 伪装成"TLS 被写坏", 查了好几轮。 */
-static uint64_t g_tls_fs_off = 0;
+/* 可重入说明 (2026-12-31 并发加载改造):
+ * 本加载器现在不持有任何文件级静态共享对象表 / 全局 TLS 偏移:
+ *   - objs[] 在 elf_dyn_prepare 内堆分配, 用完释放 (见 dl_cleanup);
+ *   - 线程指针偏移 fs_off 是 prepare 内局部量, 沿 dl_relocate 参数透传, 不再是
+ *     文件级 static。
+ * 各模块 TLS 在合并块里的起始偏移存在**每个对象自己的** dl_obj::tls_base
+ * (主程序恒为 0, .so 依次顺延)。布局固定为 [ 主程序 TLS | so[1] | so[2] | ... ]:
+ *   - .so 用 initial-exec/GOTTPOFF, GOT 槽放 TPOFF (相对线程指针偏移, Variant II
+ *     下为负), 加载器可自由修正;
+ *   - 主程序用 local-exec, 偏移编进指令, 主程序 TLS 必须落在块首偏移 0。
+ *
+ * TPOFF64 算法:
+ *     TPOFF = (module_tls_base + addend) - fs_off
+ * 其中 fs_off = ALIGN_UP(合并后总大小, align)。历史踩坑: 写成
+ * `addend - module_tls_base` 会偏 832 字节, `%fs+TPOFF` 落进 tls_large_cache[]
+ * 中间, 分配器 qsbr_slot 与缓存指针共用内存, malloc 当场在 lock xadd 崩。 */
 
 /* 清空"指向镜像内部"的指针字段。dl_parse_dynamic 可能被调用两次 (先在内核
  * 缓冲上取 PT_TLS/DT_NEEDED, 再在目标进程页表里正式解析), 第二次之前必须
@@ -480,7 +475,8 @@ static void dl_parse_dynamic(dl_obj *o) {
 
 /* 应用一个对象自身的重定位。exports 尚未收集完时用 skip_undef 跳过
  * (两趟: 先收集所有导出, 再统一重定位)。 */
-static int dl_relocate(dl_obj *o, dl_obj *objs, int nobj, bool collect_only) {
+static int dl_relocate(dl_obj *o, dl_obj *objs, int nobj, bool collect_only,
+                       uint64_t tls_fs_off) {
     if (!o->symtab || !o->strtab) return 0;
     Elf64_Sym *syms = (Elf64_Sym*)o->symtab;
     const char *strs = (const char*)o->strtab;
@@ -554,7 +550,7 @@ static int dl_relocate(dl_obj *o, dl_obj *objs, int nobj, bool collect_only) {
                  * 两者都是"每一层单独看都对"的那种 bug, 所以这里按模块区分,
                  * 不图省事。 */
                 uint64_t module_tls_base = o->is_so ? o->tls_base : 0;
-                val = (module_tls_base + (uint64_t)r->r_addend) - g_tls_fs_off;
+                val = (module_tls_base + (uint64_t)r->r_addend) - tls_fs_off;
                 break;
             }
             case R_X86_64_COPY: {
@@ -840,19 +836,19 @@ int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
                     uint8_t *so_tls_out, uint64_t so_tls_out_cap,
                     uint64_t main_bias) {
     if (tls_main_off) *tls_main_off = 0;
-    /* 对象表较大 (每个 dl_obj 带 512 条导出, 共几十 KB), 放栈上不安全 ——
-       内核栈只有几页。用文件级 static: elf_dyn_prepare 只在进程加载期被调用,
-       而加载是在调用者上下文里同步完成的, 不存在并发进入。
-       (若将来要在运行期并发 dlopen, 这里必须改成加锁或改成堆分配。) */
-    static dl_obj objs[DL_MAX_DEPS + 1];
-    _memset(objs, 0, sizeof(objs));
+    /* 对象表堆分配, 每次调用私有、用完释放 —— 多个 sys_load 并发进入时不再共享
+       文件级 static 对象表。内核栈只有几页, 几十 KB 的对象表也不能上栈。 */
+    dl_obj *objs = (dl_obj*)kmalloc(sizeof(dl_obj) * (DL_MAX_DEPS + 1));
+    if (!objs) return -ENOMEM;
+    _memset(objs, 0, sizeof(dl_obj) * (DL_MAX_DEPS + 1));
     int nobj = 0;
 
-    /* 导出表是 kmalloc 出来的, 每条退出路径都必须回收 —— 内核堆没有"进程
-       退出自动清账"这回事, 漏一次就是每个进程泄漏几十 KB。
-       objs[] 本身是 static, 所以这里用 lambda 统一处理, 不依赖作用域析构。 */
+    /* 导出表是 kmalloc 出来的, 每条退出路径都必须回收 —— 内核堆没有"进程退出
+       自动清账"这回事, 漏一次就是每个进程泄漏几十 KB。objs[] 本身也在这里一并
+       释放。用 lambda 统一处理, 不依赖作用域析构。 */
     auto dl_cleanup = [&]() {
         for (int i = 0; i < nobj; i++) dl_exports_free(&objs[i]);
+        kfree(objs);
     };
 
     /* ---- 主程序 (索引 0) ----
@@ -986,8 +982,9 @@ int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
     }
     /* 线程指针相对块首的偏移。消费方建块时用的是
        `tcb_base = tls_mem + ALIGN_UP(tls_memsz, tls_align)`, 所以这里必须用
-       同一个式子, 否则 TPOFF 会整体偏掉 (实测差 832 字节)。 */
-    g_tls_fs_off = dl_align_up(total, maxalign);
+       同一个式子, 否则 TPOFF 会整体偏掉 (实测差 832 字节)。本变量为调用内局部量,
+       沿 dl_relocate 参数透传, 不做文件级全局共享。 */
+    uint64_t fs_off = dl_align_up(total, maxalign);
     if (tls_align) *tls_align = maxalign;
     if (tls_memsz) *tls_memsz = total;
     if (tls_main_off) *tls_main_off = 0;
@@ -1026,12 +1023,12 @@ int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
     kinfoln("[dynlink] TLS layout: main=%llu @0, total=%llu, align=%llu, "
             "fs_off=%llu, main TPOFF@addend0=%lld",
             (unsigned long long)main_mem, (unsigned long long)total,
-            (unsigned long long)maxalign, (unsigned long long)g_tls_fs_off,
-            (long long)(0 - g_tls_fs_off));
+            (unsigned long long)maxalign, (unsigned long long)fs_off,
+            (long long)(0 - fs_off));
 
     /* 第一趟: 只做 RELATIVE (让字符串表/GOT 自身可用) */
     for (int k = 0; k < nobj; k++) {
-        if (dl_relocate(&objs[k], objs, nobj, true) != 0) {
+        if (dl_relocate(&objs[k], objs, nobj, true, fs_off) != 0) {
             VMM::SwitchPageMap(restore_pm ? restore_pm : (pagemap_t*)kernel_pagemap);
             dl_cleanup();
             return -EINVAL;
@@ -1039,7 +1036,7 @@ int elf_dyn_prepare(uint8_t *main_img, uint64_t main_len, pagemap_t *pm,
     }
     /* 第二趟: 解析跨对象符号 (JUMP_SLOT / GLOB_DAT / TPOFF64 / COPY) */
     for (int k = 0; k < nobj; k++) {
-        int r = dl_relocate(&objs[k], objs, nobj, false);
+        int r = dl_relocate(&objs[k], objs, nobj, false, fs_off);
         if (r != 0) {
             VMM::SwitchPageMap(restore_pm ? restore_pm : (pagemap_t*)kernel_pagemap);
             dl_cleanup();

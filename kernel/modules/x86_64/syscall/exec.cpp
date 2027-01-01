@@ -258,12 +258,15 @@ uint64_t sys_load(uint64_t u_pathname, uint64_t u_argv, uint64_t u_envp, \
 
     proc_t *caller = Schedule::this_proc();
     if (unlikely(!caller)) return -EPERM;                  // 修复: 空指针防御
+    /* 生效 eco：线程覆盖优先（SSFL 端口在调用线程上借用外部行发起加载），
+       否则用进程行号。子进程继承的是生效值，不污染同进程其它线程。 */
+    thread_t *my_thread = Schedule::this_thread();
+    const uint32_t eff_eco = thread_effective_eco(caller, my_thread);
     /* 非原生生态行（eco≠0）的加载语义由注册该行的模块负责，允许递归加载；
        原生行仍只信任受信进程。 */
-    if (!caller->IsTrusted && caller->eco == 0u) return -EPERM;
+    if (!caller->IsTrusted && eff_eco == 0u) return -EPERM;
 
     // 记住 syscall 进入时的地址空间(current_thread->pagemap 必为活跃 CR3)
-    thread_t *my_thread = Schedule::this_thread();
     pagemap_t *caller_pm = (smp_started && my_thread && my_thread->pagemap)
                                ? my_thread->pagemap
                                : (pagemap_t*)kernel_pagemap;
@@ -287,7 +290,7 @@ uint64_t sys_load(uint64_t u_pathname, uint64_t u_argv, uint64_t u_envp, \
         return -ENOMEM;
     }
     /* eco 编号继承调用者：替换镜像后仍按原来的生态行路由系统调用。 */
-    parent->eco = caller->eco;
+    parent->eco = eff_eco;
     /* 子进程权限：取调用者现有 vperm 与子进程域掩码的交集，任何路径不得提权；
        Linux 行用兼容域，原生行用非信任用户域。 */
     parent->vperm = __atomic_load_n(&caller->vperm, __ATOMIC_ACQUIRE) &

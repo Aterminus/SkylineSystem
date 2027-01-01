@@ -111,6 +111,14 @@ typedef struct thread_t {
     int32_t  rip_quantum_adj;     /* 有符号修正项, ±4 轨道 */
     uint8_t  rip_outlier_streak;  /* 连续离群计数 (≥4 → 基线重置) */
     char     rip_pad[3];
+
+    /* 线程级 eco 行号临时覆盖（0 = 未覆盖，用所属进程的 proc->eco）。
+       非 0 时值为 eco + 1（行号 0 也需可覆盖，故 +1 编码；零初始化即"无覆盖"）。
+       用途：SSFL 的原生行 400/402 端口在调用线程上"借用"外部行(eco=1)
+       执行 sys_load，让新子进程继承 eco=1；若直接改写 proc->eco，同进程其它
+       线程在窗口内发出的原生系统调用（如 mmap）会被路由到 Linux 行，返回
+       -EINVAL(-22) 并打崩调用方。覆盖只对本线程可见，不破坏进程级 eco 语义。 */
+    uint32_t eco_override;
 } thread_t;
 
 /* ---- 子进程退出事件 ring (v1) ----------------------------------------
@@ -163,6 +171,14 @@ typedef struct proc_t {
     uint32_t child_ev_overflow;  /* 队列满丢弃最旧的累计条数（诊断） */
     child_exit_event_t child_ev[PROC_CHILD_EVENT_CAP];
 } proc_t;
+
+/* 取线程当前生效的 eco 行号：线程级覆盖优先，否则用所属进程行号。 */
+static inline uint32_t thread_effective_eco(const proc_t *p, const thread_t *t)
+{
+    if (t && t->eco_override)
+        return t->eco_override - 1u;
+    return p ? p->eco : 0u;
+}
 
 typedef struct procl{
     proc_t *proc;

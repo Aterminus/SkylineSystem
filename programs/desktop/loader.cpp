@@ -459,7 +459,7 @@ uint64_t SpawnWindowedAppFromPid(FrameBuffer *Fb, const char* elf, const char* t
                           uint32_t bodyW, uint32_t bodyH,
                           SkyWinPlacement *place, uint32_t paperRGB, uint64_t pid) {
     if (!Fb || !Fb->BaseAddress) return 0;
-    if ((int64_t)pid < 0) {
+    if ((int64_t)pid <= 0) {
         spawn_diag("[wm] spawn: sys_load(%s) rc=%lld\n",
                    elf, (long long)(int64_t)pid);
         return 0;
@@ -590,11 +590,11 @@ uint64_t SpawnWindowedAppFromPid(FrameBuffer *Fb, const char* elf, const char* t
        "一个客户端失败"被放大成"整个桌面像卡死"。现在每隔 64 次就探一次
        进程存活, 死了立即放弃等待; 窗口本身保留 (纸面已由 WM 预涂), 其余
        窗口不受影响。 */
+    bool died = false;
     {
         uint64_t last_seq = 0;
         uint32_t quiet = 0, hold = 0;
         bool mounted = false;
-        bool died = false;
         /* P4 非阻塞优先: 客户端启动 (ELF/.so/TTF 在 TCG 下常以秒计) 期间,
            旧实现最多做 2000 次 yield 等 CLIENT_READY, 整个桌面主循环停摆,
            同核的光标线程也被一起拖死 (实测光标迟滞峰值 3.19s = 一次 spawn)。
@@ -630,6 +630,16 @@ uint64_t SpawnWindowedAppFromPid(FrameBuffer *Fb, const char* elf, const char* t
             spawn_diag("[wm] spawn: %s not mounted (exited during startup)\n", elf);
         (void)SKYWIN_STARTUP_WAIT_MAX; (void)SKYWIN_STARTUP_QUIET;
         (void)SKYWIN_READY_SETTLE;
+    }
+
+    /* 启动握手期内客户端已退出 = 明确失败: 回滚共享页/杀进程, 回 0。
+       调用方 (>0 才算成功) 据此重试或上报, 绝不能把死客户端挂成伪成功窗口。 */
+    if (died) {
+        sys_munmap(desk_whole, winBytes);
+        sys_kill(pid, 9);
+        spawn_diag("[wm] spawn: %s aborted, died before ready (pid=%llu)\n",
+                   elf, (unsigned long long)pid);
+        return 0;
     }
 
     if (place) {

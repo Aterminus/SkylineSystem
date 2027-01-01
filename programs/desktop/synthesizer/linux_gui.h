@@ -36,6 +36,11 @@ int linuxgui_start_demo(void);
  * （客户端）。子进程连接失败自行重试；返回 0。 */
 void linuxgui_start_protocol_stacks(void);
 
+/* 启动期延后拉起：把 demo 与 X11/Wayland 协议栈排入后台线程池并发启动，
+ * 主线程不阻塞；完成打点由 linuxgui_poll_deferred() 在主循环补发。 */
+void linuxgui_queue_boot_stack(void);
+void linuxgui_poll_deferred(void);
+
 /* 主循环每帧调用：PING 就绪探测 + ENUM 枚举 + 新窗口挂载 + 脏带镜像。
  * 把本轮 Linux 窗口造成的损伤行带并入 [*py0, *py1)，有变化时置 *dirty。 */
 void linuxgui_tick(Compositor& comp, FrameBuffer* fb, bool* dirty,

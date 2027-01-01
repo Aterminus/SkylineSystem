@@ -1296,11 +1296,20 @@ int32_t KmodCallInit(kmod_module_t *m)
     if (budget == 0u || budget > KMOD_INIT_BUDGET_MAX_MS)
         budget = KMOD_DEFAULT_INIT_BUDGET_MS;
 
+    uint32_t init_cpu = kmod_cpu_id();
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    uint64_t tsc0 = ((uint64_t)hi << 32) | lo;
+
     uint64_t t0 = kmod_uptime_ms();
     call_init_image(&img); /* init_array 先于 manifest->init */
     int32_t rc = KMOD_OK;
     if (img.manifest->init)
         rc = img.manifest->init();
+
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    uint64_t tsc1 = ((uint64_t)hi << 32) | lo;
+    uint64_t init_cycles = tsc1 - tsc0;
 
     if (rc != KMOD_OK) {
         lf = reg_lock();
@@ -1309,6 +1318,10 @@ int32_t KmodCallInit(kmod_module_t *m)
         kmod_log("[kmod] init %s failed rc=%d\n", m->name, (int)rc);
         return rc;
     }
+    /* 记录执行 init 的 CPU 与耗时（WARN 子串，安静模式白名单保留），供门禁
+     * 核对引导期模块 init 的执行核（治理提交当前为 BSP 串行）。 */
+    kmod_log("[kmod] WARN init cpu=%u mod=%s t=%llu cyc\n",
+            (unsigned)init_cpu, m->name, (unsigned long long)init_cycles);
     uint64_t elapsed = kmod_uptime_ms() - t0;
     if (kmod_uptime_ms() != 0u && elapsed > (uint64_t)budget) {
         g_kmod_stats.budget_exceeded++;

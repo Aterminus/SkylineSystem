@@ -47,6 +47,171 @@
 /* 串口所有权见下方 ptf_writer: 这里刻意**不再有**自旋锁。 */
 extern uint32_t PrintFSERIAL;
 
+/* ===========================================================================
+ * 启动安静模式 (boot quiet)
+ *
+ * 并行 init / 并发 spawn 阶段, 串口 115200 轮询发送是关键路径上的纯开销:
+ * 基线 26.6KB / 506 行, 光 UART 发送就 ≥2.3s。这里在日志层统一门控:
+ *   - 保留: 门禁标记、[ OK ]、[KERR]、[WARN]、致命诊断 (PANIC/STALL/HALT/
+ *     Exception);
+ *   - 抑制: 安静期的 INFO 标签行、组件初始化摘要、驱动逐项探测、fc-nn 周期
+ *     遥测等裸标签噪声。
+ * 过滤只作用于串口 flush 路径; snprintf/sprintf 写内存的路径不受影响。
+ * =========================================================================== */
+volatile int g_log_boot_quiet = 1;   /* 启动期默认安静; 访问器见 kprintf.h */
+
+void klog_set_quiet(int quiet) {
+    __atomic_store_n(&g_log_boot_quiet, quiet ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int klog_quiet_active(void) {
+    return __atomic_load_n(&g_log_boot_quiet, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* 门禁 / 错误 / 警告 / 致命: 安静期也必须原样出现在串口。 */
+static const char *const klog_keep_sub[] = {
+    "boot load:",
+    "boot layer ",
+    "kernel exports:",
+    "desktop ready",
+    "linuxgui",
+    "KMOD_SELFTEST",
+    "self-test: PASS",
+    "PANIC",
+    "STALL",
+    "HALT",
+    "Exception",
+    "KERR",
+    "WARN",
+    "kmod] saf:",
+    "kmod] boot ingest",
+    "kmod] core ready",
+    "kmod] boot selftest done",
+    "kdll] dynlink",
+    "ssfl] kernel.ssfl",
+    "INIT x86_64 ARCH",
+};
+
+/* 裸标签噪声: 组件初始化摘要 / 驱动探测 / 周期遥测 (安静期抑制)。 */
+static const char *const klog_noise_tag[] = {
+    "[fc-nn]",
+    "[comp.",
+    "[comp]",
+    "[fs.",
+    "[net.",
+    "[dosvm]",
+    "[kmod]",
+    "[kdll]",
+    "[ssfl]",
+    "[user.init]",
+    "[display",
+    "[skyext4]",
+    "[ps2",
+    "[pci",
+    "[dev.",
+    "[block.",
+    "[arch.",
+    "[time.",
+    "[alloc.",
+    "[driver",
+};
+
+/* 正文前缀噪声: ELF/dynlink/栈/慢系统调用/驱动逐项细节 (安静期抑制)。
+ * 注意: 加载通知 ("LOAD ELF" / "LOADED PID") 虽然走绿色 OK 宏, 本质是
+ * 进程生成噪声, 与 INFO 级刷屏同等处理, 因此噪声表判定先于 OK 白名单。 */
+static const char *const klog_noise_body[] = {
+    "ELF LOADER",
+    "ELF entry",
+    "[dynlink]",
+    "[ustack]",
+    "[syscall] slow",
+    "[exit]",
+    "Exit PROC",
+    "PROC->ID",
+    "[sched.install]",
+    "tick gap",
+    "tsc: calibrated",
+    "AHCI",
+    "e1000",
+    "AHCIDriver",
+    "SATA drive",
+    "SATAPI",
+    "Not interested",
+    "> Intel",
+    "> QEMU",
+    "REMOVE SYSINFO",
+    "FB Base",
+    "VADDR",
+    "Framebuffer",
+    "PS2 mouse",
+    "lwip",
+    "LOAD ELF",
+    "LOADED PID",
+};
+
+static int klog_has_sub(const char *buf, int32_t len, const char *sub) {
+    int32_t sl = 0;
+    while (sub[sl]) sl++;
+    if (sl == 0 || sl > len) return 0;
+    for (int32_t i = 0; i + sl <= len; i++) {
+        int32_t k = 0;
+        while (k < sl && buf[i + k] == sub[k]) k++;
+        if (k == sl) return 1;
+    }
+    return 0;
+}
+
+static int klog_tag_match(const char *buf, int32_t len, int32_t p, const char *tag) {
+    int32_t tl = 0;
+    while (tag[tl]) tl++;
+    if (len - p < tl) return 0;
+    for (int32_t k = 0; k < tl; k++) {
+        if (buf[p + k] != tag[k]) return 0;
+    }
+    return 1;
+}
+
+static int klog_line_allowed(const char *buf, int32_t len) {
+    if (!klog_quiet_active()) return 1;
+
+    /* 1) 门禁 / 致命 / 错误 / 警告: 无条件保留。 */
+    for (size_t i = 0; i < sizeof(klog_keep_sub) / sizeof(klog_keep_sub[0]); i++) {
+        if (klog_has_sub(buf, len, klog_keep_sub[i])) return 1;
+    }
+
+    /* 2) INFO / DEBUG 标签: 安静期抑制 (白名单已在上面放行)。 */
+    if (klog_has_sub(buf, len, "[38;2;0;255;255mINFO") ||
+        klog_has_sub(buf, len, "[38;2;255;0;255mDEBUG")) {
+        return 0;
+    }
+
+    /* 3) 跳过 ANSI 转义序列与前导空白, 定位行首标签。 */
+    int32_t p = 0;
+    while (p < len && (buf[p] == ' ' || buf[p] == '\t' ||
+                       buf[p] == '\r' || buf[p] == '\n')) p++;
+    while (p < len && buf[p] == '\033') {
+        p++;
+        while (p < len && buf[p] != 'm') p++;
+        if (p < len) p++;
+    }
+    while (p < len && (buf[p] == ' ' || buf[p] == '\t')) p++;
+
+    /* 4) 裸标签 / 正文噪声: 安静期抑制 (先于 OK 白名单, 以便把走绿色宏的
+     *    进程生成通知也一并压掉)。 */
+    for (size_t i = 0; i < sizeof(klog_noise_tag) / sizeof(klog_noise_tag[0]); i++) {
+        if (klog_tag_match(buf, len, p, klog_noise_tag[i])) return 0;
+    }
+    for (size_t i = 0; i < sizeof(klog_noise_body) / sizeof(klog_noise_body[0]); i++) {
+        if (klog_has_sub(buf, len, klog_noise_body[i])) return 0;
+    }
+
+    /* 5) 其余绿色 [ OK ] 行保留 (ANSI 绿: 38;2;0;255;0)。 */
+    if (klog_has_sub(buf, len, "38;2;0;255;0m OK")) return 1;
+
+    /* 未知行保留: 避免误杀未归类的诊断。 */
+    return 1;
+}
+
 void _putchar(char character){
 #if PRINT_INFORMATION_ == 0
     Serial::Write(character);
@@ -1022,13 +1187,16 @@ static int32_t __ffunc _vsnprintf(out_fct_type out, char* buffer, const size_t m
 int32_t printf_(const char* format, ...) {
     va_list va;
     va_start(va, format);
-    
+
     char buffer[512]; // local stack buffer; formatting needs no lock
     int32_t ret = _vsnprintf(_out_buffer, buffer, sizeof(buffer), format, va);
     va_end(va);
-    
+
     // _vsnprintf return value ret may exceed sizeof(buffer); must truncate to avoid out-of-bounds reads
     int32_t write_len = (ret >= (int32_t)sizeof(buffer)) ? (sizeof(buffer) - 1) : ret;
+
+    // 安静模式: 被抑制的行不落串口 (也不进 E9 端口), 跳过整段 flush。
+    if (!klog_line_allowed(buffer, write_len)) return ret;
 
     // Lock only while flushing the buffer to the underlying device to avoid interleaved multi-core output
     ptf_flush(buffer, write_len);
@@ -1057,8 +1225,10 @@ int32_t snprintf_(char* buffer, size_t count, const char* format, ...) {
 int32_t vprintf_(const char* format, va_list va) {
     char buffer[512];
     int32_t ret = _vsnprintf(_out_buffer, buffer, sizeof(buffer), format, va);
-    
+
     int32_t write_len = (ret >= (int32_t)sizeof(buffer)) ? (sizeof(buffer) - 1) : ret;
+
+    if (!klog_line_allowed(buffer, write_len)) return ret;
 
     ptf_flush(buffer, write_len);
 

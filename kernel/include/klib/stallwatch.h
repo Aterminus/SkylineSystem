@@ -75,6 +75,12 @@ extern volatile uint64_t g_stall_magic;
 /* 当前 CPU 槽位索引 (0..STALL_SLOTS-1; SMP 未起或 GS 未就绪时退化为 0) */
 uint32_t stall_cpu_index(void);
 
+/* 解锁时刻长持锁诊断: 持锁超过阈值则打一条有界/一次性告警 (实现于
+   stallwatch.cpp)。参数: 锁地址、取锁点 RIP、持锁起始 TSC。阈值与
+   限流在实现侧收口, 记录路径只取一次 TSC, 热路径可接受。声明在
+   下面的内联 released 之前, 供其在弹栈后回传时长判据。 */
+void stall_note_long_hold(uint64_t lock_addr, uint64_t site, uint64_t since);
+
 /* 中断/异常/系统调用入口: 记现场 (RIP/RSP/RFLAGS/向量)。
    注意这里**不**推进心跳 —— 心跳由调度器每次调度 (stall_note_beat) 推进。
    原因: 一个核可能长时间在用户态跑 (既不进系统调用也不被抢占到), 若把
@@ -168,6 +174,9 @@ static inline void stall_note_lock_released(uint64_t lock_addr) {
     }
     /* 释放的锁不在栈里: 可能是 trylock 成功路径没有记录, 别动别人的记录 */
     if (found < 0) return;
+    /* 长持诊断: 先把待释放这层的取锁点/起始时刻记下来, 弹栈后再判时长 */
+    uint64_t held_site = s->held_site[found];
+    uint64_t held_since = s->held_tsc[found];
     for (uint32_t i = (uint32_t)found; i + 1 < d; i++) {
         s->held_lock[i] = s->held_lock[i + 1];
         s->held_site[i] = s->held_site[i + 1];
@@ -192,6 +201,7 @@ static inline void stall_note_lock_released(uint64_t lock_addr) {
         s->holder_rip = 0;
         s->held_since = 0;
     }
+    stall_note_long_hold(lock_addr, held_site, held_since);
 }
 
 /* 看门狗: 由时钟中断/调度向量定期调用 (见 stallwatch.cpp) */

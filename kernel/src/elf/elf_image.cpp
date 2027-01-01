@@ -19,11 +19,52 @@
 #include <fs/fd.h>
 #include <klib/errno.h>
 #include <klib/kprintf.h>
+#include <klib/klib.h>
+#include <klib/str.h>
 #include <mem/heap.h>
 #include <arch/x86_64/schedule/sched.h>
 
 using Elf64::Elf64_Ehdr;
 using Elf64::Elf64_Phdr;
+
+/* ============================================================================
+ * 只读 ELF 镜像缓存（启动提速分片 C）
+ * ----------------------------------------------------------------------------
+ * 桌面启动会依次加载 desktop/hw/notepad/settings/… 等进程，每个动态链接进程
+ * 都要重新从块设备读同一份 /mp/libsky.so（1,066,088 B）与 luajit.so。磁盘在
+ * TCG 下吞吐仅 ~2.4MB/s，重复读盘是单次 sys_load 的主要固定开销之一。
+ *
+ * 这里把"已经完整读出并通过结构校验"的只读镜像按路径缓存一份规范副本；
+ * 再次读到同一文件时直接从内核堆克隆出缓冲区交给调用方（调用方照旧 kfree
+ * 自己那份），不再触碰块设备。
+ *
+ * 语义约束：
+ *   - 缓存只覆盖"会话期内不被改写"的执行镜像/共享库；挂载盘在启动期为只读
+ *     数据（measure 用 -snapshot），路径 + 长度一致即视为同一版本。
+ *   - 规范副本绝不直接交出去，只交克隆，调用方 kfree 不会污染缓存。
+ *   - 自旋锁保护表项查找/插入；克隆的 memcpy 在锁外完成，临界区尽量短。
+ *   - 表项按 LRU 回收；总字节有上限，超限时不再缓存新的大镜像。
+ * ==========================================================================*/
+#define ELFIMG_CACHE_SLOTS   8
+#define ELFIMG_CACHE_MAXB    (4u * 1024u * 1024u)   /* 规范副本总字节上限 4MiB */
+#define ELFIMG_PATH_MAX      127
+
+struct elf_img_entry {
+    bool     used;
+    char     path[ELFIMG_PATH_MAX + 1];
+    uint8_t *img;
+    uint64_t len;
+    uint32_t seq;          /* 最近使用次序（LRU 回收用） */
+    uint32_t refs;         /* 正在取用规格副本的并发数；>0 时不得淘汰/释放 */
+};
+
+static elf_img_entry g_elfimg_cache[ELFIMG_CACHE_SLOTS];
+static spinlock_t   g_elfimg_cache_lock = 0;
+static uint32_t      g_elfimg_seq = 0;
+static uint64_t      g_elfimg_bytes = 0;
+
+static int kelf_read_file_uncached(const char *path, uint8_t **out_buf,
+                                   uint64_t *out_len);
 
 /* 整文件重读次数: 瞬时块设备错误由 AHCI 驱动恢复端口后即可重试成功,
    4 次足以覆盖"连续两次撞上同一个坏时刻"的概率, 又不至于在硬盘真坏时
@@ -138,7 +179,145 @@ int kelf_validate_image(const char *tag, const uint8_t *buf, uint64_t len) {
     return 0;
 }
 
+/* 缓存命中：找到表项后在锁外克隆。refcount 保证克隆期间规格副本不会被淘汰释放：
+   lookup 命中先在锁内 refs++ 并取出 img/len，解锁后再 kmalloc+memcpy 克隆，
+   克隆结束回锁内 refs--；install 的 LRU 淘汰只挑 refs==0 的表项。 */
+static int elfimg_cache_lookup(const char *path, uint8_t **out_buf,
+                               uint64_t *out_len) {
+    *out_buf = nullptr; *out_len = 0;
+    if (!path || !path[0]) return -ENOENT;
+
+    uint64_t fl = spin_lock_irqsave(&g_elfimg_cache_lock);
+    elf_img_entry *hit = nullptr;
+    for (int i = 0; i < ELFIMG_CACHE_SLOTS; i++) {
+        if (g_elfimg_cache[i].used &&
+            strcmp(g_elfimg_cache[i].path, path) == 0) { hit = &g_elfimg_cache[i]; break; }
+    }
+    if (!hit) { spin_unlock_irqrestore(&g_elfimg_cache_lock, fl); return -ENOENT; }
+
+    uint8_t *img = hit->img;
+    uint64_t len = hit->len;
+    hit->seq = ++g_elfimg_seq;
+    hit->refs++;
+    spin_unlock_irqrestore(&g_elfimg_cache_lock, fl);
+
+    uint8_t *clone = (uint8_t*)kmalloc(len ? len : 1);
+    if (!clone) {
+        uint64_t f2 = spin_lock_irqsave(&g_elfimg_cache_lock);
+        hit->refs--;
+        spin_unlock_irqrestore(&g_elfimg_cache_lock, f2);
+        return -ENOMEM;
+    }
+    __memcpy(clone, img, len);
+
+    uint64_t f2 = spin_lock_irqsave(&g_elfimg_cache_lock);
+    hit->refs--;
+    spin_unlock_irqrestore(&g_elfimg_cache_lock, f2);
+
+    *out_buf = clone; *out_len = len;
+    return 0;
+}
+
+/* 把一份已校验的只读镜像装入缓存。调用方交出的缓冲区不在此缓存内，这里另存
+ * 一份规范副本。空间不足/超限/表项忙（refs>0）则跳过缓存，不影响本次调用。 */
+static void elfimg_cache_install(const char *path, const uint8_t *img,
+                                 uint64_t len) {
+    if (!path || !img || len == 0) return;
+    if (len > ELFIMG_CACHE_MAXB) return;                 /* 过大的镜像不进缓存 */
+    if (strlen(path) > ELFIMG_PATH_MAX) return;
+
+    uint64_t fl = spin_lock_irqsave(&g_elfimg_cache_lock);
+
+    /* 已存在同路径表项：刷新内容。refs>0 表示有并发线程正在克隆旧规格副本，
+       不能释放旧 img；本次跳过刷新，旧副本继续有效。 */
+    for (int i = 0; i < ELFIMG_CACHE_SLOTS; i++) {
+        elf_img_entry *e = &g_elfimg_cache[i];
+        if (e->used && strcmp(e->path, path) == 0) {
+            if (e->refs > 0) {
+                spin_unlock_irqrestore(&g_elfimg_cache_lock, fl);
+                return;
+            }
+            uint8_t *copy = (uint8_t*)kmalloc(len);
+            if (!copy) { spin_unlock_irqrestore(&g_elfimg_cache_lock, fl); return; }
+            __memcpy(copy, img, len);
+            g_elfimg_bytes -= e->len;
+            kfree(e->img);
+            e->img = copy; e->len = len; e->seq = ++g_elfimg_seq;
+            g_elfimg_bytes += len;
+            spin_unlock_irqrestore(&g_elfimg_cache_lock, fl);
+            return;
+        }
+    }
+
+    /* 找空表项；没有则回收 LRU（seq 最小且 refs==0 的表项）。 */
+    int slot = -1;
+    for (int i = 0; i < ELFIMG_CACHE_SLOTS; i++)
+        if (!g_elfimg_cache[i].used) { slot = i; break; }
+    if (slot < 0) {
+        for (int i = 0; i < ELFIMG_CACHE_SLOTS; i++) {
+            if (g_elfimg_cache[i].refs > 0) continue;   /* 忙表项不得淘汰 */
+            if (slot < 0 || g_elfimg_cache[i].seq < g_elfimg_cache[slot].seq)
+                slot = i;
+        }
+    }
+    if (slot < 0) {
+        /* 全部表项都被并发取用，本轮不入缓存。 */
+        spin_unlock_irqrestore(&g_elfimg_cache_lock, fl);
+        return;
+    }
+
+    /* 容量上限：若回收后仍超限，放弃本次缓存。 */
+    uint64_t old_len = g_elfimg_cache[slot].used ? g_elfimg_cache[slot].len : 0;
+    uint64_t new_bytes = g_elfimg_bytes - old_len + len;
+    if (new_bytes > ELFIMG_CACHE_MAXB) {
+        spin_unlock_irqrestore(&g_elfimg_cache_lock, fl);
+        return;
+    }
+
+    uint8_t *copy = (uint8_t*)kmalloc(len);
+    if (!copy) { spin_unlock_irqrestore(&g_elfimg_cache_lock, fl); return; }
+    __memcpy(copy, img, len);
+
+    if (g_elfimg_cache[slot].used) {
+        g_elfimg_bytes -= g_elfimg_cache[slot].len;
+        kfree(g_elfimg_cache[slot].img);
+    }
+    g_elfimg_cache[slot].used = true;
+    g_elfimg_cache[slot].img = copy;
+    g_elfimg_cache[slot].len = len;
+    g_elfimg_cache[slot].refs = 0;
+    g_elfimg_cache[slot].seq = ++g_elfimg_seq;
+    g_elfimg_bytes += len;
+    strcpy(g_elfimg_cache[slot].path, path);
+    spin_unlock_irqrestore(&g_elfimg_cache_lock, fl);
+}
+
 int kelf_read_file(const char *path, uint8_t **out_buf, uint64_t *out_len) {
+    if (!path || !out_buf || !out_len)
+        return -EINVAL;
+    *out_buf = nullptr;
+    *out_len = 0;
+
+    /* 镜像缓存开关: 1 = 启用只读镜像缓存; 0 = 旁路走原始读盘路径。
+       缓存键为路径 + 规范副本长度, 假定会话期内执行镜像/共享库为只读启动盘
+       内容 (measure/桌面均走 -snapshot 只读挂载)；若运行期存在改写同一镜像路径
+       的安装器/写盘流程, 必须先失效对应表项, 不能在可变盘上依赖本缓存。 */
+    #define ELFIMG_CACHE_ENABLED 1
+
+    #if ELFIMG_CACHE_ENABLED
+    /* 命中只读缓存：直接克隆返回，不再触碰块设备。 */
+    int hit = elfimg_cache_lookup(path, out_buf, out_len);
+    if (hit == 0) return 0;
+    #endif
+
+    int rc = kelf_read_file_uncached(path, out_buf, out_len);
+    #if ELFIMG_CACHE_ENABLED
+    if (rc == 0) elfimg_cache_install(path, *out_buf, *out_len);
+    #endif
+    return rc;
+}
+
+static int kelf_read_file_uncached(const char *path, uint8_t **out_buf, uint64_t *out_len) {
     if (!path || !out_buf || !out_len)
         return -EINVAL;
     *out_buf = nullptr;

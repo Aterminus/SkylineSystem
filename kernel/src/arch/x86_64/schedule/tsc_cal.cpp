@@ -41,11 +41,13 @@ void sched_calibrate_tsc(void) {
     t0 = HPET::GetTimeNS();
     uint64_t c0 = tsc_now();
     uint64_t guard = 0;
-    while (HPET::GetTimeNS() - t0 < 100000000ULL && guard < 2000000000ULL) guard++;
+    /* 窗口由 100ms 缩到 10ms: 2.6GHz TSC 下 10ms 仍有 ~26M cycles,
+       cycles/ms 比值精度远高于定时需求; 启动关键路径上省下约 90ms 忙等。 */
+    while (HPET::GetTimeNS() - t0 < 10000000ULL && guard < 2000000000ULL) guard++;
     uint64_t c1 = tsc_now();
     uint64_t ns = HPET::GetTimeNS() - t0;
 
-    if (ns >= 50000000ULL)                      /* ≥50ms 有效窗口才采信 */
+    if (ns >= 3000000ULL)                       /* ≥3ms 有效窗口才采信 */
         g_tsc_per_ms = (c1 - c0) * 1000000ULL / ns;
 
     /* 合理性校验: HPET 的 counter_clk_period 若解析异常会算出荒谬频率, 而
@@ -65,7 +67,7 @@ void sched_calibrate_tsc(void) {
         kinfoln("tsc: calibrated %llu cycles/ms (HPET window %lluns)",
                 g_tsc_per_ms, ns);
     } else {
-        kerrorln("tsc: calibration FAILED (HPET window only %lluns < 50ms) - "
+        kerrorln("tsc: calibration FAILED (HPET window only %lluns < 3ms) - "
                  "deadline fallbacks degraded to spin limits", ns);
     }
 }

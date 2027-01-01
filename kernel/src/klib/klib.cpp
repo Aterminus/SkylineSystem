@@ -105,6 +105,19 @@ static inline void klib_note_lock_acquired(uint64_t) {}
 static inline void klib_note_lock_released(void) {}
 #endif
 
+/* trylock 成功路径的持锁记录: sched.h 的 spin_trylock_* 是内联 CAS, 不走
+   spinlock_lock, 此前既不写 stallwatch 持锁栈也不增 held_lock_depth —— 看门狗
+   解析持有者时会报"untracked", 持锁深度也偏低。调度器两个 trylock 成功分支
+   调用本函数补齐记录; 解锁仍走 spinlock_unlock, 与正常取锁路径对称。 */
+extern "C" void spinlock_note_trylock_acquired(int32_t* l) {
+    if (!l) return;
+    uint64_t site = (uint64_t)__builtin_return_address(0);
+    stall_note_lock_acquired((uint64_t)l, site);
+#ifdef __x86_64__
+    klib_note_lock_acquired(site);
+#endif
+}
+
 extern "C" void spinlock_lock(spinlock_t* l) {
     /* 停滞诊断: 记录待锁现场 (锁地址 + 加锁点)。只有两条 store, 热路径可接受;
        CPU 停在这把锁上时, 看门狗 (stallwatch.cpp) 会把它打出来。 */

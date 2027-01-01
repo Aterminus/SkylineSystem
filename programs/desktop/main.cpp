@@ -299,13 +299,19 @@ static uint32_t*  g_startSurf    = nullptr;
  * 全屏 ARGB overlay（机制同登录门禁 / 开始菜单）：打开时枚举 Console + 全部
  * WmClient（含最小化），网格卡片带内容缩略图；点卡片聚焦置顶并关闭鸟瞰图，
  * 卡片关闭按钮走现有 wm_client_close / Console 关闭路径，鸟瞰图保持打开并
- * 随窗口集合变化实时重排。快捷键 Ctrl+Alt+Tab（见 sky_taskview.h 说明）。 */
+ * 随窗口集合变化实时重排。
+ *
+ * 开合有两种态：g_tvPinned=true 为固定态（点击按钮 / Ctrl+Alt+Tab 打开），
+ * 指针移开不自动收起；false 为 hover 临时态（光标悬停任务栏按钮自动打开），
+ * 离开按钮且不在卡片 / 关闭按钮上时自动收起。快捷键 Ctrl+Alt+Tab（见
+ * sky_taskview.h 说明）。 */
 struct TvEntry {
     bool         is_console;
     WmClient*    client;        /* nullptr = Console 主窗口 */
     const char*  title;
 };
 static bool        g_tvOpen       = false;
+static bool        g_tvPinned     = false;   /* true=点击/快捷键固定；false=hover 临时态 */
 static bool        g_tvPressClose = false;
 static int         g_tvHover      = -1;
 static int         g_tvPressIdx   = -1;
@@ -2392,6 +2398,24 @@ int main(){
         consoleLayer = comp.RegisterWindowAuto(&consoleWin);
     }
 
+    /* 首屏就绪打点: wallpaper + 外壳 + Console 挂上即视为就绪, 主循环首帧前
+       立即打印, 主线程在 ready 之前不再做任何等待 worker / tsc 标定之外的长阻塞。
+       下面的 Notepad / Settings / linuxgui demo / X11/Wayland 协议栈都不是首屏
+       必需, 全部排入后台线程, 主线程不等; 完成窗口由主循环 poll 挂窗, marker
+       照常补发 (wm_client_poll_spawns / linuxgui_poll_deferred)。 */
+    const uint64_t tsc_per_ms = probe_tsc_per_ms();
+    {
+        char pm[160];
+        int pn = snprintf(pm, sizeof(pm),
+            "[perf] desktop ready in %llums (fb %llux%llu, barH=%llu)\n",
+            (unsigned long long)((rdtsc64() - boot_t0) / tsc_per_ms),
+            (unsigned long long)scrW, (unsigned long long)scrH,
+            (unsigned long long)barH);
+        if (pn > 0) syscall(SYS_DBGSOUT, (uint64_t)pm, (uint64_t)pn, 0, 0, 0, 0);
+    }
+
+    wm_client_enable_async_spawn();
+
     /* ---- generic windowed clients ---------------------------------------
        Notepad is down to spawn PARAMETERS now: title, body size, paper
        colour, stacking offset. Caption drag / close / click-to-front /
@@ -2420,21 +2444,19 @@ int main(){
        Installer"，用户按 I（或 Ctrl+Alt+I）再拉起它。这样安装写盘发生在桌面
        完成启动之后，避免与启动期大量并发 FS 读（字体/程序加载）
        叠在一起；安装完成后 Settings 重新读 index。
-       Settings: 自动拉起并置顶（桌面设置 + .lua 加载界面）。低内存下优先保证
-       桌面应用常驻。 */
+       Settings: 自动拉起（桌面设置 + .lua 加载界面），异步排队, 不阻塞首屏。
+       低内存下优先保证桌面应用常驻。 */
     WmClient* bootSettingsClient = nullptr;
     if (!lowMemMode) {
         bootSettingsClient =
             wm_client_spawn(comp, &fb, "/mp/settings.elf", "Settings",
                             620u, 360u, 0xFF121218u, 40u, 40u);
-        /* Linux GUI 演示：开机自动拉起一次（syscall 402 tool_id=1）。窗口要等
-         * SSFL 桥 ENUM 上报后才由 linuxgui_tick 挂载；此处只负责启动进程。
-         * 便于 QEMU 冒烟自动化：串口关键字 "[linuxgui] demo launched"。 */
-        linuxgui_start_demo();
-        /* 演示之后自动拉起 X11 / Wayland 两套协议栈（tool 2/3 服务端，4/5
-         * 客户端）；串口打点 "[linuxgui] x11 stack launched" 与
-         * "[linuxgui] wayland stack launched"。 */
-        linuxgui_start_protocol_stacks();
+        /* Linux GUI 演示 + X11/Wayland 两套协议栈: 排入后台线程池并发启动
+         * (syscall 402 tool 1/2/3/4/5); 窗口等 SSFL 桥 ENUM 上报后由
+         * linuxgui_tick 挂载, 启动打点由 linuxgui_poll_deferred 补发。
+         * 便于 QEMU 冒烟自动化: 串口关键字 "[linuxgui] demo launched" /
+         * "[linuxgui] x11 stack launched" / "[linuxgui] wayland stack launched"。 */
+        linuxgui_queue_boot_stack();
     } else {
         char dm[112];
         int dn = snprintf(dm, sizeof(dm),
@@ -2486,10 +2508,9 @@ int main(){
     const int32_t rzCapRows = (int32_t)scrH + 2 * M;
     uint32_t* rzSurf = nullptr;
 
-    for (int warm = 0; warm < 8; warm++) {
-        comp.Compose();
-        sys_yield();
-    }
+    /* 首帧前只补一帧: StartWorkers 已等 worker ack, 不需要 8 次空转 compose 把
+       主线程堵在 ready 之前。 */
+    comp.Compose();
 
     MouseInit();
 
@@ -2504,7 +2525,6 @@ int main(){
     g_wmKbd = wmKbd;
     g_wmKbdSlot = wmKbdSlot;
 
-    const uint64_t tsc_per_ms = probe_tsc_per_ms();
     g_cursor_tsc_per_ms = tsc_per_ms;   /* 光标线程的 2 ms 节拍基准 */
     const uint64_t move_gap   = 8u   * tsc_per_ms;   /* pointer overlay ~120Hz */
     const uint64_t scene_gap  = 33u  * tsc_per_ms;   /* recompose scene ~30Hz */
@@ -2514,16 +2534,6 @@ int main(){
     (void)move_gap;   /* 保留的调参常量: 光标/空闲节流已由 CursorThread 接管 */
     (void)idle_gap;
 
-    /* 进桌面耗时 (main 入口 -> 主循环就绪): 把"卡"的入口段单独量化 */
-    {
-        char pm[160];
-        int pn = snprintf(pm, sizeof(pm),
-                          "[perf] desktop ready in %llums (fb %llux%llu, barH=%llu)\n",
-                          (unsigned long long)((rdtsc64() - boot_t0) / tsc_per_ms),
-                          (unsigned long long)scrW, (unsigned long long)scrH,
-                          (unsigned long long)barH);
-        if (pn > 0) syscall(SYS_DBGSOUT, (uint64_t)pm, (uint64_t)pn, 0, 0, 0, 0);
-    }
     /* 桌面就绪: 清掉启动期长关中断对 tick-gap 统计的污染；光标慢事件
      * 也从此开始计数，只看稳定期尾延迟。 */
     syscall(32, 22, 0, 0, 0, 0, 0);
@@ -2948,7 +2958,7 @@ int main(){
             TTF_DrawText(&fb, f, W / 2 - 60, H / 2, "无打开的窗口", DIM);
     };
 
-    auto tv_open = [&]() {
+    auto tv_open = [&](const char* reason) {
         if (g_tvOpen) return;
         if (g_startOpen) start_menu_close();   /* 与开始菜单互斥 */
         if (!g_tvSurf)
@@ -2956,6 +2966,7 @@ int main(){
         if (!g_tvSurf) return;
         tv_enumerate();
         g_tvOpen = true;
+        g_tvPinned = false;
         g_tvHover = -1; g_tvPressIdx = -1; g_tvPressClose = false;
         tv_paint();
         g_tvWin.PosX = 0; g_tvWin.PosY = 0;
@@ -2973,7 +2984,8 @@ int main(){
                 : g_tvEntries[i].client->place.client_pid;
         comp.ForceFullCompose();
         char m[96];
-        int n = snprintf(m, sizeof(m), "[taskview] open n=%d\n", g_tvCount);
+        int n = snprintf(m, sizeof(m), "[taskview] open reason=%s n=%d\n",
+                         reason ? reason : "unknown", g_tvCount);
         if (n > 0)
             syscall(SYS_DBGSOUT, (uint64_t)m, (uint64_t)n, 0, 0, 0, 0);
     };
@@ -2981,6 +2993,7 @@ int main(){
     auto tv_close = [&](const char* reason) {
         if (!g_tvOpen) return;
         g_tvOpen = false;
+        g_tvPinned = false;
         g_tvHover = -1; g_tvPressIdx = -1; g_tvPressClose = false;
         if (g_tvLayer) {
             comp.UnregisterWindow(&g_tvWin);   /* auto layer 随之退役 */
@@ -3006,7 +3019,26 @@ int main(){
 
     auto tv_toggle = [&]() {
         if (g_tvOpen) tv_close("toggle");
-        else          tv_open();
+        else          { tv_open("toggle"); g_tvPinned = true; }
+    };
+
+    /* Task View 按钮点击收尾：关闭 -> 固定打开；hover 临时态 -> 转固定；
+       固定态 -> 关闭。与快捷键 tv_toggle 分开：点击的固定/松开语义独立成条。 */
+    auto tv_button_click = [&]() {
+        if (!g_tvOpen) {
+            tv_open("click");
+            g_tvPinned = true;
+            return;
+        }
+        if (g_tvPinned) {
+            tv_close("click");
+        } else {
+            g_tvPinned = true;
+            char pm[96];
+            int pn = snprintf(pm, sizeof(pm), "[taskview] pin reason=click\n");
+            if (pn > 0)
+                syscall(SYS_DBGSOUT, (uint64_t)pm, (uint64_t)pn, 0, 0, 0, 0);
+        }
     };
 
     /* 鸟瞰图打开期间的键盘路由：Esc 关闭；其它键吞掉，不透传给底层窗口。
@@ -3255,9 +3287,9 @@ int main(){
     }
     wm_refocus();
 
-    /* 稳态主循环开始: 运行期拉起应用的 sys_load 改为后台线程异步预加载
-       (见 wm_client.cpp / loader.cpp), 主循环不再被 1~2.4s 的同步加载卡住。
-       启动期的 Notepad/Settings 仍走同步路径 (在循环之前已建好)。 */
+    /* 异步 spawn 通道在 Console 挂上后已提前开启 (见上方); 这里重复调用是
+       幂等 no-op, 保证运行期快捷键拉起的应用同样走后台线程预加载, 主循环不被
+       1~2.4s 的同步加载卡住。 */
     wm_client_enable_async_spawn();
 
     for(;;){
@@ -3679,6 +3711,32 @@ int main(){
             }
         }
 
+        /* ---- Task View hover 行为（每轮都跑，不进 30Hz 重活限速）----------
+           未按键进入任务栏按钮命中区：无更高优先级模态（对话框 / 开始菜单）时
+           临时打开鸟瞰图（hover 态，未固定）；hover 临时态下指针离开按钮且不在
+           任何卡片 / 卡片关闭按钮上时自动收起；固定态（点击 / 快捷键）不受移开
+           影响。卡片 hover 高亮也在这里路由（旧实现错嵌在对话框块内，g_dlg 未开
+           时不会执行）。 */
+        if (ml == 0) {
+            const bool tvBtn = tv_btn_hit(mx, my, scrH, (uint32_t)barH);
+            if (!g_tvOpen && !g_dlg.open && !g_startOpen && tvBtn) {
+                tv_open("hover");
+                g_tvPinned = false;
+            } else if (g_tvOpen && !g_tvPinned) {
+                bool keep = tvBtn;
+                if (!keep) {
+                    for (int i = 0; i < g_tvCount && !keep; i++) {
+                        if (tv_card_hit(&g_tvCards[i], mx, my) ||
+                            tv_close_hit(&g_tvCards[i], mx, my))
+                            keep = true;
+                    }
+                }
+                if (!keep) tv_close("leave");
+            }
+            if (g_tvOpen)
+                tv_hover(mx, my);
+        }
+
         /* 光标由 CursorThreadEntry 独立线程贴图 (见上面的说明), 主线程不再做,
            这样即使本轮重活跑了几十毫秒, 指针也是跟手的。
            重活限速放在鼠标投递**之后**: 输入事件已经先被采走, 不会被合并。 */
@@ -3737,9 +3795,6 @@ int main(){
                 softDirty = true;
                 markSoftRect(g_dlg.win);
             }
-            /* 任务视图卡片 hover 高亮（只改视觉态，与选中/点击分离）。 */
-            if (g_tvOpen && ml == 0)
-                tv_hover(mx, my);
         }
 
 
@@ -3800,7 +3855,7 @@ int main(){
             if (g_tvOpen) {
                 /* 任务视图模态：点击全部交给 TV，不穿透到任务栏/窗口/客户端。 */
                 if (tv_btn_hit(mx, my, scrH, (uint32_t)barH)) {
-                    pressHit = 12;                  /* release 时 toggle */
+                    pressHit = 12;                  /* release 时 click 固定/松开 */
                 } else {
                     tv_press(mx, my);
                     pressHit = 13;
@@ -3874,7 +3929,7 @@ int main(){
                 pressHit = 10;                   /* release 时 toggle */
                 startClaim = true;
             } else if (tv_btn_hit(mx, my, scrH, (uint32_t)barH)) {
-                pressHit = 12;                   /* release 时 toggle TV */
+                pressHit = 12;                   /* release 时 click TV（固定/松开） */
                 startClaim = true;
             } else if (g_startOpen) {
                 int32_t sx = 0, sy = 0;
@@ -4393,7 +4448,7 @@ int main(){
                     start_menu_toggle();
                     wmDirty = true;
                 } else if (pressHit == 12) {                 /* Task View button */
-                    tv_toggle();
+                    tv_button_click();
                     wmDirty = true;
                 } else if (pressHit == 9) {                  /* Start menu item  */
                     start_menu_activate(g_startPressIdx);
@@ -4698,6 +4753,8 @@ int main(){
 
         /* Linux GUI 适配器：ENUM 新窗口 / 挂载 / 脏带镜像 / 损伤带并入。 */
         linuxgui_tick(comp, &fb, &wmDirty, &dmg_y0, &dmg_y1);
+        /* 启动期延后拉起的 linuxgui 任务: 完成后补发 demo/stack 串口打点。 */
+        linuxgui_poll_deferred();
 
         /* 任务视图：窗口集合增删时重枚举重排（仅变化时打 layout 日志）。 */
         tv_poll();

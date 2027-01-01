@@ -86,15 +86,29 @@ int32_t sprintf_(char* buffer, const char* format, ...);
    kinfoln("[sched] wakeup preempt ...")` 每次唤醒抢占都吐一个 '\n',
    桌面起来后几十秒就把串口刷出几千行空行 (同时反复抢 ptf_lock)。
    统一包进 do { } while (0): 展开后仍是一条语句, 语义与直觉一致。 */
-#define kpokln(...)   do { printf_("[\033[38;2;0;255;0m OK \033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
-#define kinfoln(...)  do { printf_("[\033[38;2;0;255;255mINFO\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
-#define kwarnln(...)  do { printf_("[\033[38;2;255;255;0mWARN\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
-#define kerrorln(...) do { printf_("[\033[38;2;255;0;0mKERR\033[0m] " __VA_ARGS__); printf_("\n"); } while (0)
+/* 日志行必须是**单次格式化 + 单次 flush**: 原来 ln 宏拆成两条 printf_
+   (正文一条、"\n" 一条), 两条各抢一次串口令牌, 并行 init / 并发 spawn 下
+   两个 CPU 的行会交错插断 (基线实测 "[fc-nn] cls_bytes(K):[fc-nn] ..."
+   互相切断)。改成命名 fmt 形参、把 "\n" 拼进格式串后, 整行在一次
+   ptf_flush 内持令牌写完, 门禁标记不会被拆行。 */
+#define kpokln(fmt, ...)   do { printf_("[\033[38;2;0;255;0m OK \033[0m] " fmt "\n", ##__VA_ARGS__); } while (0)
+#define kinfoln(fmt, ...)  do { printf_("[\033[38;2;0;255;255mINFO\033[0m] " fmt "\n", ##__VA_ARGS__); } while (0)
+#define kwarnln(fmt, ...)  do { printf_("[\033[38;2;255;255;0mWARN\033[0m] " fmt "\n", ##__VA_ARGS__); } while (0)
+#define kerrorln(fmt, ...) do { printf_("[\033[38;2;255;0;0mKERR\033[0m] " fmt "\n", ##__VA_ARGS__); } while (0)
 
 #define kpok(...) printf_("[\033[38;2;0;255;0m OK \033[0m] " __VA_ARGS__)
 #define kinfo(...) printf_("[\033[38;2;0;255;255mINFO\033[0m] " __VA_ARGS__)
 #define kwarn(...) printf_("[\033[38;2;255;255;0mWARN\033[0m] " __VA_ARGS__)
 #define kerror(...) printf_("[\033[38;2;255;0;0mKERR\033[0m] " __VA_ARGS__)
+
+/* ---- 启动安静模式 (boot quiet) -----------------------------------------
+ * 内核早期 / 并行加载阶段抑制 INFO 与周期遥测刷屏; 门禁标记、[ OK ]、
+ * [KERR]、[WARN] 与致命诊断一律保留。状态定义于 kprintf.cpp, 默认开启
+ * (安静); klog_set_quiet(0) 由后续阶段/模块放开。宿主测试桩在
+ * kernel_shim.cpp 提供同名桩定义。 */
+extern volatile int g_log_boot_quiet;
+void klog_set_quiet(int quiet);
+int  klog_quiet_active(void);
 
 
 #ifdef _SYS_DEBUG_OUT

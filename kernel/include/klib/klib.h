@@ -55,6 +55,8 @@ void *__memcpy(void * d, const void * s, uint64_t n);  /* 标准序, 新代码�
 /* 修复: C 编译单元(art.c 等)也需调用自旋锁 → 统一 C 链接 */
 void spinlock_lock(int32_t* l);
 void spinlock_unlock(int32_t* l);
+/* trylock 成功后补齐持锁记录 (诊断用, 见 klib.cpp 说明) */
+void spinlock_note_trylock_acquired(int32_t* l);
 /* 整机致命错误标志 (hcf 置位)。置位后任何核在**等锁**时立即就地停摆:
    持锁者多半就是停机的那颗核, 继续等只会把"一个 CPU panic"变成
    "整机假死 + 看门狗刷屏"。0 = 正常。 */

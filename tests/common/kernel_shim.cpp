@@ -170,4 +170,9 @@ extern "C" void __asan_unpoison_memory_region(const volatile void *, size_t) {}
 // klib.h 里声明但宿主无实现的其余符号
 volatile uint64_t hhdm_offset = 0;
 volatile uint64_t RSDP_ADDR = 0;
+
+/* 启动安静模式状态 (kprintf.h 声明): 宿主测试默认非安静, 保留全部日志。 */
+volatile int g_log_boot_quiet = 0;
+extern "C" void klog_set_quiet(int quiet) { g_log_boot_quiet = quiet ? 1 : 0; }
+extern "C" int  klog_quiet_active(void) { return g_log_boot_quiet != 0; }
 uint32_t MaxXsaveSize = 0;

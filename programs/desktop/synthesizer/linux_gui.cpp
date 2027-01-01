@@ -13,6 +13,7 @@
 #include <graphic/kbdshare.h>
 #include "sky_style.h"
 #include <syscall.h>
+#include <syscalln.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -92,6 +93,128 @@ void linuxgui_start_protocol_stacks(void) {
                  (long long)x11_server, (long long)x11_demo);
     linuxgui_log("[linuxgui] wayland stack launched server_pid=%lld demo_pid=%lld\n",
                  (long long)wl_server, (long long)wl_demo);
+}
+
+/* ---- 启动期延后拉起 (boot deferral) ------------------------------------
+ * 开机首屏只需要 wallpaper + 外壳 + Console; linuxgui demo 与 X11/Wayland
+ * 协议栈的 402 启动 syscall 放到后台线程池并发发起, 主线程不等待; 完成后由
+ * linuxgui_poll_deferred() 在主循环里补发既有串口打点 (marker 与同步路径一致,
+ * 顺序保持: demo launched -> x11 stack -> wayland stack)。 */
+enum {
+    DLT_DEMO     = LINUXGUI_TOOL_ID,
+    DLT_X11_SRV  = LINUXGUI_TOOL_X11_SERVER,
+    DLT_WL_SRV   = LINUXGUI_TOOL_WL_SERVER,
+    DLT_X11_DEMO = LINUXGUI_TOOL_X11_DEMO,
+    DLT_WL_DEMO  = LINUXGUI_TOOL_WL_DEMO,
+};
+struct DeferredTool {
+    volatile uint8_t used;
+    volatile uint8_t state;   /* 1=queued 3=running 2=done */
+    volatile int64_t pid;
+    uint32_t tool;
+};
+#define DL_MAX 5
+/* 402 启动通道经 SSFL eco=1: 该链路对并发重入的安全性未核实, 单 worker 串行
+ * 发起 (仍在后台线程, 主线程不阻塞), 避免多线程同时打 402 触发共享状态竞争。 */
+#define DL_POOL 1
+static DeferredTool g_deferred[DL_MAX];
+static volatile uint32_t g_dl_workers = 0;
+static volatile uint8_t g_dl_demo_logged = 0;
+static volatile uint8_t g_dl_stack_logged = 0;
+
+static void DeferredToolThread(void) {
+    linuxgui_log("[linuxgui] deferred worker up cpu=3 prio=15\n");
+    for (;;) {
+        int slot = -1;
+        for (int i = 0; i < DL_MAX; i++) {
+            if (!g_deferred[i].used) continue;
+            uint8_t st = __atomic_load_n(&g_deferred[i].state, __ATOMIC_ACQUIRE);
+            if (st != 1u) continue;
+            /* CAS 1->3 认领: 只有一个 worker 抢到该槽 */
+            if (__atomic_compare_exchange_n(&g_deferred[i].state, &st, 3u, 1,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            syscall(SYSCALL_SLEEP_MS, 20, 0, 0, 0, 0, 0);
+            continue;
+        }
+        g_deferred[slot].pid = start_tool(g_deferred[slot].tool);
+        __atomic_store_n(&g_deferred[slot].state, 2u, __ATOMIC_RELEASE);
+    }
+}
+
+static void deferred_ensure_pool(void) {
+    if (g_dl_workers > 0) return;
+    for (int t = 0; t < DL_POOL; t++) {
+        /* 后台线程钉 CPU3、最低优先级 15, 不占主线程/光标核。 */
+        const long rc = (long)syscall(SYSCALL_THREAD_LAUNCH,
+                    (uint64_t)DeferredToolThread, 3u, 15u, 0, 0, 0);
+        if (rc < 0) {
+            linuxgui_log("[linuxgui] deferred worker %d launch rc=%ld\n", t, rc);
+            break;
+        }
+        __atomic_add_fetch(&g_dl_workers, 1u, __ATOMIC_ACQ_REL);
+    }
+}
+
+void linuxgui_queue_boot_stack(void) {
+    deferred_ensure_pool();
+    /* 线程池没起来 (内核线程 launch 失败) 时退回同步串行拉起, 保证启动应用
+       不丢; 否则并发请求会无人执行。 */
+    if (g_dl_workers == 0) {
+        linuxgui_start_demo();
+        linuxgui_start_protocol_stacks();
+        return;
+    }
+    static const uint32_t bootTools[DL_MAX] = {
+        DLT_DEMO, DLT_X11_SRV, DLT_WL_SRV, DLT_X11_DEMO, DLT_WL_DEMO
+    };
+    for (int i = 0; i < DL_MAX; i++) {
+        DeferredTool& d = g_deferred[i];
+        d.tool = bootTools[i];
+        d.pid = 0;
+        d.used = 1;
+        __atomic_store_n(&d.state, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+void linuxgui_poll_deferred(void) {
+    if (!g_deferred[0].used) return;
+    /* demo 完成 -> 补发 demo launched / launch rc 打点 */
+    if (!g_dl_demo_logged &&
+        __atomic_load_n(&g_deferred[0].state, __ATOMIC_ACQUIRE) == 2u) {
+        int64_t pid = g_deferred[0].pid;
+        if (pid < 0)
+            linuxgui_log("[linuxgui] demo launch rc=%lld\n", (long long)pid);
+        else
+            linuxgui_log("[linuxgui] demo launched pid=%llu\n",
+                         (unsigned long long)pid);
+        g_dl_demo_logged = 1;
+    }
+    /* 四件协议栈工具全部完成 -> 补发两条 stack launched 打点 */
+    if (!g_dl_stack_logged) {
+        int done = 1;
+        for (int i = 1; i < DL_MAX; i++) {
+            if (!g_deferred[i].used ||
+                __atomic_load_n(&g_deferred[i].state, __ATOMIC_ACQUIRE) != 2u) {
+                done = 0; break;
+            }
+        }
+        if (done) {
+            int64_t x11srv  = g_deferred[1].pid;
+            int64_t wlsrv   = g_deferred[2].pid;
+            int64_t x11demo = g_deferred[3].pid;
+            int64_t wldemo  = g_deferred[4].pid;
+            linuxgui_log("[linuxgui] x11 stack launched server_pid=%lld demo_pid=%lld\n",
+                         (long long)x11srv, (long long)x11demo);
+            linuxgui_log("[linuxgui] wayland stack launched server_pid=%lld demo_pid=%lld\n",
+                         (long long)wlsrv, (long long)wldemo);
+            g_dl_stack_logged = 1;
+        }
+    }
 }
 
 /* KBD_* 键码 -> skygui 特殊键码；可打印 ASCII 原样透传。 */

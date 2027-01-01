@@ -678,6 +678,8 @@ namespace Schedule {
                         asm volatile("pause");
                     }
                     if (unlikely(retries >= 100)) continue;
+                    /* trylock 成功: 补齐持锁记录 (诊断), 解锁仍走 spin_unlock */
+                    spinlock_note_trylock_acquired(&victim->sched_lock);
 
                     if (victim->thread_count <= 1) {
                         spin_unlock_irqrestore(&victim->sched_lock, rflags1);
@@ -797,6 +799,8 @@ namespace Schedule {
                 spin_unlock_irqrestore(&lock_a->sched_lock, rflags);
                 return;
             }
+            /* trylock 成功: 补齐持锁记录 (诊断), 解锁仍走 spin_unlock */
+            spinlock_note_trylock_acquired(&lock_b->sched_lock);
 
             thread_t * const my_curr = cpu->current_thread;
             thread_t * const my_idle = cpu->idle_thread;

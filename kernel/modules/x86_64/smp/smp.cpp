@@ -12,6 +12,7 @@
 #include <arch/x86_64/schedule/sched.h>
 #include <arch/x86_64/cpu.h>
 #include <arch/x86_64/lapic/lapic.h>
+#include <arch/x86_64/smp/mp_mailbox.h>
 #include <mem/pmm.h>
 #include <klib/errno.h>
 
@@ -91,7 +92,10 @@ void smp_cpu_init(struct skyboot_mp_info *mp_info) {
     
     GDT::Init(logical_id);
     idt_reinit(logical_id);
-    
+    /* AP 邮箱 worker：本核 IDT 装配完成后挂上 MP_MBOX_VEC handler，
+     * 供启动期 kmod 两段式并行把只读/纯计算工作项投到 AP 上执行。 */
+    mp_mbox_setup_cpu(logical_id);
+
     
 
     spinlock_lock(&smp_lock);
@@ -188,9 +192,11 @@ void smp_init() {
     bsp_cpu->thread_count = 0;
     bsp_cpu->sched_lock = 0;
     bsp_cpu->has_runnable_thread = false;
-    smp_cpu_list[0] = bsp_cpu;                         
-    smp_bsp_cpu = 0;                               
-    
+    smp_cpu_list[0] = bsp_cpu;
+    smp_bsp_cpu = 0;
+    /* 初始化 BSP 邮箱批次状态并在 BSP IDT 上装配 MP_MBOX_VEC handler。 */
+    mp_mbox_init();
+
     smp_setup_thread_queue(bsp_cpu);
     smp_setup_kstack(bsp_cpu);
     EnableFSGSBASE(bsp_cpu);

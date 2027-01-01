@@ -68,6 +68,35 @@ static inline bool looks_like_kernel_text(uint64_t v) {
     return v >= 0xFFFFFFFF80000000ULL && v < 0xFFFFFFFFC0000000ULL;
 }
 
+/* ---- 长持锁一次性告警 (解锁时刻) -----------------------------------------
+   与看门狗"必须有别的核在等才报"互补: 这里在解锁时检查, 即便当时没有
+   等待者, 持锁超过阈值也记一笔。有界: 全程最多 LOCKDBG_MAX 条, 同一把
+   锁不重复上报。级别用 WARN (安静模式下保留, 但不计入非探针 KERR)。
+   阈值取 ~100ms @3GHz: 正常临界区/驱动完成轮询都在毫秒级, 谁持锁 100ms
+   以上必然是病态长临界区或持锁路径异常。 */
+#define LOCKDBG_HOLD_TSC_LIMIT 300000000ULL
+#define LOCKDBG_MAX            6u
+#define LOCKDBG_DEDUP          4u
+static uint32_t g_lockdbg_reports = 0;
+static uint64_t g_lockdbg_addrs[LOCKDBG_DEDUP] = {0, 0, 0, 0};
+
+void stall_note_long_hold(uint64_t lock_addr, uint64_t site, uint64_t since) {
+    if (!lock_addr || !since) return;
+    uint64_t age = tsc_age(stall_tsc(), since);
+    if (age < LOCKDBG_HOLD_TSC_LIMIT) return;
+    if (g_lockdbg_reports >= LOCKDBG_MAX) return;
+    for (uint32_t i = 0; i < LOCKDBG_DEDUP; i++) {
+        if (g_lockdbg_addrs[i] == lock_addr) return;
+    }
+    g_lockdbg_addrs[g_lockdbg_reports & (LOCKDBG_DEDUP - 1)] = lock_addr;
+    g_lockdbg_reports++;
+    uint32_t me = stall_cpu_index();
+    uint64_t age_ms = age / 3000000ULL;
+    kwarnln("[lockdbg] CPU %u held lock %p for %llu ms (acquired at %p)",
+            (unsigned)me, (void *)lock_addr, (unsigned long long)age_ms,
+            (void *)site);
+}
+
 static void dump_stack_heuristic(uint64_t rsp) {
     if (!looks_like_kernel_text(rsp) || (rsp & 0x7)) return;
     kerrorln("  stack scan from %p (kernel frames only):", (void *)rsp);
@@ -124,6 +153,22 @@ static void dump_one_cpu(uint32_t i, stall_slot_t *s) {
                      (unsigned)depth);
         } else if (owner >= 0) {
             kerrorln("  owner      : CPU %d, held-depth %u", owner, (unsigned)depth);
+            /* AB-BA 环检测: 持有者 CPU o 自己是否也在等一把被本核 i 持有的锁。
+               两边槽位都是刚读到的现场快照, 命中即标注"可能的锁序环", 不做
+               任何强制动作。 */
+            stall_slot_t *os = (stall_slot_t *)&g_stall_slots[owner];
+            if (os->wait_lock) {
+                for (uint32_t k = 0; k < s->held_depth && k < STALL_LOCK_DEPTH; k++) {
+                    if (s->held_lock[k] == os->wait_lock) {
+                        kerrorln("  cycle      : POSSIBLE AB-BA LOCK-ORDER CYCLE: "
+                                 "CPU %u waits on lock %p held by CPU %d; CPU %d "
+                                 "waits on lock %p held here",
+                                 i, (void *)s->wait_lock, owner, owner,
+                                 (void *)os->wait_lock);
+                        break;
+                    }
+                }
+            }
         } else {
             kerrorln("  owner      : not tracked in any held-lock stack "
                      "(leaked, or acquired through an untracked path)");

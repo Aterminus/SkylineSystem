@@ -217,6 +217,9 @@ int32_t fc_nn_selftest(void) {
 
 void file_cache_nn_report(file_cache_cpu_t *s) {
     if (unlikely(!s)) return;
+    /* 启动期安静模式: 周期遥测 (epoch/分类字节/命中率) 属于刷屏噪声, 桌面就绪
+     * 前不打串口; 日志层放开后再按原有限流节奏输出。 */
+    if (klog_quiet_active()) return;
     /* 内核没链软浮点库 (__divdf3 / __muldf3 / __floatunsidf 都没有), 百分比必须
      * 走整数。放大到千分比再拆成整数位和小数位, 保留一位小数。 */
     uint32_t pm = s->nn_infer_cnt

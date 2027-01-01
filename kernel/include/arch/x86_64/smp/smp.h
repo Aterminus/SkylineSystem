@@ -65,7 +65,7 @@ typedef struct cpu_t {
     uint64_t lapic_ticks;
     uint32_t lapic_id;
     pagemap_t *pagemap;
-    
+
     rb_root_t runqueue_root;
     uint64_t min_vruntime;       
     uint64_t base_quantum;       
@@ -158,10 +158,22 @@ typedef struct cpu_t {
     bool SMAP_ENABLED = false;   /* 原 ISSMAP_ENABLEED 拼写 */
     file_cache_cpu_t *file_cache;
     uint64_t rip_avg_rate;
+
+    /* 追加在结构末尾, 不得插到既有字段中间: idt.asm 的 CPU_ININTR_OFF 等
+       写死偏移依赖 stock 布局。last_pm/last_tlb_gen 是 TLB lazy flush-on-attach
+       的本核私有记录 (只在本核 OnAttach 读写), 与 pagemap (当前在跑 pm) 不同:
+       记录上次挂载的 pm 及其 TLB 代际, 用于判断切回同一 pm 时是否需要补刷本地 TLB。 */
+    pagemap_t *last_pm;
+    uint32_t   last_tlb_gen;
 } cpu_t;
 
 constexpr uint64_t SIZEOF_CPU_T = sizeof(cpu_t);
 constexpr uint64_t OFF_CPU_ININTR = offsetof(cpu_t,InIntr);
+/* ABI 护栏: idt.asm 的 CPU_ININTR_OFF 写死 2380, 与下面编译期 offsetof 绑定。
+   若 cpu_t 布局漂移导致两者不一致, 直接在编译期报错, 不要把失配留到运行时
+   让汇编 inc/dec 写错字段。新增 cpu_t 字段一律追加到结构末尾。 */
+static_assert(OFF_CPU_ININTR == 2380u,
+              "cpu_t.InIntr offset drifted from idt.asm CPU_ININTR_OFF=2380; update the asm constant");
 
 extern uint32_t smp_bsp_cpu;
 extern int32_t smp_last_cpu;

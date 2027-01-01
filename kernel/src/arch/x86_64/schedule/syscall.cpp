@@ -92,7 +92,10 @@ extern "C" void syscall_handler(syscall_frame_t *frame) {
        非 0 行由具备能力的模块整行注册。
        两条路径都走 KmodEcoDispatch(eco, frame)，这里不再保留旧的一维表。 */
     proc_t *cur_proc = Schedule::this_proc();
-    const uint32_t eco = cur_proc ? cur_proc->eco : 0u;
+    /* 线程级 eco 覆盖优先（SSFL 端口临时借用外部行做 sys_load 时只影响本线程），
+       其余线程仍按所属进程的 proc->eco 路由。 */
+    const uint32_t eco =
+        thread_effective_eco(cur_proc, Schedule::this_thread());
     frame->rax = KmodEcoDispatch(eco, frame);
     stall_set_kernel_busy(0);
     syscall_report_slow(sys_nr, sys_t0);

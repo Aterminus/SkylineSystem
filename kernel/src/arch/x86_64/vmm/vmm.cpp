@@ -216,6 +216,11 @@ namespace VMM {
         for (int i = 0; i < TLB_MASK_WORDS; i++)
             __atomic_store_n(&map[i], 0, __ATOMIC_RELAXED);
     }
+    /* 推进 pm 的 TLB 代际: 任何可能让远端/非本核条目陈旧的改动之后调用,
+       见 OnAttach 的 lazy flush-on-attach 说明。 */
+    static inline void BumpGen(pagemap_t *pm) {
+        if (pm) __atomic_add_fetch(&pm->tlb_gen, 1, __ATOMIC_RELAXED);
+    }
 
     #define TLB_FLUSH_VEC (SCHED_VEC + 1)
 
@@ -271,7 +276,17 @@ namespace VMM {
 
         void OnAttach(pagemap_t *pm) {
             if (unlikely(!smp_started || !pm)) return;
-            BitmapSet(pm->cpus_with_tlb, this_cpu()->id);
+            cpu_t *c = this_cpu();
+            /* Lazy flush-on-attach: 本核上次挂到的 pm 与当前不同, 或本 pm 在
+               本核离开期间代际被推进 (有过整 pm 失效 / COW 只读化 / 批量释放),
+               则本地把该 pcid 的整 pm 条目刷掉再跑。这样非 active 的核即使
+               没收到早退的远程失效, 重新挂回 pm 前也不会命中陈旧条目。 */
+            const bool stale = (c->last_pm != pm) ||
+                               (c->last_tlb_gen != pm->tlb_gen);
+            if (stale) LocalFullFlush(pm);
+            c->last_pm = pm;
+            c->last_tlb_gen = pm->tlb_gen;
+            BitmapSet(pm->cpus_with_tlb, c->id);
         }
         void OnDetach(pagemap_t *pm) {
             if (unlikely(!smp_started || !pm || CPUFeatures::has_pcid)) return;
@@ -374,8 +389,14 @@ namespace VMM {
                 if (unlikely(PIT::MonotonicMS() > deadline) ||
                     unlikely(++spins > TLB_PUT_MAX_SPINS)) {
                     uint32_t h = t->shootdown_head, tl = t->shootdown_tail;
-                    for (uint32_t k = h; k != tl; k++)
-                        DoAck(t->shootdown_queue[k & QMask()].ack_cpu);
+                    /* 队满兜底: 旧请求逐条销账, ACK 计数与诊断掩码位一并清,
+                       不残留诊断位。替换项是 type 3 全局 TLB 刷新, 覆盖前面被
+                       丢弃的逐条 inval, 不会留下陈旧 TLB。 */
+                    for (uint32_t k = h; k != tl; k++) {
+                        int32_t a = t->shootdown_queue[k & QMask()].ack_cpu;
+                        DoAck(a);
+                        AckMaskClear(a, t->id);
+                    }
                     t->shootdown_head = 0; t->shootdown_tail = 1;
                     t->shootdown_queue[0] = {nullptr, 0, 3, r.ack_cpu};
                     return;
@@ -449,15 +470,16 @@ namespace VMM {
              -> 锁永不释放 -> BSP 永旋 -> 整机挂死。
            改 PIT::MonotonicMS() (TSC 优先, 不受 IF 影响) + 自旋次数兜底,
            保证任何时钟失效的情况下本核都能退出。 */
-        /* 超时窗口 100ms -> 500ms (自旋上限同比例放大到 5M)。
-           原因: 实测 TLB ACK 超时与负载强相关 —— 64 MiB 空闲时 0~1 条,
-           96 MiB 跑 DOOM 时 9~11 条。TCG 下四个 vCPU 争一个物理核, 对端
-           可能正在关中断的长临界区里 (合成器整屏重组), 100ms 根本不够,
-           于是把"慢"误判成"没响应", 每次都在日志里刷 KERR。
-           500ms 仍能保证真正挂死的对端不会无限期卡住本核 (有自旋上限兜底),
-           但给慢响应留了 5 倍余量。 */
-        #define TLB_ACK_TIMEOUT_MS  100
-        #define TLB_ACK_MAX_SPINS   1000000ULL
+        /* 超时窗口 100ms -> 1000ms (自旋上限同比例放大到 10M)。
+           原因: 实测 TLB ACK 超时与负载强相关 —— TCG 下四个 vCPU 争一个
+           物理核, 对端常正在关中断的长临界区 (合成器整屏重组 / 后台线程
+           并发 sys_load/ELF), 100ms 内回不了 ACK, 于是把"慢"误判成"丢失",
+           每次超时降级并刷 KERR, 桌面被拖到十多秒。active-only 屏障已经把
+           等待面压到真正跑本 pm 的核, 这里再把判死阈值抬到 1000ms: 忙但活着
+           的核在 1s 内基本都能回 ACK, 不再每 100ms 误判一次; 真正挂死的对端
+           仍由自旋上限兜底退出, 不会无限期卡住本核。 */
+        #define TLB_ACK_TIMEOUT_MS  1000
+        #define TLB_ACK_MAX_SPINS   10000000ULL
         static void WaitAcks(cpu_t* me) {
             /* 等待期间必须开中断: 两个核可能互相持 pm 锁并发 TLB shootdown,
                若双方都关中断等 ACK 会形成环路直到超时。调用方持有
@@ -500,6 +522,9 @@ namespace VMM {
                 if (unlikely(++spins > TLB_ACK_MAX_SPINS)) break;
                 asm volatile("pause");
             }
+            /* 判定超时前最后再排空一次本核队列: 可能恰好有一票 ACK 在上一轮
+               DrainLocal 之后到达, 避免把刚到的响应误判成丢失。 */
+            DrainLocal(me);
             if (!was_on) Interrupt::Mask();
             if (unlikely(__atomic_load_n(&me->shootdown_acks, __ATOMIC_ACQUIRE) > 0)) {
                 {
@@ -576,6 +601,7 @@ namespace VMM {
         void ShootdownFull(pagemap_t *pm) {
             if (unlikely(!pm)) return;
             LocalFullFlush(pm);
+            BumpGen(pm);
             if (unlikely(!smp_started)) return;
             ForEachTarget(pm, [&](cpu_t* t) {
                 SendTarget(t, pm, 2, nullptr, 0, false);
@@ -586,15 +612,24 @@ namespace VMM {
             }
         }
 
-        /* Synchronous barrier: once it returns no remote CPU may still hold
-           a stale TLB entry for pm. Used before freeing a pagemap, replacing
-           the old "spin until the queue looks empty" heuristic. */
-        void ShootdownFence(pagemap_t *pm) {
+        /* Synchronous barrier.
+           active_only=false: 保守路径 (DestroyPM —— pm 自身页与页表要回收),
+             对每个在线核都发整 pm 失效并等 ACK, 返回时保证无远端仍持有
+             指向本 pm 的陈旧条目。
+           active_only=true: 页释放 / COW 只读化等 pm 仍存活的路径。只对
+             **当前正在跑本 pm 的核** (t->pagemap == pm) 等 ACK; 其他核仍下发
+             整 pm 失效但 fire-and-forget, 不计入等待。非 active 核即使晚到,
+             其陈旧条目由 OnAttach 的 lazy flush-on-attach 在切回本 pm 前补刷;
+             PCID 标签下, 被释放的物理页交给别的 pm 也不会与本 pm 的旧条目撞车。
+           这避免了在 TCG 争核下串行等一个忙核的 ACK —— 那是之前 100ms 超时
+           降级、桌面被拖慢的主因。 */
+        static void Fence(pagemap_t *pm, bool active_only) {
             if (unlikely(!pm)) return;
             /* 本地核同样可能持有旧的可写 TLB：Fork 把父进程 PTE 改成
                COW 只读后必须立刻清掉当前 CPU 的缓存，否则父进程继续写
                栈会绕过 COW 改写子进程快照。 */
             LocalFullFlush(pm);
+            BumpGen(pm);
             if (unlikely(!smp_started)) return;
             cpu_t* me = this_cpu();
             __atomic_store_n(&me->shootdown_acks, 0, __ATOMIC_RELAXED);
@@ -606,10 +641,15 @@ namespace VMM {
                    之前跳过下线核, 保证 shootdown_acks 只对真会回 ACK 的核
                    计数 (SendTarget 内部还有一道同样的检查防并发置位)。 */
                 if (cpu_is_offline((uint32_t)i)) continue;
-                SendTarget(t, pm, 2, nullptr, 0, true);
+                const bool active = (t->pagemap == pm);
+                const bool want_ack = !active_only || active;
+                SendTarget(t, pm, 2, nullptr, 0, want_ack);
             }
             WaitAcks(me);
         }
+
+        void ShootdownFence(pagemap_t *pm) { Fence(pm, false); }
+        void ShootdownFenceActive(pagemap_t *pm) { Fence(pm, true); }
 
         void IPIHandler(context_t * /*ctx*/) {
             cpu_t* c = this_cpu();
@@ -676,22 +716,27 @@ namespace VMM {
 
             if (likely(smp_started && pm)) {
                 cpu_t* me0 = this_cpu();
+                /* 进入批量下发前把遗留 ACK 计数与诊断掩码一并清零: 上一轮
+                   降级残留的正数不能让本轮 WaitAcks 白等 (记账恒等归零)。 */
+                __atomic_store_n(&me0->shootdown_acks, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&me0->shootdown_ack_mask, 0, __ATOMIC_RELAXED);
+                BumpGen(pm);
                 if (likely(!need_full && nr > 0)) {
-                    /* want_ack=true —— 页释放路径等远端完成
-                       invlpg 后才能复用该页; WaitAcks 已改 100ms 墙钟
-                       封顶 ( 挂死根因 = 4 亿 pause 自旋在 TCG
-                       引导期耗时分钟级) */
+                    /* 页释放路径: 只对当前跑本 pm 的 active 核等 ACK; 非 active
+                       核 fire-and-forget, 陈旧条目由 OnAttach lazy flush 兜底。
+                       避免串行等忙核 ACK 造成的超时降级。 */
                     ForEachTarget(pm, [&](cpu_t* target) {
-                        SendTarget(target, pm, 1, b->addrs, nr, true);
+                        const bool active = (target->pagemap == pm);
+                        SendTarget(target, pm, 1, b->addrs, nr, active);
                     });
                 } else if (unlikely(need_full)) {
                     /* batch overflowed the local log: one per-pm full flush. */
                     ForEachTarget(pm, [&](cpu_t* target) {
-                        SendTarget(target, pm, 2, nullptr, 0, true);
+                        const bool active = (target->pagemap == pm);
+                        SendTarget(target, pm, 2, nullptr, 0, active);
                     });
                 }
-                WaitAcks(this_cpu());   /* ACK fence (100ms 封顶) */
+                WaitAcks(this_cpu());   /* ACK fence (墙钟封顶见 TLB_ACK_TIMEOUT_MS) */
             }
             asm volatile("push %0\n\tpopfq" :: "r"(rf) : "memory");
         }
@@ -1063,6 +1108,7 @@ namespace VMM {
         pm->vm_mappings = nullptr; pm->vma_lock = 0; pm->pt_lock = 0;
         pm->vma_head = pm->vma_cursor = nullptr;
         pm->pcid = AllocPCID();
+        pm->tlb_gen = 0;
         BitmapClearAll(pm->cpus_with_tlb);
         rb_root_init(&pm->vma_tree, nullptr, nullptr, nullptr, nullptr, nullptr);
         __memcpy(&pm->toplvl[256], &kernel_pagemap->toplvl[256], 256 * sizeof(uint64_t));
@@ -1173,7 +1219,7 @@ namespace VMM {
 
         auto flush_batch = [&]() {
             if (phys_n == 0) return;
-            LazyTLB::ShootdownFence(pm);
+            LazyTLB::ShootdownFenceActive(pm);
             for (uint32_t i = 0; i < phys_n; i++)
                 PMM::Free(phys_list[i]);
             phys_n = 0;
@@ -1324,7 +1370,7 @@ namespace VMM {
         for (uint64_t i = 256; i < 512; i++) pm->toplvl[i] = kernel_pagemap->toplvl[i];
         pm->pt_lock = 0; pm->vma_lock = 0; pm->vm_mappings = nullptr;
         pm->vma_head = pm->vma_cursor = nullptr;
-        pm->pcid = AllocPCID(); BitmapClearAll(pm->cpus_with_tlb);
+        pm->pcid = AllocPCID(); pm->tlb_gen = 0; BitmapClearAll(pm->cpus_with_tlb);
         rb_root_init(&pm->vma_tree, nullptr, nullptr, nullptr, nullptr, nullptr);
         spinlock_lock(&parent->vma_lock); spinlock_lock(&parent->pt_lock);
         if (likely(parent->vma_head)) {
@@ -1400,7 +1446,7 @@ namespace VMM {
            COW 后远端 CPU 的陈旧写 TLB 尚未刷新即可直写共享页, 绕过 COW
            隔离。改 ShootdownFence (同步 ACK 屏障): 返回时保证无远端仍
            持有 pm 的陈旧 TLB 条目 */
-        LazyTLB::ShootdownFence(parent);
+        LazyTLB::ShootdownFenceActive(parent);
         spinlock_unlock(&parent->pt_lock); spinlock_unlock(&parent->vma_lock);
         return pm;
     }

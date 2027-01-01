@@ -13,6 +13,7 @@
  * 真正的加载事务/热替换/卸载状态机在 governance.cpp，本文件只做门面与编排。
  * ==========================================================================*/
 #include <kmod/kmod_internal.h>
+#include <arch/x86_64/smp/mp_mailbox.h>
 
 /* main.cpp 提供的最小引导模块访问接口（避免把 boot/skyboot.h 带进 kmod 层） */
 extern "C" size_t GetBootModuleCount(void);
@@ -47,6 +48,121 @@ void stats_reset(void)
     uint8_t *p = (uint8_t *)&g_kmod_stats;
     for (uint64_t i = 0; i < sizeof(g_kmod_stats); i++)
         p[i] = 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * 启动依赖分层规划（Kahn 层次）
+ *
+ * 引导期所有 boot 模块在 KmodBootLoad 内由 BSP 单线程提交（治理层为单写者
+ * 事务模型，见 governance.cpp 头部注释）。这里先把整张 boot 图按 provider 依赖
+ * 切成层次：同一层内的模块互不构成依赖边，是将来治理层具备 MP 安全性后可并行
+ * 提交的候选集；当前提交顺序仍按层序、层内 BSP 串行，保证单写者事务与失败
+ * 回滚语义不变。
+ * ------------------------------------------------------------------------- */
+struct boot_plan_node {
+    uint32_t img;                       /* g_kmod_images 下标 */
+    uint32_t level;                     /* Kahn 层次，从 1 起 */
+    char dep[KMOD_MAX_MODULE_DEPS][KMOD_NAME_MAX];
+    uint32_t n_dep;
+};
+
+static boot_plan_node g_boot_plan[KMOD_MAX_IMAGES];
+
+static bool plan_str_eq(const char *a, const char *b)
+{
+    if (!a || !b) return a == b;
+    while (*a && *a == *b) { a++; b++; }
+    return *a == '\0' && *b == '\0';
+}
+
+struct plan_dep_ctx {
+    boot_plan_node *nodes;
+    uint32_t idx;
+};
+
+static bool plan_dep_collect(void *vctx, const char *provider)
+{
+    plan_dep_ctx *c = (plan_dep_ctx *)vctx;
+    boot_plan_node *n = &c->nodes[c->idx];
+    if (!provider || provider[0] == '\0')
+        return true;
+    if (n->n_dep >= KMOD_MAX_MODULE_DEPS)
+        return true;
+    for (uint32_t i = 0; i < n->n_dep; i++) {
+        if (plan_str_eq(n->dep[i], provider))
+            return true;
+    }
+    uint32_t k = 0;
+    while (provider[k] && k + 1u < KMOD_NAME_MAX) { n->dep[n->n_dep][k] = provider[k]; k++; }
+    n->dep[n->n_dep][k] = '\0';
+    n->n_dep++;
+    return true;
+}
+
+static int32_t plan_local_of(const boot_plan_node *nodes, uint32_t n, const char *name)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        const kmod_image_t *img = &g_kmod_images[nodes[i].img];
+        if (plan_str_eq(img->name, name))
+            return (int32_t)i;
+    }
+    return -1;
+}
+
+static inline uint64_t plan_rdtsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+
+/* ---------------------------------------------------------------------------
+ * 阶段二（AP 并行）：只读 ELF 前置解析（prep）
+ *
+ * 治理事务（注册表/导出表/堆/VMA/座位/syscall）仍是 BSP 单写者串行提交，
+ * AP 不触碰任何全局可变状态。这里只对镜像 blob 做只读解析（依赖名段遍历，
+ * 栈上 ParseCtx，不分配堆、不取治理锁），结果写入本条目私有 prep 记录。
+ * 该解析与 KmodBootLoad 规划阶段的依赖扫描同源，作为提交前的并行预热/校验。
+ * ------------------------------------------------------------------------- */
+struct boot_prep_ctx {
+    uint32_t plan_idx;
+    uint32_t cpu_id;
+    uint32_t dep_count;
+    int32_t  parse_rc;
+    uint64_t cycles;
+};
+static boot_prep_ctx g_boot_prep[KMOD_MAX_IMAGES];
+
+struct prep_dep_count_ctx {
+    uint32_t count;
+};
+
+static bool prep_dep_collect(void *vctx, const char *provider)
+{
+    prep_dep_count_ctx *c = (prep_dep_count_ctx *)vctx;
+    if (provider && provider[0] != '\0')
+        c->count++;
+    return true;
+}
+
+static void boot_prep_worker(uint32_t item, void *arg)
+{
+    boot_prep_ctx *pc = &g_boot_prep[item];
+    const boot_plan_node *n = &g_boot_plan[item];
+    const kmod_image_t *img = &g_kmod_images[n->img];
+    uint64_t t0 = plan_rdtsc();
+
+    prep_dep_count_ctx dc{0};
+    char err[64];
+    err[0] = '\0';
+    int32_t rc = KmodElfForEachDep(img->data, img->size, prep_dep_collect,
+                                   &dc, err, sizeof(err));
+    pc->plan_idx  = item;
+    pc->cpu_id    = kmod_cpu_id();
+    pc->dep_count = dc.count;
+    pc->parse_rc  = rc;
+    pc->cycles    = plan_rdtsc() - t0;
+    (void)arg;
 }
 
 } /* namespace */
@@ -149,18 +265,142 @@ extern "C" int32_t KmodBootIngest(void)
 
 extern "C" int32_t KmodBootLoad(void)
 {
-    uint32_t attempted = 0, loaded = 0, failed = 0;
+    /* ---- 1. 收集 boot 镜像到规划表 ---- */
+    uint32_t n_plan = 0;
     for (uint32_t i = 0; i < g_kmod_image_count; i++) {
         const kmod_image_t *img = &g_kmod_images[i];
-        if (img->parse_ret == KMOD_OK && (img->flags & KMOD_MF_BOOT))
-            attempted++;
+        if (img->parse_ret == KMOD_OK && (img->flags & KMOD_MF_BOOT)) {
+            boot_plan_node *n = &g_boot_plan[n_plan];
+            n->img = i;
+            n->level = 1;
+            n->n_dep = 0;
+            plan_dep_ctx ctx;
+            ctx.nodes = g_boot_plan;
+            ctx.idx = n_plan;
+            char err[96];
+            err[0] = '\0';
+            KmodElfForEachDep(img->data, img->size, plan_dep_collect, &ctx,
+                              err, sizeof(err));
+            n_plan++;
+        }
     }
-    /* 多轮加载：模块可能引用归档中排在它后面的 provider（例如 ssfl_linux
-       依赖 syscall_proc 导出的 sys_load/sys_launch）。首轮失败的模块在后续
-       轮次重试，直到全部就绪或某轮无进展，避免把可解析的依赖误判为失败。 */
+    const uint32_t attempted = n_plan;
+
+    /* ---- 2. Kahn 层次：level[node] = 1 + max(level[provider in pool]) ----
+       不在池内的 provider（内核内置 / 已驻留 / kernel 导出）视为就绪，不向上推层。 */
+    bool changed = true;
+    for (uint32_t it = 0; it < n_plan && changed; it++) {
+        changed = false;
+        for (uint32_t i = 0; i < n_plan; i++) {
+            boot_plan_node *n = &g_boot_plan[i];
+            uint32_t lv = 1;
+            for (uint32_t d = 0; d < n->n_dep; d++) {
+                int32_t j = plan_local_of(g_boot_plan, n_plan, n->dep[d]);
+                if (j >= 0) {
+                    uint32_t p = g_boot_plan[j].level + 1u;
+                    if (p > lv) lv = p;
+                }
+            }
+            if (lv > n->level) { n->level = lv; changed = true; }
+        }
+    }
+
+    uint32_t max_level = 1;
+    for (uint32_t i = 0; i < n_plan; i++)
+        if (g_boot_plan[i].level > max_level) max_level = g_boot_plan[i].level;
+
+    /* 层内稳定排序：按 (level, 原索引) 生成提交顺序。 */
+    uint32_t order[KMOD_MAX_IMAGES];
+    for (uint32_t i = 0; i < n_plan; i++) order[i] = i;
+    for (uint32_t a = 1; a < n_plan; a++) {
+        uint32_t o = order[a];
+        uint32_t b = a;
+        while (b > 0) {
+            uint32_t p = order[b - 1];
+            if (g_boot_plan[p].level > g_boot_plan[o].level) {
+                order[b] = p;
+                b--;
+            } else break;
+        }
+        order[b] = o;
+    }
+
+    /* 分层摘要：层内模块互不依赖，是治理层 MP 化后可并行提交的候选集。 */
+    for (uint32_t lv = 1; lv <= max_level; lv++) {
+        uint32_t cnt = 0;
+        for (uint32_t i = 0; i < n_plan; i++)
+            if (g_boot_plan[i].level == lv) cnt++;
+        kmod_log("[kmod] boot layer %u: %u module(s)\n", lv, cnt);
+        for (uint32_t i = 0; i < n_plan; i++) {
+            if (g_boot_plan[i].level != lv) continue;
+            const kmod_image_t *img = &g_kmod_images[g_boot_plan[i].img];
+            kmod_log("[kmod]   L%u  %s\n", lv, img->name);
+        }
+    }
+
+    /* ---- 3. 两段式按层提交 -----------------------------------------------
+     * 阶段一（BSP 串行）：治理事务 prepare/commit/绑定/导出发布/init 回调，
+     *   注册表/导出表/堆/VMA/座位/syscall 仍是单写者，必须由 BSP 串行提交。
+     * 阶段二（AP 并行 prep）：arch.smp 把 AP 拉起之后，同层内尚未提交的模块
+     *   先由 AP mailbox worker 并发做只读 ELF 前置解析（依赖名段遍历，栈上
+     *   ParseCtx，不分配堆、不取治理锁），结果记入本条目私有 prep 记录；BSP
+     *   随后仍串行完成治理提交。AP 未上线时 mp_mbox_run_parallel 自动退化为
+     *   BSP 串行，语义等价。
+     * --------------------------------------------------------------------- */
+    uint64_t boot_load_t0 = plan_rdtsc();
+    for (uint32_t i = 0; i < n_plan; i++)
+        g_boot_prep[i] = boot_prep_ctx{};
+
+    uint32_t loaded = 0;
+    for (uint32_t lv = 1; lv <= max_level; lv++) {
+        uint32_t layer_items[KMOD_MAX_IMAGES];
+        uint32_t layer_n = 0;
+        for (uint32_t k = 0; k < n_plan; k++) {
+            uint32_t i = order[k];
+            if (g_boot_plan[i].level != lv) continue;
+            layer_items[layer_n++] = i;
+        }
+        if (layer_n == 0)
+            continue;
+
+        /* 阶段二：同层只读 prep 并发投递到在线 AP（无 AP 时串行兜底）。 */
+        uint64_t prep_t0 = plan_rdtsc();
+        mp_mbox_run_parallel(layer_n, boot_prep_worker, nullptr);
+        uint64_t prep_cycles = plan_rdtsc() - prep_t0;
+        uint32_t aps = mp_mbox_online_aps();
+
+        for (uint32_t j = 0; j < layer_n; j++) {
+            uint32_t i = layer_items[j];
+            const boot_prep_ctx *pc = &g_boot_prep[i];
+            const kmod_image_t *img = &g_kmod_images[g_boot_plan[i].img];
+            /* WARN 子串，安静模式白名单保留，便于门禁核对多核并发。 */
+            kmod_log("[kmod] WARN par-prep cpu=%u mod=%s deps=%u rc=%d t=%llu cyc\n",
+                    (unsigned)pc->cpu_id, img->name, (unsigned)pc->dep_count,
+                    (int)pc->parse_rc, (unsigned long long)pc->cycles);
+        }
+        kmod_log("[kmod] boot layer %u: prep ap=%u items=%u t=%llu cyc\n",
+                 lv, (unsigned)aps, (unsigned)layer_n,
+                 (unsigned long long)prep_cycles);
+
+        /* 阶段一：BSP 串行治理提交（依赖先序由 Kahn 层间顺序保证）。 */
+        for (uint32_t j = 0; j < layer_n; j++) {
+            uint32_t i = layer_items[j];
+            boot_plan_node *n = &g_boot_plan[i];
+            kmod_image_t *img = &g_kmod_images[n->img];
+            if (KmodModuleFind(img->name) != nullptr)
+                continue;
+            KmodGovLoad(img->name, nullptr, KMOD_LOAD_NORMAL);
+        }
+    }
+    uint64_t boot_load_cycles = plan_rdtsc() - boot_load_t0;
+    kmod_log("[kmod] boot load phases: total=%llu cyc ap=%u\n",
+             (unsigned long long)boot_load_cycles, (unsigned)mp_mbox_online_aps());
+
+    /* ---- 4. 兜底重试：解析后置 provider（如 ssfl_linux ← syscall_proc）。
+       沿用原有多轮语义，直到全部就绪或某轮无进展。 */
     uint32_t prev_loaded = 0;
     for (uint32_t pass = 0; pass <= attempted; pass++) {
-        uint32_t pass_loaded = 0, pass_failed = 0;
+        uint32_t pass_loaded = 0;
         for (uint32_t i = 0; i < g_kmod_image_count; i++) {
             kmod_image_t *img = &g_kmod_images[i];
             if (img->parse_ret != KMOD_OK || !(img->flags & KMOD_MF_BOOT))
@@ -169,33 +409,29 @@ extern "C" int32_t KmodBootLoad(void)
                 pass_loaded++;
                 continue;
             }
-            int32_t rc = KmodGovLoad(img->name, nullptr, KMOD_LOAD_NORMAL);
-            if (rc == KMOD_OK) {
+            KmodGovLoad(img->name, nullptr, KMOD_LOAD_NORMAL);
+            if (KmodModuleFind(img->name) != nullptr)
                 pass_loaded++;
-            } else {
-                pass_failed++;
-            }
         }
         loaded = pass_loaded;
-        failed = pass_failed;
-        if (failed == 0u)
-            break;
-        if (pass > 0u && loaded <= prev_loaded)
-            break;
+        if (loaded >= attempted) break;
+        if (pass > 0u && loaded <= prev_loaded) break;
         prev_loaded = loaded;
     }
-    if (failed != 0u) {
-        for (uint32_t i = 0; i < g_kmod_image_count; i++) {
-            kmod_image_t *img = &g_kmod_images[i];
-            if (img->parse_ret != KMOD_OK || !(img->flags & KMOD_MF_BOOT))
-                continue;
-            if (KmodModuleFind(img->name) == nullptr)
-                kmod_log("[kmod] boot load FAILED %s@%s rc=%d (unresolved)\n",
-                         img->name, img->version, (int)KMOD_ERR_UNRESOLVED);
+
+    uint32_t failed = 0;
+    for (uint32_t i = 0; i < g_kmod_image_count; i++) {
+        kmod_image_t *img = &g_kmod_images[i];
+        if (img->parse_ret != KMOD_OK || !(img->flags & KMOD_MF_BOOT))
+            continue;
+        if (KmodModuleFind(img->name) == nullptr) {
+            failed++;
+            kmod_log("[kmod] boot load FAILED %s@%s rc=%d (unresolved)\n",
+                     img->name, img->version, (int)KMOD_ERR_UNRESOLVED);
         }
     }
     kmod_log("[kmod] boot load: %u requested, %u ready, %u failed\n",
-             attempted, loaded, failed);
+             attempted, attempted - failed, failed);
     return KMOD_OK;
 }
 

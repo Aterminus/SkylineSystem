@@ -30,7 +30,10 @@ sky.log("desktop.lua file active")
 --                   accent_color = 0x0A84FF, control_side = "left",
 --                   control_style = "traffic_lights", bar_position = "top" }
 -- 安装后的 /mp/theme_macos.lua 与 /mp/theme_windows.lua 是两套完整示例。
-sky.set_desktop_policy("windows")
+-- Windows 形态显式钉在底部任务栏（bar_position="bottom"）：脚本层明确给值，
+-- 不依赖预设默认值；顶部菜单栏只在 macOS 主题脚本里切换。注意持久化层
+-- （用户手动拖拽任务栏到上/下）在脚本跑完后回写覆盖，属于刻意保留的行为。
+sky.set_desktop_policy{ shell = "windows", bar_position = "bottom" }
 
 -- 直接使用预置的壁纸 FrameBuffer 变量
 local fb = wallpaper

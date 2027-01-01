@@ -348,12 +348,15 @@ void file_cache_idle_handler(file_cache_cpu_t *s) {
            是 0 还是 1 决定了整条 NN 路径开没开 —— 没这条线, 真机上出问题只能猜。 */
         if (!g_fc_nn_probe_done[s->cpu_id]) {
             g_fc_nn_probe_done[s->cpu_id] = 1;
-            printf_("[fc-nn] online cpu=%u en=%u selftest_rc=%d base_soft=%lluK "
-                    "min=%lluK max=%lluK\n",
-                    s->cpu_id, s->nn_enabled, fc_nn_selftest(),
-                    (unsigned long long)(s->nn_base_soft >> 10),
-                    (unsigned long long)(s->nn_min_soft >> 10),
-                    (unsigned long long)(s->nn_max_soft >> 10));
+            /* 启动安静期: 每核一条的上线探针也一并静默 (自检失败不影响功能路径,
+             * 日志层放开后可重新观察)。 */
+            if (!klog_quiet_active())
+                printf_("[fc-nn] online cpu=%u en=%u selftest_rc=%d base_soft=%lluK "
+                        "min=%lluK max=%lluK\n",
+                        s->cpu_id, s->nn_enabled, fc_nn_selftest(),
+                        (unsigned long long)(s->nn_base_soft >> 10),
+                        (unsigned long long)(s->nn_min_soft >> 10),
+                        (unsigned long long)(s->nn_max_soft >> 10));
         }
         if (s->nn_enabled && ++g_fc_nn_report_gap[s->cpu_id] >= FC_NN_REPORT_GAP) {
             g_fc_nn_report_gap[s->cpu_id] = 0;

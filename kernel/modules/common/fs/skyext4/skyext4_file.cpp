@@ -192,6 +192,11 @@ int skyext4_open(SkyExt4File *f, const char *path, int flags)
 }
 
 
+/* 单次批量读的最大块数: 一段连续物理块合并成一次 mb_read, 减少 AHCI 命令数。
+   8 块 = 32KiB 暂存, 覆盖绝大多数可连续映射的 extent。
+   隔离实验: 置 1 即退回单块读 (等价原始逐块路径)。 */
+#define SKY_READ_BATCH_BLKS 1
+
 int skyext4_read(SkyExt4File *f, void *buf, size_t size, size_t *rcnt)
 {
     if (rcnt) *rcnt = 0;
@@ -205,31 +210,61 @@ int skyext4_read(SkyExt4File *f, void *buf, size_t size, size_t *rcnt)
     uint64_t avail = f->fsize - f->fpos;
     size_t want = size;
     if ((uint64_t)want > avail) want = (size_t)avail;
-    uint8_t *blk = (uint8_t *)sf_alloc(mp->block_size);
-    if (!blk) return SK_E_NOMEM;
+
+    const uint32_t BS = mp->block_size;
+    const uint32_t seed = inode_block_seed(mp, f->inode, f->inode_generation);
+    uint8_t *batch = (uint8_t *)sf_alloc((uint64_t)SKY_READ_BATCH_BLKS * BS);
+    if (!batch) return SK_E_NOMEM;
+
     size_t done = 0;
     int err = SK_E_OK;
     while (done < want) {
         uint64_t pos = f->fpos + done;
-        uint64_t lb = pos / mp->block_size;
-        uint32_t off = (uint32_t)(pos % mp->block_size);
-        size_t chunk = mp->block_size - off;
-        if (chunk > want - done) chunk = want - done;
-        uint64_t phys = 0;
-        int unw = 0;
-        int mr = map_logical(mp, f->inode_flags, f->root, lb, &phys, &unw,
-                             inode_block_seed(mp, f->inode,
-                                              f->inode_generation));
+        uint64_t lb0 = pos / BS;
+        uint32_t off = (uint32_t)(pos % BS);
+
+        uint64_t phys0 = 0;
+        int unw0 = 0;
+        int mr = map_logical(mp, f->inode_flags, f->root, lb0, &phys0, &unw0, seed);
         if (mr < 0) { err = -mr; break; }
-        if (mr != 0 || phys == 0 || unw) {
+
+        /* 空洞 / 未写块: 当前块内偏移 off 起的部分清零。 */
+        if (mr != 0 || phys0 == 0 || unw0) {
+            size_t chunk = BS - off;
+            if (chunk > want - done) chunk = want - done;
             sf_memset((uint8_t *)buf + done, 0, chunk);
-        } else {
-            if (mb_read(mp, phys, 1, blk)) { err = SK_E_IO; break; }
-            sf_memcpy((uint8_t *)buf + done, blk + off, chunk);
+            done += chunk;
+            continue;
         }
+
+        /* 向后探测连续段: 逻辑块连续且物理块连续 (phys0+r), 未越 EOF。 */
+        uint32_t run = 1;
+        while (run < SKY_READ_BATCH_BLKS) {
+            uint64_t nlb = lb0 + run;
+            uint64_t nphys = 0;
+            int nunw = 0;
+            int nmr = map_logical(mp, f->inode_flags, f->root, nlb, &nphys, &nunw, seed);
+            if (nmr < 0) { err = -nmr; goto read_done; }
+            if (nmr != 0 || nphys == 0 || nunw) break;
+            if (nphys != phys0 + run) break;
+            if (nlb * BS >= f->fsize) break;
+            run++;
+        }
+
+        /* 一段连续物理块一次 mb_read 读入暂存区 (batch[0] = 块 lb0 的块首)。
+           调用方从块内偏移 off 开始取: batch[off + j] 对应 f->fpos+done+j。
+           能拷多少 = min(run*BS - off, want - done)。 */
+        if (mb_read(mp, phys0, run, batch)) { err = SK_E_IO; goto read_done; }
+
+        size_t span = (size_t)run * BS - off;
+        size_t chunk = span;
+        if (chunk > want - done) chunk = want - done;
+        sf_memcpy((uint8_t *)buf + done, batch + off, chunk);
         done += chunk;
     }
-    sf_free(blk);
+
+read_done:
+    sf_free(batch);
     if (done > 0) {
         f->fpos += done;
         if (rcnt) *rcnt = done;

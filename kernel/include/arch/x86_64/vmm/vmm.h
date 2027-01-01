@@ -104,7 +104,12 @@ typedef struct {
     vma_region_t *vma_head;
     vma_region_t *vma_cursor;
     rb_root_t vma_tree;       //红黑树根，用于 O(log n) 查找
-    uint32_t          pcid;               
+    uint32_t          pcid;
+    /* TLB 失效代际: 每次使远端/非本核 TLB 可能陈旧的改动 (整 pm 失效、
+       COW 只读化、批量释放) 后递增。CPU 下次重新挂到本 pm 时, 若发现
+       自己记录的代际与本代不同, 先在本地把该 pcid 的整 pm 条目刷掉再跑。
+       配合 active-only 屏障: 不再为"曾经用过但现在不跑本 pm"的核串行等 ACK。 */
+    uint32_t          tlb_gen;
     uint64_t          cpus_with_tlb[TLB_MASK_WORDS];
 } pagemap_t;
 
@@ -177,6 +182,11 @@ namespace VMM{
 
     namespace LazyTLB{
         void ShootdownFull(pagemap_t *pm);
+        /* 保守屏障: 对每个在线核发整 pm 失效并等 ACK (DestroyPM 回收用)。 */
+        void ShootdownFence(pagemap_t *pm);
+        /* active-only 屏障: 只等当前跑本 pm 的核 ACK, 非 active fire-and-forget
+           + OnAttach lazy flush 兜底 (页释放 / COW 只读化用)。 */
+        void ShootdownFenceActive(pagemap_t *pm);
 
         // Deferred/batched shootdown: collect page invalidations with zero IPIs,
         // then drain them with a single IPI per remote CPU at BatchCommit.
